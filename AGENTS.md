@@ -25,17 +25,18 @@ This file defines the agent roster, module ownership, and architectural guardrai
 | `code-reviewer` | After each phase | General maintainability, immutability, and file/function size limits |
 | `e2e-runner` / `browser` | Phase 5 (End-to-End Verification) | Live browser verification of Signup/Login, User vs. Admin chat, and Sheet Sync modal |
 
-## 3. Installed Project Skills (`.agents/skills/`)
+## 3. Installed Project, ECC & Astryx Skills (`.agents/skills/`)
 
-All required skills are installed locally in `.agents/skills/` and registered in `.agents/skills.json`:
+All **48 skills** (including `astryx`, `design-taste-frontend`, and the ECC suite) are installed locally in `.agents/skills/` and registered in `.agents/skills.json`:
 
 | Category | Installed Skills | Used By Agents |
 |---|---|---|
+| **ECC Orchestration & Planning** | `orch-pipeline`, `orch-add-feature`, `orch-change-feature`, `orch-fix-defect`, `orch-refine-code`, `plan-orchestrate`, `plan-canvas`, `blueprint`, `ecc-guide`, `unified-memory`, `strategic-compact` | `planner`, `architect`, `code-architect` |
 | **Project-Specific AI & RBAC** | `sheets-rbac-filter`, `gemini-hidden-thinking-sse`, `gemini-api-dev` | `sheets-rbac-specialist`, `gemini-stream-specialist` |
-| **Backend, API & Database** | `python-patterns`, `api-design`, `postgres-patterns`, `database-migrations`, `error-handling` | `fastapi-auth-backend`, `database-reviewer`, `python-reviewer` |
-| **Security & Zero-Leakage QA** | `security-review`, `ai-regression-testing`, `tdd-workflow`, `verification-loop` | `security-reviewer`, `tdd-guide`, `railway-deploy-verifier` |
-| **Medical UI & Accessibility** | `modern-web-guidance`, `frontend-design-direction`, `make-interfaces-feel-better`, `accessibility`, `browser-qa` | `medical-ui-specialist`, `a11y-architect`, `e2e-runner` |
-| **Railway Cloud Deployment** | `use-railway`, `deployment-patterns` | `railway-deploy-verifier` |
+| **Backend, API, Contracts & DB** | `python-patterns`, `api-design`, `contract-first`, `postgres-patterns`, `database-migrations`, `error-handling`, `coding-standards`, `search-first`, `documentation-lookup`, `architecture-decision-records`, `change-impact` | `fastapi-auth-backend`, `database-reviewer`, `python-reviewer`, `silent-failure-hunter` |
+| **Medical UI, Astryx, Design Taste & A11y** | `astryx`, `impeccable`, `design-taste-frontend`, `design-system`, `frontend-design-direction`, `make-interfaces-feel-better`, `modern-web-guidance`, `accessibility`, `click-path-audit` | `medical-ui-specialist`, `a11y-architect` |
+| **Security, TDD & Regression QA** | `security-review`, `tdd-workflow`, `ai-regression-testing`, `e2e-testing`, `verification-loop`, `browser-qa`, `safety-guard` | `security-reviewer`, `tdd-guide`, `e2e-runner`, `railway-deploy-verifier` |
+| **Railway Deploy, Audit & Git** | `use-railway`, `deployment-patterns`, `production-audit`, `canary-watch`, `benchmark`, `git-workflow`, `conventional-commit-review` | `railway-deploy-verifier`, `commit-reviewer`, `performance-optimizer` |
 
 ## 4. Non-Negotiable Architectural Rules
 

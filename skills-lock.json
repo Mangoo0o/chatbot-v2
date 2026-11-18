@@ -1,6 +1,14 @@
 {
   "version": 2,
   "skills": {
+    "astryx": {
+      "source": "meta/astryx",
+      "commit": "d06d2349f7ddf55482831fce6bd94f215bd0c0f4",
+      "sourceType": "github",
+      "skillPath": "plugins/astryx/skills/astryx/SKILL.md",
+      "computedHash": "853b80d3e4f50c81eb1fd913e71bf16025c686ad01734c72f01bfd469e8866c1",
+      "installMode": "copy"
+    },
     "design-taste-frontend": {
       "source": "Leonxlnx/taste-skill",
       "commit": "f6b76575f949707b4e3c37cd86cb44b0b98643e8",

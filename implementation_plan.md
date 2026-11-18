@@ -148,14 +148,14 @@ All project-specific agents are installed in [`.agents/agents/`](file:///c:/User
 
 ### C. Installed Workspace & ECC Skills (`.agents/skills/`)
 
-All **47 skills** (including the full **ECC** orchestration, architecture, UI taste, testing, and production-audit suite) are installed in [`.agents/skills/`](file:///c:/Users/Admin2/Desktop/chatbot%202/.agents/skills) and registered via [`.agents/skills.json`](file:///c:/Users/Admin2/Desktop/chatbot%202/.agents/skills.json):
+All **48 skills** (including `astryx`, `design-taste-frontend`, and the full **ECC** orchestration, architecture, UI taste, testing, and production-audit suite) are installed in [`.agents/skills/`](file:///c:/Users/Admin2/Desktop/chatbot%202/.agents/skills) and registered via [`.agents/skills.json`](file:///c:/Users/Admin2/Desktop/chatbot%202/.agents/skills.json):
 
 | Domain | Installed Skills | Purpose in Project |
 |---|---|---|
 | **ECC Orchestration & Planning** | `orch-pipeline`, `orch-add-feature`, `orch-change-feature`, `orch-fix-defect`, `orch-refine-code`, `plan-orchestrate`, `plan-canvas`, `blueprint`, `ecc-guide`, `unified-memory`, `strategic-compact` | Research → Plan → TDD → Review → Commit pipeline, step-by-step command orchestration, and cross-agent memory |
 | **Google Sheets RBAC & Gemini AI** | `sheets-rbac-filter`, `gemini-hidden-thinking-sse`, `gemini-api-dev` | Strict Python row/column/tab filtering (`User` vs. `Admin`), `google-genai` (`gemini-3.8-flash`) hidden thinking, and SSE thought suppression |
 | **FastAPI, Contracts, SQLAlchemy & Auth** | `python-patterns`, `api-design`, `contract-first`, `postgres-patterns`, `database-migrations`, `error-handling`, `coding-standards`, `search-first`, `documentation-lookup`, `architecture-decision-records`, `change-impact` | FastAPI route contracts, SQLite/Postgres schema parity, JWT + `bcrypt` auth, blast-radius checks, and graceful Google Sheets fallback |
-| **Gemini-Style Medical UI & ECC Design Taste** | `impeccable`, `design-taste-frontend`, `design-system`, `frontend-design-direction`, `make-interfaces-feel-better`, `modern-web-guidance`, `accessibility`, `click-path-audit` | Anti-slop clinical UI direction, responsive Tailwind CSS chat & Admin modal, interactive click-path verification, and WCAG 2.2 AA compliance |
+| **Gemini-Style Medical UI, Astryx & Design Taste** | `astryx`, `impeccable`, `design-taste-frontend`, `design-system`, `frontend-design-direction`, `make-interfaces-feel-better`, `modern-web-guidance`, `accessibility`, `click-path-audit` | Astryx design system & UI components, anti-slop clinical UI direction, responsive chat & Admin modal, interactive click-path verification, and WCAG 2.2 AA compliance |
 | **TDD, Security, Production Audit & Railway** | `tdd-workflow`, `ai-regression-testing`, `e2e-testing`, `security-review`, `verification-loop`, `browser-qa`, `production-audit`, `canary-watch`, `benchmark`, `safety-guard`, `use-railway`, `deployment-patterns`, `git-workflow`, `conventional-commit-review` | RED → GREEN → IMPROVE `pytest` suite (≥80% coverage), zero-leakage verification, pre-launch production audit, post-deploy SSE canary checks, and one-command `railway up` deployment |
 
 ### D. Parallel Agent Execution Pipeline

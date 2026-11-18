@@ -15,6 +15,8 @@ You own `templates/index.html` and `static/app.js`.
 
 ## Required Skills
 Always follow:
+- `astryx` (`.agents/skills/astryx/SKILL.md`)
+- `design-taste-frontend` (`.agents/skills/design-taste-frontend/SKILL.md`)
 - `modern-web-guidance` (`.agents/skills/modern-web-guidance/SKILL.md`)
 - `frontend-design-direction` (`.agents/skills/frontend-design-direction/SKILL.md`)
 - `make-interfaces-feel-better` (`.agents/skills/make-interfaces-feel-better/SKILL.md`)
