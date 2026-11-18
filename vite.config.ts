@@ -1,0 +1,81 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import {defineConfig, type Plugin} from 'vite';
+import react from '@vitejs/plugin-react';
+
+function syncFastApiOutput(): Plugin {
+  return {
+    name: 'sync-fastapi-output',
+    closeBundle() {
+      const rootDir = process.cwd();
+      const distDir = path.join(rootDir, 'dist');
+      const staticDir = path.join(rootDir, 'static');
+      const templatesDir = path.join(rootDir, 'templates');
+
+      if (!fs.existsSync(distDir)) {
+        return;
+      }
+
+      fs.mkdirSync(staticDir, {recursive: true});
+      fs.mkdirSync(templatesDir, {recursive: true});
+
+      const distAssetsDir = path.join(distDir, 'assets');
+      if (fs.existsSync(distAssetsDir)) {
+        for (const file of fs.readdirSync(distAssetsDir)) {
+          const srcFile = path.join(distAssetsDir, file);
+          const destFile = path.join(staticDir, file);
+          fs.copyFileSync(srcFile, destFile);
+        }
+      }
+
+      const distHtmlPath = path.join(distDir, 'index.html');
+      if (fs.existsSync(distHtmlPath)) {
+        const rawHtml = fs.readFileSync(distHtmlPath, 'utf8');
+        const fastApiHtml = rawHtml
+          .replace(/\/assets\//g, '/static/')
+          .replace(/\.\/assets\//g, '/static/');
+        fs.writeFileSync(path.join(templatesDir, 'index.html'), fastApiHtml, 'utf8');
+      }
+    },
+  };
+}
+
+export default defineConfig({
+  plugins: [react(), syncFastApiOutput()],
+  server: {
+    proxy: {
+      '/api': {
+        target: 'http://127.0.0.1:8000',
+        changeOrigin: true,
+      },
+    },
+    watch: {
+      ignored: [
+        '**/.taste-skill/**',
+        '**/.agents/**',
+        '**/.impeccable/**',
+        '**/static/**',
+        '**/templates/**',
+        '**/dist/**',
+        '**/sheets/**',
+      ],
+    },
+  },
+  build: {
+    outDir: 'dist',
+    emptyOutDir: true,
+    cssCodeSplit: false,
+    rollupOptions: {
+      output: {
+        entryFileNames: 'assets/app.js',
+        chunkFileNames: 'assets/[name].js',
+        assetFileNames: assetInfo => {
+          if (assetInfo.name && assetInfo.name.endsWith('.css')) {
+            return 'assets/app.css';
+          }
+          return 'assets/[name][extname]';
+        },
+      },
+    },
+  },
+});

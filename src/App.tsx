@@ -1,0 +1,1138 @@
+import {useEffect, useMemo, useRef, useState} from 'react';
+import {AppShell} from '@astryxdesign/core/AppShell';
+import {
+  Layout,
+  LayoutHeader,
+  LayoutPanel,
+  VStack,
+  HStack,
+} from '@astryxdesign/core/Layout';
+import {Text, Heading} from '@astryxdesign/core/Text';
+import {
+  ChatComposer,
+  ChatComposerDrawer,
+  ChatComposerInput,
+  ChatDictationButton,
+  useChatDictation,
+  type ChatComposerInputHandle,
+  type ChatComposerTrigger,
+} from '@astryxdesign/core/Chat';
+import {
+  createStaticSource,
+  TypeaheadItem,
+  type SearchableItem,
+} from '@astryxdesign/core/Typeahead';
+import {DropdownMenu, DropdownMenuItem} from '@astryxdesign/core/DropdownMenu';
+import {Dialog, DialogHeader} from '@astryxdesign/core/Dialog';
+import {Token} from '@astryxdesign/core/Token';
+import {StatusDot} from '@astryxdesign/core/StatusDot';
+import {Button} from '@astryxdesign/core/Button';
+import {IconButton} from '@astryxdesign/core/IconButton';
+import {Icon} from '@astryxdesign/core/Icon';
+import {Divider} from '@astryxdesign/core/Divider';
+import {Section} from '@astryxdesign/core/Section';
+import {Markdown} from '@astryxdesign/core/Markdown';
+import {
+  SparklesIcon,
+  PlusIcon,
+  PencilSquareIcon,
+  TableCellsIcon,
+  UserCircleIcon,
+  BeakerIcon,
+  ArrowPathIcon,
+  XMarkIcon,
+  LinkIcon,
+} from '@heroicons/react/24/outline';
+import {
+  MODE_SUGGESTIONS,
+  MODEL_TIER_CONFIG,
+  SLASH_COMMAND_ITEMS,
+  extractGidFromUrl,
+  extractSpreadsheetIdFromUrl,
+  fetchLiveGoogleSheetTab,
+  queryLiveWorkbooksLocally,
+  toMentionKey,
+  toSafeGoogleSheetUrl,
+  type ChatTurn,
+  type ClinicalMode,
+  type ClinicalThread,
+  type GoogleSheetWorkbookConfig,
+  type ModelTier,
+  type UserRole,
+} from './data/clinicalData';
+import {MedAxisSidebar} from './components/MedAxisSidebar';
+import {GovernanceDialog} from './components/GovernanceDialog';
+import {AuthDialog, type AuthSessionUser} from './components/AuthDialog';
+import {ChatThreadView} from './components/ChatThreadView';
+
+const slashCommandTrigger: ChatComposerTrigger = {
+  character: '/',
+  searchSource: createStaticSource(SLASH_COMMAND_ITEMS),
+  renderItem: item => (
+    <TypeaheadItem
+      item={item}
+      description={(item.auxiliaryData as {description: string})?.description}
+    />
+  ),
+  onSelect: item => ({
+    value: `/${item.label}`,
+    label: `/${item.label}`,
+    variant: 'teal',
+  }),
+};
+
+export default function App() {
+  const [currentUser, setCurrentUser] = useState<AuthSessionUser | null>(null);
+  const [authChecked, setAuthChecked] = useState<boolean>(false);
+  const [isAuthOpen, setIsAuthOpen] = useState<boolean>(false);
+  const [modelTier, setModelTier] = useState<ModelTier>('instant');
+  const [clinicalMode, setClinicalMode] = useState<ClinicalMode>('consult');
+  const [workbooks, setWorkbooks] = useState<GoogleSheetWorkbookConfig[]>([]);
+  const [threads, setThreads] = useState<ClinicalThread[]>([]);
+  const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
+  const [draftValue, setDraftValue] = useState<string>('');
+  const [contextTokens, setContextTokens] = useState<string[]>([]);
+  const [isStreaming, setIsStreaming] = useState<boolean>(false);
+  const [thinkingLabel, setThinkingLabel] = useState<string | null>(null);
+  const [isSyncingSheet, setIsSyncingSheet] = useState<boolean>(false);
+  const [isSettingsOpen, setIsSettingsOpen] = useState<boolean>(false);
+  const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 768 : false,
+  );
+  const [activeMonograph, setActiveMonograph] = useState<
+    ChatTurn['sheetCitation'] | null
+  >(null);
+
+  const composerInputRef = useRef<ChatComposerInputHandle>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const syncTimerRef = useRef<number | null>(null);
+  const activeThreadIdRef = useRef<string | null>(null);
+  const previousUserIdRef = useRef<string | null>(null);
+  const dictation = useChatDictation({inputRef: composerInputRef});
+
+  activeThreadIdRef.current = activeThreadId;
+
+  const role: UserRole = currentUser?.role ?? 'user';
+
+  const cancelInFlightOperations = () => {
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    const mediaQuery = window.matchMedia('(max-width: 767px)');
+    const handleResize = (event: MediaQueryListEvent) => {
+      setIsMobileViewport(event.matches);
+    };
+    setIsMobileViewport(mediaQuery.matches);
+    mediaQuery.addEventListener('change', handleResize);
+    return () => {
+      mediaQuery.removeEventListener('change', handleResize);
+      cancelInFlightOperations();
+      if (syncTimerRef.current != null) {
+        window.clearTimeout(syncTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const checkSession = async () => {
+      try {
+        const res = await fetch('/api/auth/session', {
+          method: 'POST',
+          credentials: 'include',
+          signal: controller.signal,
+        });
+        if (res.ok) {
+          const data = (await res.json()) as {user: AuthSessionUser};
+          setCurrentUser(data.user);
+        } else {
+          setCurrentUser(null);
+        }
+      } catch (err) {
+        if (!(err instanceof DOMException && err.name === 'AbortError')) {
+          setCurrentUser(null);
+        }
+      } finally {
+        if (!controller.signal.aborted) {
+          setAuthChecked(true);
+        }
+      }
+    };
+    void checkSession();
+    return () => controller.abort();
+  }, []);
+
+  useEffect(() => {
+    if (!authChecked) {
+      return;
+    }
+
+    if (previousUserIdRef.current !== (currentUser?.id ?? null)) {
+      previousUserIdRef.current = currentUser?.id ?? null;
+      setActiveThreadId(null);
+      setActiveMonograph(null);
+      cancelInFlightOperations();
+    }
+
+    if (!currentUser) {
+      setThreads([]);
+      setWorkbooks([]);
+      setActiveThreadId(null);
+      setActiveMonograph(null);
+      return;
+    }
+
+    const controller = new AbortController();
+    const loadWorkspaceData = async () => {
+      const sheetsEndpoint =
+        currentUser.role === 'admin'
+          ? '/api/admin/sheets/links'
+          : '/api/chat/sheets';
+      try {
+        const [sheetsRes, threadsRes] = await Promise.all([
+          fetch(sheetsEndpoint, {
+            credentials: 'include',
+            signal: controller.signal,
+          }),
+          fetch('/api/chat/threads', {
+            credentials: 'include',
+            signal: controller.signal,
+          }),
+        ]);
+        if (controller.signal.aborted) {
+          return;
+        }
+        if (threadsRes.ok) {
+          const threadsData = (await threadsRes.json()) as {
+            threads?: ClinicalThread[];
+          };
+          if (Array.isArray(threadsData.threads)) {
+            const incomingThreads = threadsData.threads;
+            setThreads(prev => {
+              const currentActiveId = activeThreadIdRef.current;
+              const activeStreaming = prev.find(t => t.id === currentActiveId);
+              if (
+                activeStreaming &&
+                !incomingThreads.some(t => t.id === activeStreaming.id)
+              ) {
+                return [activeStreaming, ...incomingThreads];
+              }
+              if (activeStreaming) {
+                return incomingThreads.map(t =>
+                  t.id === activeStreaming.id &&
+                  activeStreaming.messages.length > t.messages.length
+                    ? activeStreaming
+                    : t,
+                );
+              }
+              return incomingThreads;
+            });
+          }
+        }
+        if (sheetsRes.ok) {
+          const sheetsData = (await sheetsRes.json()) as {
+            workbooks?: GoogleSheetWorkbookConfig[];
+          };
+          if (Array.isArray(sheetsData.workbooks)) {
+            setWorkbooks(sheetsData.workbooks);
+          }
+        }
+      } catch (err) {
+        if (!(err instanceof DOMException && err.name === 'AbortError')) {
+          setThreads([]);
+        }
+      }
+    };
+
+    void loadWorkspaceData();
+    return () => controller.abort();
+  }, [authChecked, currentUser]);
+
+  const composerTriggers = useMemo<ChatComposerTrigger[]>(() => {
+    const mentionItems: SearchableItem<{roleScope: string; rows: string}>[] =
+      workbooks.map(wb => ({
+        id: wb.mentionKey,
+        label: wb.mentionKey,
+        auxiliaryData: {
+          roleScope: `${wb.workbookTitle} · ${wb.tabsSummary}`,
+          rows: `${wb.rowCount} rows`,
+        },
+      }));
+
+    const sheetConnectorTrigger: ChatComposerTrigger = {
+      character: '@',
+      searchSource: createStaticSource(mentionItems),
+      renderItem: item => (
+        <TypeaheadItem
+          item={item}
+          description={
+            (item.auxiliaryData as {roleScope: string; rows: string})?.roleScope
+          }
+        />
+      ),
+      onSelect: item => ({
+        value: `@${item.id}`,
+        label: `@${item.label}`,
+        variant: 'blue',
+      }),
+    };
+
+    return [sheetConnectorTrigger, slashCommandTrigger];
+  }, [workbooks]);
+
+  const activeThread =
+    threads.find(thread => thread.id === activeThreadId) ?? null;
+  const isZeroStateLanding =
+    activeThread == null || activeThread.messages.length === 0;
+
+  const activeSuggestions = MODE_SUGGESTIONS[clinicalMode];
+  const totalLiveRows = workbooks.reduce(
+    (sum, wb) => sum + (Number(wb.rowCount) || 0),
+    0,
+  );
+  const lastSyncText =
+    workbooks.length > 0
+      ? `Synced (${totalLiveRows} rows)`
+      : 'Connect Google Sheets';
+  const permittedRowSummary =
+    workbooks.length > 0
+      ? `${workbooks.length} Google Sheet(s) Connected · ${totalLiveRows} live rows`
+      : currentUser
+        ? 'No Google Sheets connected yet'
+        : 'Sign in to access connected Google Sheets';
+
+  const activeModelConfig = MODEL_TIER_CONFIG[modelTier];
+  const modelSelectorLabel = `${activeModelConfig.shortLabel} · ${
+    currentUser ? (role === 'admin' ? 'Admin' : 'User') : 'Guest'
+  }`;
+
+  const handleLogout = async () => {
+    try {
+      await fetch('/api/auth/logout', {
+        method: 'POST',
+        credentials: 'include',
+      });
+    } finally {
+      setCurrentUser(null);
+      setIsAuthOpen(false);
+    }
+  };
+
+  const handleConnectWorkbookUrl = async (
+    workbookTitle: string,
+    sharedUrl: string,
+    tabNamesRaw: string,
+  ): Promise<{ok: boolean; message: string}> => {
+    const safeUrl = toSafeGoogleSheetUrl(sharedUrl);
+    const extractedId = safeUrl ? extractSpreadsheetIdFromUrl(safeUrl) : null;
+    if (!safeUrl || !extractedId) {
+      return {
+        ok: false,
+        message:
+          'Invalid Google Sheet URL. Use https://docs.google.com/spreadsheets/d/<ID>/edit.',
+      };
+    }
+
+    const requestedTabs = tabNamesRaw
+      .split(',')
+      .map(t => t.trim())
+      .filter(Boolean);
+    const mentionKey = toMentionKey(workbookTitle);
+
+    try {
+      const response = await fetch('/api/admin/sheets/links', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          workbook_title: workbookTitle,
+          mention_key: mentionKey,
+          shared_url: safeUrl,
+          spreadsheet_id: extractedId,
+          tabs: requestedTabs,
+          access_scope: role,
+        }),
+      });
+
+      if (!response.ok) {
+        const errPayload = (await response.json().catch(() => ({}))) as {
+          detail?: string;
+        };
+        if (response.status === 401 || response.status === 403) {
+          setIsAuthOpen(true);
+          return {
+            ok: false,
+            message:
+              errPayload.detail ??
+              'Sign in with an Admin account to add or update Google Sheets.',
+          };
+        }
+        return {
+          ok: false,
+          message:
+            errPayload.detail ??
+            `Failed to connect sheet (HTTP ${response.status}).`,
+        };
+      }
+
+      const payload = (await response.json()) as {
+        workbooks?: GoogleSheetWorkbookConfig[];
+      };
+      if (Array.isArray(payload.workbooks)) {
+        setWorkbooks(payload.workbooks);
+        const added =
+          payload.workbooks.find(
+            wb =>
+              wb.spreadsheetId === extractedId && wb.mentionKey === mentionKey,
+          ) ?? payload.workbooks[payload.workbooks.length - 1];
+        const fetchedRows = added?.rowCount ?? 0;
+        const fetchedCols = Array.isArray(added?.headers)
+          ? added.headers.length
+          : 0;
+        return {
+          ok: true,
+          message: `Saved "${workbookTitle}" — fetched ${fetchedRows} live row(s) and ${fetchedCols} column(s).`,
+        };
+      }
+      return {ok: false, message: 'Unexpected server response.'};
+    } catch {
+      return {
+        ok: false,
+        message:
+          'Unable to reach the FastAPI backend. Make sure port 8000 is running.',
+      };
+    }
+  };
+
+  const handleRemoveWorkbook = (workbookId: string) => {
+    setWorkbooks(prev => prev.filter(wb => wb.id !== workbookId));
+    void fetch(`/api/admin/sheets/links/${encodeURIComponent(workbookId)}`, {
+      method: 'DELETE',
+      credentials: 'include',
+    })
+      .then(async res => {
+        if (!res.ok) {
+          return;
+        }
+        const data = (await res.json()) as {
+          workbooks?: GoogleSheetWorkbookConfig[];
+        };
+        if (Array.isArray(data.workbooks)) {
+          setWorkbooks(data.workbooks);
+        }
+      })
+      .catch(() => {
+        // Ignore transient network errors
+      });
+  };
+
+  const handleSyncSheets = async () => {
+    if (!currentUser || role !== 'admin') {
+      setIsAuthOpen(true);
+      return;
+    }
+    if (workbooks.length === 0) {
+      setIsSettingsOpen(true);
+      return;
+    }
+    if (syncTimerRef.current != null) {
+      window.clearTimeout(syncTimerRef.current);
+    }
+    setIsSyncingSheet(true);
+    try {
+      const syncRes = await fetch('/api/admin/sheets/sync', {
+        method: 'POST',
+        credentials: 'include',
+      });
+      if (syncRes.ok) {
+        const syncPayload = (await syncRes.json()) as {
+          workbooks?: GoogleSheetWorkbookConfig[];
+        };
+        if (Array.isArray(syncPayload.workbooks)) {
+          setWorkbooks(syncPayload.workbooks);
+        }
+        return;
+      }
+
+      if (syncRes.status === 401 || syncRes.status === 403) {
+        setIsAuthOpen(true);
+        return;
+      }
+
+      const snapshot = [...workbooks];
+      const updatedMap = new Map<string, GoogleSheetWorkbookConfig>();
+      for (const wb of snapshot) {
+        try {
+          const gid = extractGidFromUrl(wb.sharedUrl);
+          const parsed = await fetchLiveGoogleSheetTab(
+            wb.spreadsheetId,
+            wb.tabNames[0],
+            gid,
+          );
+          updatedMap.set(wb.id, {
+            ...wb,
+            headers: parsed.headers,
+            rows: parsed.rows,
+            rowCount: parsed.rows.length,
+            connectionState: 'Connected',
+            lastSyncedAt: new Date().toLocaleTimeString([], {
+              hour: '2-digit',
+              minute: '2-digit',
+            }),
+          });
+        } catch {
+          updatedMap.set(wb.id, {...wb, connectionState: 'Sync Error'});
+        }
+      }
+      setWorkbooks(prev => prev.map(wb => updatedMap.get(wb.id) ?? wb));
+    } finally {
+      syncTimerRef.current = window.setTimeout(() => {
+        setIsSyncingSheet(false);
+      }, 240);
+    }
+  };
+
+  const handleStartNewChat = () => {
+    cancelInFlightOperations();
+    setIsStreaming(false);
+    setThinkingLabel(null);
+    setActiveThreadId(null);
+    setActiveMonograph(null);
+    setDraftValue('');
+  };
+
+  const insertConnectorToken = (sheetId: string) => {
+    setContextTokens(prev =>
+      prev.includes(sheetId) ? prev : [...prev, sheetId],
+    );
+    const input = composerInputRef.current;
+    if (input) {
+      input.focus();
+      input.insertToken({
+        value: `@${sheetId}`,
+        label: `@${sheetId}`,
+        variant: 'blue',
+      });
+    }
+  };
+
+  const submitClinicalPrompt = async (rawPrompt: string) => {
+    const trimmed = rawPrompt.trim();
+    if (!trimmed || isStreaming) {
+      return;
+    }
+
+    if (trimmed === '/link-sheet') {
+      setDraftValue('');
+      setIsSettingsOpen(true);
+      return;
+    }
+
+    if (trimmed === '/sync-sheet') {
+      setDraftValue('');
+      await handleSyncSheets();
+      setIsSettingsOpen(true);
+      return;
+    }
+
+    let activeUser = currentUser;
+    if (!activeUser) {
+      try {
+        const guestRes = await fetch('/api/auth/session', {
+          method: 'POST',
+          credentials: 'include',
+        });
+        if (guestRes.ok) {
+          const guestData = (await guestRes.json()) as {
+            user: AuthSessionUser;
+          };
+          activeUser = guestData.user;
+          setCurrentUser(guestData.user);
+        } else {
+          setIsAuthOpen(true);
+          return;
+        }
+      } catch {
+        setIsAuthOpen(true);
+        return;
+      }
+    }
+
+    const effectiveRole = activeUser.role;
+
+    cancelInFlightOperations();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    const nowIso = new Date().toISOString();
+    const activeContextTokens = [...contextTokens];
+    const submittedTokens = activeContextTokens.map(t => `@${t}`);
+    const userTurn: ChatTurn = {
+      id: `user-${Date.now()}`,
+      sender: 'user',
+      text: trimmed,
+      timestamp: nowIso,
+      roleAtTurn: effectiveRole,
+      attachedTokens: submittedTokens.length > 0 ? submittedTokens : undefined,
+    };
+
+    const targetThreadId = activeThreadId ?? `thread-${Date.now()}`;
+    const threadTitle =
+      trimmed.length > 44 ? `${trimmed.slice(0, 44)}…` : trimmed;
+
+    setThreads(prev => {
+      const existing = prev.find(t => t.id === targetThreadId);
+      if (existing) {
+        return prev.map(t =>
+          t.id === targetThreadId
+            ? {
+                ...t,
+                updatedAt: nowIso,
+                messages: [...t.messages, userTurn],
+              }
+            : t,
+        );
+      }
+      const created: ClinicalThread = {
+        id: targetThreadId,
+        title: threadTitle,
+        updatedAt: nowIso,
+        status: 'accent',
+        statusLabel: 'Active',
+        messages: [userTurn],
+      };
+      return [created, ...prev];
+    });
+
+    setActiveThreadId(targetThreadId);
+    setDraftValue('');
+    setContextTokens([]);
+    setIsStreaming(true);
+    setThinkingLabel(
+      `Querying ${workbooks.length} connected Google Sheet(s) · ${activeModelConfig.shortLabel}…`,
+    );
+
+    const assistantTurnId = `assistant-${Date.now()}`;
+
+    try {
+      const response = await fetch('/api/chat/stream', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {'Content-Type': 'application/json'},
+        signal: controller.signal,
+        body: JSON.stringify({
+          thread_id: targetThreadId,
+          message: trimmed,
+          context_tabs: activeContextTokens,
+          model: activeModelConfig.id,
+        }),
+      });
+
+      if (response.status === 401) {
+        setCurrentUser(null);
+        setIsAuthOpen(true);
+        setIsStreaming(false);
+        setThinkingLabel(null);
+        return;
+      }
+
+      if (!response.ok) {
+        const errTurn: ChatTurn = {
+          id: assistantTurnId,
+          sender: 'assistant',
+          text: `### Request Error (${response.status})\n\nThe backend returned HTTP \`${response.status}\`. Verify your Google Sheet link sharing permissions and session.`,
+          timestamp: new Date().toISOString(),
+          roleAtTurn: effectiveRole,
+        };
+        setThreads(prev =>
+          prev.map(t =>
+            t.id === targetThreadId
+              ? {
+                  ...t,
+                  status: 'warning',
+                  statusLabel: 'HTTP Error',
+                  messages: [...t.messages, errTurn],
+                }
+              : t,
+          ),
+        );
+        setIsStreaming(false);
+        setThinkingLabel(null);
+        return;
+      }
+
+      if (response.body) {
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let lineBuffer = '';
+        let accumulated = '';
+        let assistantTurnCreated = false;
+
+        const appendAssistantChunk = (chunkText: string) => {
+          accumulated += chunkText;
+          setThinkingLabel(null);
+          setThreads(prev =>
+            prev.map(t => {
+              if (t.id !== targetThreadId) {
+                return t;
+              }
+              if (!assistantTurnCreated) {
+                assistantTurnCreated = true;
+                return {
+                  ...t,
+                  status: 'success',
+                  statusLabel: 'Complete',
+                  messages: [
+                    ...t.messages,
+                    {
+                      id: assistantTurnId,
+                      sender: 'assistant',
+                      text: accumulated,
+                      timestamp: new Date().toISOString(),
+                      roleAtTurn: effectiveRole,
+                    },
+                  ],
+                };
+              }
+              return {
+                ...t,
+                status: 'success',
+                statusLabel: 'Complete',
+                messages: t.messages.map(m =>
+                  m.id === assistantTurnId ? {...m, text: accumulated} : m,
+                ),
+              };
+            }),
+          );
+        };
+
+        const processLine = (rawLine: string) => {
+          const line = rawLine.trim();
+          if (!line.startsWith('data:')) {
+            return;
+          }
+          const jsonStr = line.slice(5).trim();
+          if (!jsonStr || jsonStr === '[DONE]') {
+            return;
+          }
+          try {
+            const payload = JSON.parse(jsonStr) as {
+              type?: string;
+              status?: string;
+              content?: string;
+            };
+            if (payload.status === 'thinking') {
+              setThinkingLabel('Consulting live Google Sheets…');
+              return;
+            }
+            if (payload.type === 'text' && typeof payload.content === 'string') {
+              appendAssistantChunk(payload.content);
+            }
+          } catch {
+            // Ignore malformed SSE chunks
+          }
+        };
+
+        try {
+          while (true) {
+            const {value, done} = await reader.read();
+            if (done) {
+              lineBuffer += decoder.decode();
+              break;
+            }
+            lineBuffer += decoder.decode(value, {stream: true});
+            const lines = lineBuffer.split(/\r?\n/);
+            lineBuffer = lines.pop() ?? '';
+            for (const line of lines) {
+              processLine(line);
+            }
+          }
+          if (lineBuffer.trim().length > 0) {
+            processLine(lineBuffer);
+          }
+        } finally {
+          reader.releaseLock();
+        }
+
+        if (accumulated.trim().length > 0) {
+          setIsStreaming(false);
+          setThinkingLabel(null);
+          return;
+        }
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        setIsStreaming(false);
+        setThinkingLabel(null);
+        return;
+      }
+    }
+
+    const liveResult = queryLiveWorkbooksLocally(
+      trimmed,
+      workbooks,
+      activeContextTokens,
+    );
+    setThinkingLabel(null);
+    const replyTurn: ChatTurn = {
+      id: assistantTurnId,
+      sender: 'assistant',
+      text: liveResult.text,
+      timestamp: new Date().toISOString(),
+      roleAtTurn: effectiveRole,
+      sheetCitation: liveResult.citation,
+    };
+    setThreads(prev =>
+      prev.map(t =>
+        t.id === targetThreadId
+          ? {
+              ...t,
+              status: workbooks.length > 0 ? 'success' : 'neutral',
+              statusLabel: workbooks.length > 0 ? 'Live Sheet' : 'No Sheet',
+              messages: [...t.messages, replyTurn],
+            }
+          : t,
+      ),
+    );
+    setIsStreaming(false);
+  };
+
+  const renderComposer = () => (
+    <ChatComposer
+      value={draftValue}
+      onChange={setDraftValue}
+      onSubmit={value => {
+        void submitClinicalPrompt(value || draftValue);
+      }}
+      onStop={() => {
+        cancelInFlightOperations();
+        setIsStreaming(false);
+        setThinkingLabel(null);
+      }}
+      isStopShown={isStreaming}
+      placeholder="Ask MedAxis or type @ for connected Google Sheets"
+      input={
+        <ChatComposerInput
+          label="Clinical prompt input"
+          handleRef={composerInputRef}
+          triggers={composerTriggers}
+          onFiles={files =>
+            setContextTokens(prev => {
+              const incoming = files.map(file => file.name);
+              return Array.from(new Set([...prev, ...incoming]));
+            })
+          }
+        />
+      }
+      drawer={
+        contextTokens.length > 0 ? (
+          <ChatComposerDrawer count={contextTokens.length}>
+            {contextTokens.map(tokenName => (
+              <Token
+                key={tokenName}
+                label={`@${tokenName}`}
+                color="blue"
+                onRemove={() =>
+                  setContextTokens(prev =>
+                    prev.filter(item => item !== tokenName),
+                  )
+                }
+              />
+            ))}
+          </ChatComposerDrawer>
+        ) : undefined
+      }
+      footerActions={
+        <DropdownMenu
+          button={{
+            label: 'Select connected Google Sheet or add link',
+            variant: 'ghost',
+            size: 'sm',
+            icon: <Icon icon={PlusIcon} size="sm" />,
+            isIconOnly: true,
+          }}
+          hasChevron={false}
+          menuWidth={320}>
+          {workbooks.map(wb => (
+            <DropdownMenuItem
+              key={wb.id}
+              label={`@${wb.mentionKey}`}
+              description={`${wb.workbookTitle} · ${wb.rowCount} live row(s)`}
+              icon={TableCellsIcon}
+              onClick={() => insertConnectorToken(wb.mentionKey)}
+            />
+          ))}
+          <DropdownMenuItem
+            label="Add / Connect Google Sheet Link…"
+            description="Paste a shared https://docs.google.com/spreadsheets/d/... URL"
+            icon={LinkIcon}
+            onClick={() => setIsSettingsOpen(true)}
+          />
+        </DropdownMenu>
+      }
+      sendActions={
+        <>
+          <DropdownMenu
+            button={{
+              label: modelSelectorLabel,
+              variant: 'ghost',
+              size: 'sm',
+            }}
+            menuWidth={300}
+            items={[
+              {
+                type: 'section',
+                title: 'Gemini Model',
+                items: [
+                  {
+                    label: MODEL_TIER_CONFIG.instant.fullLabel,
+                    icon: SparklesIcon,
+                    onClick: () => setModelTier('instant'),
+                  },
+                  {
+                    label: MODEL_TIER_CONFIG.flash.fullLabel,
+                    icon: SparklesIcon,
+                    onClick: () => setModelTier('flash'),
+                  },
+                  {
+                    label: MODEL_TIER_CONFIG.pro.fullLabel,
+                    icon: BeakerIcon,
+                    onClick: () => setModelTier('pro'),
+                  },
+                ],
+              },
+              {type: 'divider'},
+              {
+                label: currentUser
+                  ? `Switch Account (${currentUser.email})`
+                  : 'Sign In / Create Account…',
+                icon: UserCircleIcon,
+                onClick: () => setIsAuthOpen(true),
+              },
+              {
+                label: 'Manage Google Sheet Links…',
+                icon: LinkIcon,
+                onClick: () => setIsSettingsOpen(true),
+              },
+              {
+                label: 'Sync Connected Google Sheets',
+                icon: ArrowPathIcon,
+                onClick: () => {
+                  void handleSyncSheets();
+                },
+              },
+            ]}
+          />
+          <ChatDictationButton dictation={dictation} />
+        </>
+      }
+    />
+  );
+
+  return (
+    <>
+      <AppShell
+        contentPadding={0}
+        sideNav={
+          <MedAxisSidebar
+            role={role}
+            currentUser={currentUser}
+            connectedSheetCount={workbooks.length}
+            threads={threads}
+            activeThreadId={activeThreadId}
+            isZeroStateLanding={isZeroStateLanding}
+            clinicalMode={clinicalMode}
+            onStartNewChat={() => {
+              setClinicalMode('consult');
+              handleStartNewChat();
+            }}
+            onOpenSettings={() => setIsSettingsOpen(true)}
+            onOpenAuth={() => setIsAuthOpen(true)}
+            onSelectProtocols={() => {
+              setClinicalMode('protocol');
+              handleStartNewChat();
+            }}
+            onSelectThread={threadId => setActiveThreadId(threadId)}
+            onTogglePinThread={threadId =>
+              setThreads(prev =>
+                prev.map(item =>
+                  item.id === threadId
+                    ? {...item, isPinned: !item.isPinned}
+                    : item,
+                ),
+              )
+            }
+            onDeleteThread={threadId => {
+              setThreads(prev => prev.filter(item => item.id !== threadId));
+              if (activeThreadId === threadId) {
+                handleStartNewChat();
+              }
+              void fetch(`/api/chat/threads/${encodeURIComponent(threadId)}`, {
+                method: 'DELETE',
+                credentials: 'include',
+              }).catch(() => {
+                // Ignore transient errors
+              });
+            }}
+          />
+        }>
+        <Layout
+          height="fill"
+          header={
+            <LayoutHeader>
+              <HStack gap={2} vAlign="center" hAlign="between" width="100%">
+                <HStack gap={2} vAlign="center">
+                  <StatusDot
+                    variant={workbooks.length > 0 ? 'success' : 'neutral'}
+                    label={permittedRowSummary}
+                  />
+                  {isZeroStateLanding ? (
+                    <Text type="supporting" color="secondary">
+                      {`${activeModelConfig.fullLabel} · ${permittedRowSummary}`}
+                    </Text>
+                  ) : (
+                    <Heading level={1}>{activeThread?.title}</Heading>
+                  )}
+                </HStack>
+                <HStack gap={1.5} vAlign="center">
+                  <Button
+                    label={currentUser ? currentUser.role.toUpperCase() : 'Sign In'}
+                    variant={currentUser ? 'ghost' : 'primary'}
+                    size="sm"
+                    icon={<Icon icon={UserCircleIcon} size="sm" />}
+                    onClick={() => setIsAuthOpen(true)}
+                  />
+                  <Button
+                    label={lastSyncText}
+                    variant="secondary"
+                    size="sm"
+                    isLoading={isSyncingSheet}
+                    icon={<Icon icon={LinkIcon} size="sm" />}
+                    onClick={() => setIsSettingsOpen(true)}
+                  />
+                  <IconButton
+                    label="New consultation"
+                    tooltip="New chat"
+                    variant="ghost"
+                    size="sm"
+                    icon={<Icon icon={PencilSquareIcon} size="sm" />}
+                    onClick={handleStartNewChat}
+                  />
+                </HStack>
+              </HStack>
+            </LayoutHeader>
+          }
+          end={
+            activeMonograph != null && !isMobileViewport ? (
+              <LayoutPanel
+                hasDivider
+                width={360}
+                role="complementary"
+                label="Connected Google Sheet Details">
+                <VStack gap={3} width="100%">
+                  <HStack gap={2} vAlign="center" hAlign="between" width="100%">
+                    <VStack gap={0.5}>
+                      <Heading level={2}>{activeMonograph.title}</Heading>
+                      <Text type="supporting" color="secondary">
+                        {activeMonograph.tabName} · {activeMonograph.rowsCited}
+                      </Text>
+                    </VStack>
+                    <IconButton
+                      label="Close details panel"
+                      tooltip="Close panel"
+                      variant="ghost"
+                      size="sm"
+                      icon={<Icon icon={XMarkIcon} size="sm" />}
+                      onClick={() => setActiveMonograph(null)}
+                    />
+                  </HStack>
+                  <Divider />
+                  <Section variant="transparent">
+                    <Markdown headingLevelStart={3}>
+                      {activeMonograph.monographMarkdown}
+                    </Markdown>
+                  </Section>
+                </VStack>
+              </LayoutPanel>
+            ) : undefined
+          }
+          content={
+            <ChatThreadView
+              isZeroStateLanding={isZeroStateLanding}
+              clinicalMode={clinicalMode}
+              onChangeClinicalMode={setClinicalMode}
+              activeSuggestions={activeSuggestions}
+              activeThread={activeThread}
+              isStreaming={isStreaming}
+              connectedSheetCount={workbooks.length}
+              totalLiveRows={totalLiveRows}
+              thinkingLabel={thinkingLabel}
+              composer={renderComposer()}
+              onSubmitPrompt={promptText => {
+                void submitClinicalPrompt(promptText);
+              }}
+              onSelectCitation={setActiveMonograph}
+            />
+          }
+        />
+      </AppShell>
+
+      <AuthDialog
+        isOpen={isAuthOpen}
+        onOpenChange={setIsAuthOpen}
+        currentUser={currentUser}
+        onAuthSuccess={user => setCurrentUser(user)}
+        onLogout={handleLogout}
+      />
+
+      <GovernanceDialog
+        isOpen={isSettingsOpen}
+        onOpenChange={setIsSettingsOpen}
+        role={role}
+        isAuthenticated={currentUser != null}
+        onOpenAuth={() => setIsAuthOpen(true)}
+        workbooks={workbooks}
+        onConnectWorkbookUrl={handleConnectWorkbookUrl}
+        onRemoveWorkbook={handleRemoveWorkbook}
+        lastSyncText={lastSyncText}
+        isSyncingSheet={isSyncingSheet}
+        onSyncSheets={() => {
+          void handleSyncSheets();
+        }}
+      />
+
+      <Dialog
+        isOpen={activeMonograph != null && isMobileViewport}
+        onOpenChange={open => {
+          if (!open) {
+            setActiveMonograph(null);
+          }
+        }}
+        width={520}
+        purpose="info">
+        {activeMonograph != null ? (
+          <VStack gap={3}>
+            <DialogHeader
+              title={activeMonograph.title}
+              subtitle={`${activeMonograph.tabName} · ${activeMonograph.rowsCited}`}
+              onOpenChange={open => {
+                if (!open) {
+                  setActiveMonograph(null);
+                }
+              }}
+            />
+            <Section variant="transparent">
+              <Markdown headingLevelStart={3}>
+                {activeMonograph.monographMarkdown}
+              </Markdown>
+            </Section>
+          </VStack>
+        ) : null}
+      </Dialog>
+    </>
+  );
+}

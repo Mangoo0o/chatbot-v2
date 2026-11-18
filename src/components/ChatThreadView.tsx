@@ -1,0 +1,242 @@
+import type {ReactNode} from 'react';
+import {
+  LayoutContent,
+  VStack,
+  HStack,
+  Stack,
+  StackItem,
+} from '@astryxdesign/core/Layout';
+import {Center} from '@astryxdesign/core/Center';
+import {Text} from '@astryxdesign/core/Text';
+import {
+  ChatLayout,
+  ChatMessage,
+  ChatMessageBubble,
+  ChatMessageList,
+  ChatMessageMetadata,
+  ChatSystemMessage,
+} from '@astryxdesign/core/Chat';
+import {
+  ToggleButton,
+  ToggleButtonGroup,
+} from '@astryxdesign/core/ToggleButton';
+import {List, ListItem} from '@astryxdesign/core/List';
+import {Token} from '@astryxdesign/core/Token';
+import {Icon, type IconType} from '@astryxdesign/core/Icon';
+import {ClickableCard} from '@astryxdesign/core/ClickableCard';
+import {Markdown} from '@astryxdesign/core/Markdown';
+import {Timestamp} from '@astryxdesign/core/Timestamp';
+import {
+  BeakerIcon,
+  ChevronRightIcon,
+  ClipboardDocumentCheckIcon,
+  HeartIcon,
+  ShieldCheckIcon,
+  TableCellsIcon,
+} from '@heroicons/react/24/outline';
+import type {
+  ChatTurn,
+  ClinicalMode,
+  ClinicalThread,
+  ModeSuggestion,
+} from '../data/clinicalData';
+
+function getSuggestionIcon(
+  iconName: 'triage' | 'dosing' | 'sheet' | 'protocol' | 'shield',
+): IconType {
+  switch (iconName) {
+    case 'triage':
+      return HeartIcon;
+    case 'dosing':
+      return BeakerIcon;
+    case 'sheet':
+      return TableCellsIcon;
+    case 'shield':
+      return ShieldCheckIcon;
+    case 'protocol':
+    default:
+      return ClipboardDocumentCheckIcon;
+  }
+}
+
+export interface ChatThreadViewProps {
+  isZeroStateLanding: boolean;
+  clinicalMode: ClinicalMode;
+  onChangeClinicalMode: (nextMode: ClinicalMode) => void;
+  activeSuggestions: ModeSuggestion[];
+  activeThread: ClinicalThread | null;
+  isStreaming: boolean;
+  connectedSheetCount: number;
+  totalLiveRows: number;
+  thinkingLabel: string | null;
+  composer: ReactNode;
+  onSubmitPrompt: (prompt: string) => void;
+  onSelectCitation: (citation: ChatTurn['sheetCitation'] | null) => void;
+}
+
+export function ChatThreadView({
+  isZeroStateLanding,
+  clinicalMode,
+  onChangeClinicalMode,
+  activeSuggestions,
+  activeThread,
+  isStreaming,
+  connectedSheetCount,
+  totalLiveRows,
+  thinkingLabel,
+  composer,
+  onSubmitPrompt,
+  onSelectCitation,
+}: ChatThreadViewProps) {
+  if (isZeroStateLanding) {
+    return (
+      <LayoutContent padding={6}>
+        <Center width="100%" height="100%">
+          <Center width="100%" maxWidth={680}>
+            <VStack gap={6} vAlign="center" hAlign="center" width="100%">
+              <VStack gap={1.5} hAlign="center">
+                <Text type="display-2" as="h1" justify="center">
+                  Where should we start?
+                </Text>
+              </VStack>
+
+              <Stack width="100%">{composer}</Stack>
+
+              <VStack gap={4} hAlign="center" width="100%">
+                <ToggleButtonGroup
+                  label="Workspace mode"
+                  type="single"
+                  size="sm"
+                  value={clinicalMode}
+                  onChange={nextValue => {
+                    if (typeof nextValue === 'string' && nextValue) {
+                      onChangeClinicalMode(nextValue as ClinicalMode);
+                    }
+                  }}>
+                  <ToggleButton value="consult" label="Consult">
+                    Consult
+                  </ToggleButton>
+                  <ToggleButton value="protocol" label="Protocol">
+                    Protocol
+                  </ToggleButton>
+                  <ToggleButton value="sheet" label="Sheet Lookup">
+                    Sheet Lookup
+                  </ToggleButton>
+                </ToggleButtonGroup>
+
+                <Stack width="100%">
+                  <List edge="flush">
+                    {activeSuggestions.map(suggestion => (
+                      <ListItem
+                        key={suggestion.id}
+                        itemKey={suggestion.id}
+                        label={<Text>{suggestion.label}</Text>}
+                        startContent={
+                          <Icon
+                            icon={getSuggestionIcon(suggestion.iconName)}
+                            size="sm"
+                            color="secondary"
+                          />
+                        }
+                        onClick={() => onSubmitPrompt(suggestion.prompt)}
+                      />
+                    ))}
+                  </List>
+                </Stack>
+              </VStack>
+            </VStack>
+          </Center>
+        </Center>
+      </LayoutContent>
+    );
+  }
+
+  return (
+    <LayoutContent padding={4}>
+      <Center width="100%" height="100%">
+        <Center width="100%" height="100%" maxWidth={820}>
+          <VStack height="100%" width="100%">
+            <ChatLayout density="spacious" composer={composer}>
+              <ChatMessageList isStreaming={isStreaming}>
+                <ChatSystemMessage variant="divider">
+                  {connectedSheetCount > 0
+                    ? `${connectedSheetCount} Live Google Sheet(s) Connected · ${totalLiveRows} rows`
+                    : 'No Google Sheets connected yet'}
+                </ChatSystemMessage>
+
+                {(activeThread?.messages ?? []).map(turn => (
+                  <ChatMessage key={turn.id} sender={turn.sender}>
+                    {turn.attachedTokens && turn.attachedTokens.length > 0 ? (
+                      <HStack gap={1} wrap="wrap">
+                        {turn.attachedTokens.map(tok => (
+                          <Token key={tok} label={tok} color="blue" />
+                        ))}
+                      </HStack>
+                    ) : null}
+
+                    <ChatMessageBubble
+                      variant={turn.sender === 'assistant' ? 'ghost' : 'filled'}
+                      metadata={
+                        <ChatMessageMetadata
+                          timestamp={
+                            <Timestamp value={turn.timestamp} format="time" />
+                          }
+                        />
+                      }>
+                      {turn.sender === 'assistant' ? (
+                        <Markdown density="compact" headingLevelStart={2}>
+                          {turn.text}
+                        </Markdown>
+                      ) : (
+                        <Text>{turn.text}</Text>
+                      )}
+                    </ChatMessageBubble>
+
+                    {turn.sheetCitation ? (
+                      <ClickableCard
+                        label={`Open ${turn.sheetCitation.title}`}
+                        variant="muted"
+                        padding={3}
+                        maxWidth={420}
+                        onClick={() =>
+                          onSelectCitation(turn.sheetCitation ?? null)
+                        }>
+                        <HStack gap={3} vAlign="center" width="100%">
+                          <Icon
+                            icon={TableCellsIcon}
+                            size="md"
+                            color="accent"
+                          />
+                          <StackItem size="fill">
+                            <VStack gap={0.5}>
+                              <Text type="label" weight="semibold">
+                                {turn.sheetCitation.title}
+                              </Text>
+                              <Text type="supporting" color="secondary">
+                                {turn.sheetCitation.tabName} ·{' '}
+                                {turn.sheetCitation.rowsCited}
+                              </Text>
+                            </VStack>
+                          </StackItem>
+                          <Icon
+                            icon={ChevronRightIcon}
+                            size="sm"
+                            color="secondary"
+                          />
+                        </HStack>
+                      </ClickableCard>
+                    ) : null}
+                  </ChatMessage>
+                ))}
+
+                {thinkingLabel ? (
+                  <ChatSystemMessage>{thinkingLabel}</ChatSystemMessage>
+                ) : null}
+              </ChatMessageList>
+            </ChatLayout>
+          </VStack>
+        </Center>
+      </Center>
+    </LayoutContent>
+  );
+}
