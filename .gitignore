@@ -18,7 +18,3 @@ htmlcov/
 # Local SQLite DB
 *.db
 *.sqlite3
-
-# Local browser check profiles
-.taste-skill/
-
