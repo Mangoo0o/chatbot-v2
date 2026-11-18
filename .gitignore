@@ -1,33 +1,20 @@
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+*service_account*.json
+
 # Python
 __pycache__/
 *.py[cod]
 *$py.class
-*.so
-.Python
 .venv/
 venv/
-env/
 ENV/
-
-# Environment & Secrets
-.env
-.env.local
-.env.*.local
-*.json.bak
-service-account*.json
-!/.agents/skills.json
-
-# Databases & Logs
-*.db
-*.sqlite
-*.sqlite3
-*.log
-
-# Testing & Coverage
 .pytest_cache/
 .coverage
 htmlcov/
 
-# OS & Editor
-.DS_Store
-Thumbs.db
+# Local SQLite DB
+*.db
+*.sqlite3
