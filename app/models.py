@@ -1,0 +1,136 @@
+"""SQLAlchemy ORM models for Users, Google Sheet Links, Conversations, and Messages."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import uuid
+
+from sqlalchemy import (
+    DateTime,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+)
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from app.database import Base
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _uuid_str() -> str:
+    return str(uuid.uuid4())
+
+
+class User(Base):
+    """Application user account with RBAC role ('user' or 'admin')."""
+
+    __tablename__ = "users"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid_str)
+    email: Mapped[str] = mapped_column(
+        String(255), unique=True, index=True, nullable=False
+    )
+    password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
+    role: Mapped[str] = mapped_column(String(32), default="user", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now, nullable=False
+    )
+
+
+class SheetLink(Base):
+    """Registered Google Sheet link and cached worksheet data."""
+
+    __tablename__ = "sheet_links"
+    __table_args__ = (
+        UniqueConstraint(
+            "spreadsheet_id",
+            "mention_key",
+            name="uq_sheet_spreadsheet_mention",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=_uuid_str)
+    workbook_title: Mapped[str] = mapped_column(String(255), nullable=False)
+    mention_key: Mapped[str] = mapped_column(String(128), index=True, nullable=False)
+    shared_url: Mapped[str] = mapped_column(Text, nullable=False)
+    spreadsheet_id: Mapped[str] = mapped_column(
+        String(128), index=True, nullable=False
+    )
+    tabs_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    tabs_summary: Mapped[str] = mapped_column(
+        String(512), default="Primary Tab", nullable=False
+    )
+    access_scope: Mapped[str] = mapped_column(
+        String(32), default="admin", nullable=False
+    )
+    row_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    headers_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    rows_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    connection_state: Mapped[str] = mapped_column(
+        String(64), default="Connected", nullable=False
+    )
+    last_synced_at: Mapped[str] = mapped_column(
+        String(64), default="", nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now, nullable=False
+    )
+
+
+class Conversation(Base):
+    """Multi-turn chat thread storing Gemini interaction continuity."""
+
+    __tablename__ = "conversations"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=_uuid_str)
+    user_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id"), nullable=True, index=True
+    )
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    previous_interaction_id: Mapped[str | None] = mapped_column(
+        String(255), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now, onupdate=_utc_now, nullable=False
+    )
+
+    messages: Mapped[list[Message]] = relationship(
+        "Message",
+        back_populates="conversation",
+        cascade="all, delete-orphan",
+        order_by="Message.created_at",
+    )
+
+
+class Message(Base):
+    """Individual user or assistant turn within a Conversation."""
+
+    __tablename__ = "messages"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=_uuid_str)
+    conversation_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("conversations.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    sender: Mapped[str] = mapped_column(String(32), nullable=False)
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+    role_at_turn: Mapped[str] = mapped_column(
+        String(32), default="admin", nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now, nullable=False
+    )
+
+    conversation: Mapped[Conversation] = relationship(
+        "Conversation", back_populates="messages"
+    )

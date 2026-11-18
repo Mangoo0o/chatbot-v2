@@ -1,0 +1,312 @@
+"""Tests for Python-first RBAC filtering in app/sheets_service.py (Zero Data Leakage)."""
+
+from __future__ import annotations
+
+import time
+from typing import Any
+
+from app.sheets_service import (
+    SheetService,
+    _extract_headers_and_records,
+    _parse_csv_text,
+    extract_google_sheet_gid,
+    extract_google_spreadsheet_id,
+    filter_records_for_role,
+    sanitize_mention_key,
+)
+
+
+def _sample_workbooks() -> list[dict[str, Any]]:
+    return [
+        {
+            "mentionKey": "OPD_RFM",
+            "workbookTitle": "OPD_RFM",
+            "tabsSummary": "Internal Medicine, Admin_Notes",
+            "tabNames": ["Internal Medicine", "Admin_Notes"],
+            "rowCount": 4,
+            "headers": [
+                "_Tab",
+                "No.",
+                "Client Name",
+                "Admission Status",
+                "Internal Notes",
+                "SSN",
+                "Access Role",
+            ],
+            "rows": [
+                {
+                    "_Tab": "Internal Medicine",
+                    "No.": "1",
+                    "Client Name": "Public Patient A",
+                    "Admission Status": "Active",
+                    "Internal Notes": "TOP_SECRET_INTERNAL_NOTE_A",
+                    "SSN": "999-00-1111",
+                    "Access Role": "user",
+                },
+                {
+                    "_Tab": "Internal Medicine",
+                    "No.": "2",
+                    "Client Name": "Restricted Executive B",
+                    "Admission Status": "Active",
+                    "Internal Notes": "EXECUTIVE_VIP_RECORD",
+                    "SSN": "999-00-2222",
+                    "Access Role": "Admin Only",
+                },
+                {
+                    "_Tab": "Admin_Notes",
+                    "No.": "3",
+                    "Client Name": "Hidden Tab Patient D",
+                    "Admission Status": "Audit",
+                    "Internal Notes": "RESTRICTED_TAB_SECRET",
+                    "SSN": "999-00-4444",
+                    "Access Role": "user",
+                },
+                {
+                    "_Tab": "Internal Medicine",
+                    "No.": "4",
+                    "Client Name": "Standard Patient C",
+                    "Admission Status": "Discharged",
+                    "Internal Notes": "CONFIDENTIAL_BILLING_HOLD",
+                    "SSN": "999-00-3333",
+                    "Access Role": "public",
+                },
+            ],
+            "sharedUrl": "https://docs.google.com/spreadsheets/d/1testClinicalSheetId_0000000000000000000001/edit",
+            "spreadsheetId": "1testClinicalSheetId_0000000000000000000001",
+            "connectionState": "Connected",
+            "accessScope": "user",
+            "lastSyncedAt": "20:00",
+        },
+        {
+            "mentionKey": "Admin_Payroll_Audit",
+            "workbookTitle": "Admin_Payroll_Audit",
+            "tabsSummary": "Payroll_2026",
+            "tabNames": ["Payroll_2026"],
+            "rowCount": 1,
+            "headers": ["Staff", "Salary", "Admin_Notes"],
+            "rows": [
+                {
+                    "Staff": "Dr. Director",
+                    "Salary": "$450,000",
+                    "Admin_Notes": "BOARD_COMPENSATION_SECRET",
+                }
+            ],
+            "sharedUrl": "https://docs.google.com/spreadsheets/d/1adminSheetId9876543210/edit",
+            "spreadsheetId": "1adminSheetId9876543210",
+            "connectionState": "Connected",
+            "accessScope": "admin",
+            "lastSyncedAt": "20:00",
+        },
+    ]
+
+
+def test_user_role_strips_restricted_workbooks_tabs_columns_and_rows() -> None:
+    """Verifies that 'user' role never receives admin workbooks, restricted _Tab rows, columns, or admin rows, while keeping 'Internal Medicine'."""
+    service = SheetService()
+    service.set_cached_workbooks(_sample_workbooks())
+
+    user_workbooks = service.get_workbooks_for_role(role="user")
+    assert len(user_workbooks) == 1
+
+    opd = user_workbooks[0]
+    assert opd["workbookTitle"] == "OPD_RFM"
+    assert opd["tabNames"] == ["Internal Medicine"]
+    assert "Admin_Notes" not in opd["tabsSummary"]
+    assert "Internal Notes" not in opd["headers"]
+    assert "SSN" not in opd["headers"]
+
+    assert len(opd["rows"]) == 2
+    client_names = [r["Client Name"] for r in opd["rows"]]
+    assert "Public Patient A" in client_names
+    assert "Standard Patient C" in client_names
+    assert "Restricted Executive B" not in client_names
+    assert "Hidden Tab Patient D" not in client_names
+
+    prompt_context = service.build_system_instruction(role="user")
+    assert "TOP_SECRET_INTERNAL_NOTE_A" not in prompt_context
+    assert "EXECUTIVE_VIP_RECORD" not in prompt_context
+    assert "RESTRICTED_TAB_SECRET" not in prompt_context
+    assert "CONFIDENTIAL_BILLING_HOLD" not in prompt_context
+    assert "BOARD_COMPENSATION_SECRET" not in prompt_context
+    assert "999-00-1111" not in prompt_context
+    assert "Public Patient A" in prompt_context
+
+
+def test_admin_role_retains_full_access_to_all_workbooks_and_columns() -> None:
+    """Verifies that 'admin' role receives all workbooks, columns, and rows."""
+    service = SheetService()
+    service.set_cached_workbooks(_sample_workbooks())
+
+    admin_workbooks = service.get_workbooks_for_role(role="admin")
+    assert len(admin_workbooks) == 2
+
+    prompt_context = service.build_system_instruction(role="admin")
+    assert "TOP_SECRET_INTERNAL_NOTE_A" in prompt_context
+    assert "EXECUTIVE_VIP_RECORD" in prompt_context
+    assert "BOARD_COMPENSATION_SECRET" in prompt_context
+    assert "Admin_Payroll_Audit" in prompt_context
+
+
+def test_filter_records_does_not_mutate_input() -> None:
+    """Ensures immutability: filter_records_for_role must never mutate original dicts."""
+    original = _sample_workbooks()
+    _ = filter_records_for_role(original, role="user")
+    assert len(original[0]["rows"]) == 4
+    assert "Internal Notes" in original[0]["headers"]
+
+
+def test_ttl_expiration_and_refresh_callback() -> None:
+    """Verifies TTL expiration triggers the registered refresh callback on get_cached_workbooks and sync_now."""
+    service = SheetService(ttl_seconds=0)
+    calls = 0
+
+    def refresh_cb() -> list[dict[str, Any]]:
+        nonlocal calls
+        calls += 1
+        data = _sample_workbooks()
+        service.set_cached_workbooks(data)
+        return data
+
+    service.register_refresh_callback(refresh_cb)
+    assert service.is_expired() is True
+    workbooks = service.get_cached_workbooks()
+    assert len(workbooks) == 2
+    assert calls == 1
+
+    time.sleep(0.01)
+    assert service.is_expired() is True
+    synced = service.sync_now()
+    assert len(synced) == 2
+    assert calls == 2
+
+
+def test_csv_parsing_and_spreadsheet_id_extraction() -> None:
+    url = "https://docs.google.com/spreadsheets/d/1testClinicalSheetId_0000000000000000000001/edit?gid=61588946#gid=61588946"
+    assert (
+        extract_google_spreadsheet_id(url)
+        == "1testClinicalSheetId_0000000000000000000001"
+    )
+    assert extract_google_sheet_gid(url) == "61588946"
+    assert extract_google_sheet_gid("https://docs.google.com/spreadsheets/d/123") is None
+    assert (
+        extract_google_spreadsheet_id("1testClinicalSheetId_0000000000000000000001")
+        == "1testClinicalSheetId_0000000000000000000001"
+    )
+    assert extract_google_spreadsheet_id("") is None
+    assert extract_google_spreadsheet_id("invalid") is None
+    assert sanitize_mention_key("  PWUDs Dashboard (2026) ") == "PWUDs_Dashboard_2026"
+    assert _extract_headers_and_records([]) == ([], [])
+
+    csv_raw = "\nTitle Banner,,\nNo.,Client,Status\n1,Alice,Active\n2,Bob,Pending\n"
+    grid = _parse_csv_text(csv_raw)
+    headers, records = _extract_headers_and_records(grid, tab_label="Tab1")
+    assert headers == ["_Tab", "No.", "Client", "Status"]
+    assert len(records) == 2
+    assert records[0]["_Tab"] == "Tab1"
+    assert records[0]["Client"] == "Alice"
+
+
+def test_discover_and_fetch_public_tabs_via_mock_httpx(monkeypatch) -> None:
+    """Covers discover_public_sheet_tabs and fetch_workbook_from_google with mocked httpx."""
+    from types import SimpleNamespace
+    import app.sheets_service as ss
+
+    class FakeHttpClient:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        def __enter__(self) -> "FakeHttpClient":
+            return self
+
+        def __exit__(self, *_args: Any) -> None:
+            pass
+
+        def get(self, url: str) -> Any:
+            if "/htmlview" in url:
+                html = 'items.push({name: "OPD_RFM", gid: "101"}); items.push({name: "Res_RFM", gid: "202"});'
+                return SimpleNamespace(status_code=200, text=html)
+            if "gviz/tq" in url:
+                csv_data = "No.,Client,Status\n1,Patient X,Active\n2,Patient Y,Discharged\n"
+                return SimpleNamespace(status_code=200, text=csv_data)
+            return SimpleNamespace(status_code=404, text="")
+
+    monkeypatch.setattr(ss.httpx, "Client", FakeHttpClient)
+
+    service = SheetService()
+    wb = service.fetch_workbook_from_google(
+        spreadsheet_id="1testClinicalSheetId_0000000000000000000001",
+        workbook_title="Clinical Registry",
+        shared_url="https://docs.google.com/spreadsheets/d/1testClinicalSheetId_0000000000000000000001/edit",
+    )
+    assert wb["workbookTitle"] == "Clinical Registry"
+    assert wb["tabNames"] == ["OPD_RFM", "Res_RFM"]
+    assert wb["rowCount"] == 4
+    assert "_Tab" in wb["headers"]
+
+
+def test_compact_query_ranking_finds_rows_beyond_300_while_enforcing_rbac() -> None:
+    """Verifies query-aware row ranking searches all permitted rows (>300) while hiding restricted rows."""
+    rows = [
+        {
+            "No.": str(i),
+            "Client": f"Patient_{i}",
+            "Notes": "UNIQUE_CARDIOLOGY_TARGET" if i == 450 else "Routine",
+            "Access Role": "user",
+        }
+        for i in range(1, 501)
+    ]
+    rows.append(
+        {
+            "No.": "501",
+            "Client": "VIP_Hidden",
+            "Notes": "UNIQUE_CARDIOLOGY_TARGET SECRET_ADMIN_ONLY",
+            "Access Role": "admin",
+        }
+    )
+    service = SheetService()
+    service.set_cached_workbooks(
+        [
+            {
+                "mentionKey": "Registry",
+                "workbookTitle": "Registry",
+                "tabsSummary": "Sheet1",
+                "tabNames": ["Sheet1"],
+                "rowCount": len(rows),
+                "headers": ["No.", "Client", "Notes", "Access Role"],
+                "rows": rows,
+                "sharedUrl": "https://docs.google.com/spreadsheets/d/1testClinicalSheetId_0000000000000000000001/edit",
+                "spreadsheetId": "1testClinicalSheetId_0000000000000000000001",
+                "connectionState": "Connected",
+                "accessScope": "user",
+                "lastSyncedAt": "20:00",
+            }
+        ]
+    )
+    prompt = service.build_system_instruction(
+        role="user", query="Find UNIQUE_CARDIOLOGY_TARGET"
+    )
+    assert "Patient_450" in prompt
+    assert "VIP_Hidden" not in prompt
+    assert "SECRET_ADMIN_ONLY" not in prompt
+    assert "Shown Rows: 1" in prompt
+
+    sheet_fallback_prompt = service.build_system_instruction(
+        role="user", query="list rows from @Registry"
+    )
+    assert "Shown Rows: 5" in sheet_fallback_prompt
+
+    casual_prompt = service.build_system_instruction(role="user", query="hi")
+    assert "does not require reading spreadsheet rows" in casual_prompt
+    assert "Patient_1" not in casual_prompt
+
+    general_medical = service.build_system_instruction(
+        role="user", query="what is normal blood pressure?"
+    )
+    assert "does not require reading spreadsheet rows" in general_medical
+
+    probe_restricted = service.build_system_instruction(
+        role="user", query="SECRET_ADMIN_ONLY"
+    )
+    assert "does not require reading spreadsheet rows" in probe_restricted
+    assert "SECRET_ADMIN_ONLY" not in probe_restricted
+

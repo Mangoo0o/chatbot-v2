@@ -1,0 +1,373 @@
+"""Integration tests for JWT Auth, Admin Google Sheet Link Registry, and DB persistence."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import replace
+import json
+from typing import Iterator
+
+from fastapi.testclient import TestClient
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from app.auth import seed_initial_admin
+from app.config import settings
+from app.database import Base, get_db
+from app.main import app
+from app.sheets_service import sheet_service
+
+TEST_ENGINE = create_engine(
+    "sqlite:///:memory:",
+    connect_args={"check_same_thread": False},
+    poolclass=StaticPool,
+)
+TestingSessionLocal = sessionmaker(
+    autocommit=False, autoflush=False, bind=TEST_ENGINE
+)
+
+
+def _override_get_db() -> Iterator[Session]:
+    db = TestingSessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+@contextmanager
+def _make_client() -> Iterator[TestClient]:
+    Base.metadata.drop_all(bind=TEST_ENGINE)
+    Base.metadata.create_all(bind=TEST_ENGINE)
+    sheet_service.set_cached_workbooks([])
+    app.dependency_overrides[get_db] = _override_get_db
+    try:
+        with TestClient(app) as client:
+            with TestingSessionLocal() as db:
+                seed_initial_admin(db)
+            yield client
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+
+
+def _login_admin(client: TestClient) -> dict[str, str]:
+    res = client.post(
+        "/api/auth/login",
+        json={
+            "email": settings.admin_email,
+            "password": settings.admin_password,
+        },
+    )
+    assert res.status_code == 200
+    token = res.json()["access_token"]
+    return {"Authorization": f"Bearer {token}"}
+
+
+def test_get_db_generator_rollback_on_exception() -> None:
+    """Covers app/database.py get_db yield and rollback on exception."""
+    gen = get_db()
+    session = next(gen)
+    assert session is not None
+    with pytest.raises(RuntimeError):
+        gen.throw(RuntimeError("simulated route error"))
+
+
+def test_signup_login_and_admin_role_management() -> None:
+    with _make_client() as client:
+        health = client.get("/api/health")
+        assert health.status_code == 200
+        assert health.json()["status"] == "ok"
+
+        unauth_admin = client.get("/api/admin/users")
+        assert unauth_admin.status_code == 401
+
+        unauth_chat = client.get("/api/chat/threads")
+        assert unauth_chat.status_code == 401
+
+        signup_res = client.post(
+            "/api/auth/signup",
+            json={"email": "clinician@medaxis.org", "password": "securepassword123"},
+        )
+        assert signup_res.status_code == 201
+        signup_data = signup_res.json()
+        assert signup_data["user"]["role"] == "user"
+        user_token = signup_data["access_token"]
+        user_Id = signup_data["user"]["id"]
+        user_headers = {"Authorization": f"Bearer {user_token}"}
+
+        dup_res = client.post(
+            "/api/auth/signup",
+            json={"email": "clinician@medaxis.org", "password": "securepassword123"},
+        )
+        assert dup_res.status_code == 409
+
+        me_res = client.get("/api/auth/me", headers=user_headers)
+        assert me_res.status_code == 200
+        assert me_res.json()["email"] == "clinician@medaxis.org"
+
+        forbidden_res = client.get("/api/admin/users", headers=user_headers)
+        assert forbidden_res.status_code == 403
+
+        # Test isolated guest access
+        guest_res1 = client.post("/api/auth/guest")
+        assert guest_res1.status_code == 200
+        guest_data1 = guest_res1.json()
+        assert guest_data1["user"]["role"] == "user"
+        assert "@guest.medaxis.local" in guest_data1["user"]["email"]
+
+        guest_res2 = client.post("/api/auth/guest")
+        assert guest_res2.status_code == 200
+        guest_data2 = guest_res2.json()
+        assert guest_data2["user"]["role"] == "user"
+        assert guest_data2["user"]["id"] != guest_data1["user"]["id"]
+
+        # /session never 401s: anonymous -> new guest, authenticated -> same user
+        anon_session = client.post("/api/auth/session")
+        assert anon_session.status_code == 200
+        assert anon_session.json()["user"]["role"] == "user"
+        known_session = client.post("/api/auth/session", headers=user_headers)
+        assert known_session.status_code == 200
+        assert known_session.json()["user"]["id"] == user_Id
+
+        admin_headers = _login_admin(client)
+        users_res = client.get("/api/admin/users", headers=admin_headers)
+        assert users_res.status_code == 200
+        assert len(users_res.json()["users"]) >= 2
+
+        promote_res = client.patch(
+            f"/api/admin/users/{user_Id}/role",
+            json={"role": "admin"},
+            headers=admin_headers,
+        )
+        assert promote_res.status_code == 200
+        assert promote_res.json()["role"] == "admin"
+
+        logout_res = client.post("/api/auth/logout")
+        assert logout_res.status_code == 200
+
+
+def test_sheet_link_registry_sync_and_chat_sse_stream(monkeypatch) -> None:
+    from app import gemini_service, sheets_service
+
+    monkeypatch.setattr(
+        gemini_service,
+        "settings",
+        replace(settings, gemini_api_key=""),
+    )
+
+    def fake_fetch_workbook(
+        spreadsheet_id: str,
+        workbook_title: str,
+        shared_url: str,
+        requested_tabs: list[str] | None = None,
+        access_scope: str = "admin",
+    ) -> dict:
+        return {
+            "mentionKey": "try",
+            "workbookTitle": workbook_title,
+            "tabsSummary": "Primary Tab",
+            "tabNames": requested_tabs or ["Primary Tab"],
+            "tabCount": 1,
+            "rowCount": 3,
+            "headers": ["No.", "Client", "Status"],
+            "rows": [
+                {"No.": "1", "Client": "Record A", "Status": "Active"},
+                {"No.": "2", "Client": "Record B", "Status": "Complete"},
+                {"No.": "3", "Client": "Record C", "Status": "Active"},
+            ],
+            "sharedUrl": shared_url,
+            "spreadsheetId": spreadsheet_id,
+            "connectionState": "Connected",
+            "accessScope": access_scope,
+            "lastSyncedAt": "21:10",
+        }
+
+    monkeypatch.setattr(
+        sheets_service.sheet_service,
+        "fetch_workbook_from_google",
+        fake_fetch_workbook,
+    )
+
+    with _make_client() as client:
+        admin_headers = _login_admin(client)
+
+        initial = client.get("/api/admin/sheets/links", headers=admin_headers)
+        assert initial.status_code == 200
+        assert initial.json()["workbooks"] == []
+
+        bad_url = client.post(
+            "/api/admin/sheets/links",
+            json={
+                "workbook_title": "bad",
+                "shared_url": "https://example.com/not-a-google-sheet",
+            },
+            headers=admin_headers,
+        )
+        assert bad_url.status_code == 400
+
+        added = client.post(
+            "/api/admin/sheets/links",
+            json={
+                "workbook_title": "try",
+                "mention_key": "try",
+                "shared_url": "https://docs.google.com/spreadsheets/d/1testClinicalSheetId_0000000000000000000001/edit?usp=sharing",
+                "spreadsheet_id": "1testClinicalSheetId_0000000000000000000001",
+                "tabs": [],
+            },
+            headers=admin_headers,
+        )
+        assert added.status_code == 200
+        workbooks = added.json()["workbooks"]
+        assert len(workbooks) == 1
+        assert workbooks[0]["workbookTitle"] == "try"
+        assert workbooks[0]["rowCount"] == 3
+        saved_id = workbooks[0]["id"]
+
+        updated = client.post(
+            "/api/admin/sheets/links",
+            json={
+                "workbook_title": "try",
+                "mention_key": "try",
+                "shared_url": "https://docs.google.com/spreadsheets/d/1testClinicalSheetId_0000000000000000000001/edit?usp=sharing",
+                "spreadsheet_id": "1testClinicalSheetId_0000000000000000000001",
+                "tabs": ["Primary Tab"],
+            },
+            headers=admin_headers,
+        )
+        assert updated.status_code == 200
+        assert len(updated.json()["workbooks"]) == 1
+
+        synced = client.post("/api/admin/sheets/sync", headers=admin_headers)
+        assert synced.status_code == 200
+        assert len(synced.json()["workbooks"]) == 1
+
+        admin_sheets = client.get("/api/chat/sheets", headers=admin_headers)
+        assert admin_sheets.status_code == 200
+        assert len(admin_sheets.json()["workbooks"]) == 1
+
+        chat_res = client.post(
+            "/api/chat/stream",
+            json={
+                "thread_id": "thread-test-1",
+                "message": "Show Record A status from @try",
+                "context_tabs": ["try"],
+                "model": "gemini-3.8-flash",
+            },
+            headers=admin_headers,
+        )
+        assert chat_res.status_code == 200
+        sse_lines = [
+            json.loads(line.removeprefix("data: ").strip())
+            for line in chat_res.text.splitlines()
+            if line.startswith("data: ")
+        ]
+        assert sse_lines[0]["status"] == "thinking"
+        text_chunks = [e["content"] for e in sse_lines if e.get("type") == "text"]
+        assert "Record A" in "".join(text_chunks)
+        assert sse_lines[-1]["type"] == "done"
+
+        threads_res = client.get("/api/chat/threads", headers=admin_headers)
+        assert threads_res.status_code == 200
+        threads = threads_res.json()["threads"]
+        assert len(threads) == 1
+        assert threads[0]["id"] == "thread-test-1"
+        assert len(threads[0]["messages"]) == 2
+
+        user_signup = client.post(
+            "/api/auth/signup",
+            json={"email": "other@medaxis.org", "password": "securepassword123"},
+        )
+        other_headers = {"Authorization": f"Bearer {user_signup.json()['access_token']}"}
+        user_sheets = client.get("/api/chat/sheets", headers=other_headers)
+        assert user_sheets.status_code == 200
+        assert user_sheets.json()["workbooks"] == []
+
+        mixed_mock_rows = {
+            "mentionKey": "MixedSheet",
+            "workbookTitle": "MixedSheet",
+            "tabsSummary": "Internal Medicine, Admin_Notes",
+            "tabNames": ["Internal Medicine", "Admin_Notes"],
+            "tabCount": 2,
+            "rowCount": 2,
+            "headers": ["_Tab", "Client", "SSN", "Access Role"],
+            "rows": [
+                {
+                    "_Tab": "Internal Medicine",
+                    "Client": "Public A",
+                    "SSN": "999-00-1111",
+                    "Access Role": "user",
+                },
+                {
+                    "_Tab": "Admin_Notes",
+                    "Client": "Hidden Admin",
+                    "SSN": "999-00-2222",
+                    "Access Role": "admin",
+                },
+            ],
+            "sharedUrl": "https://docs.google.com/spreadsheets/d/1mixedSheetId1234567890/edit",
+            "spreadsheetId": "1mixedSheetId1234567890",
+            "connectionState": "Connected",
+            "accessScope": "user",
+            "lastSyncedAt": "21:15",
+        }
+        monkeypatch.setattr(
+            sheets_service.sheet_service,
+            "fetch_workbook_from_google",
+            lambda **_kw: mixed_mock_rows,
+        )
+        add_mixed = client.post(
+            "/api/admin/sheets/links",
+            json={
+                "workbook_title": "MixedSheet",
+                "mention_key": "MixedSheet",
+                "shared_url": "https://docs.google.com/spreadsheets/d/1mixedSheetId1234567890/edit",
+                "spreadsheet_id": "1mixedSheetId1234567890",
+                "tabs": [],
+                "access_scope": "user",
+            },
+            headers=admin_headers,
+        )
+        assert add_mixed.status_code == 200
+
+        redacted_res = client.get("/api/chat/sheets", headers=other_headers)
+        assert redacted_res.status_code == 200
+        redacted_wbs = redacted_res.json()["workbooks"]
+        assert len(redacted_wbs) == 1
+        assert redacted_wbs[0]["sharedUrl"] == ""
+        assert redacted_wbs[0]["spreadsheetId"] == ""
+        assert redacted_wbs[0]["rows"] == []
+        assert redacted_wbs[0]["tabNames"] == ["Internal Medicine"]
+        assert "Admin_Notes" not in redacted_wbs[0]["tabsSummary"]
+        assert "SSN" not in redacted_wbs[0]["headers"]
+
+        idor_attempt = client.post(
+            "/api/chat/stream",
+            json={
+                "thread_id": "thread-test-1",
+                "message": "Attempt to hijack admin thread",
+            },
+            headers=other_headers,
+        )
+        assert idor_attempt.status_code == 403
+
+        del_thread = client.delete(
+            "/api/chat/threads/thread-test-1",
+            headers=admin_headers,
+        )
+        assert del_thread.status_code == 200
+
+        del_sheet = client.delete(
+            f"/api/admin/sheets/links/{saved_id}",
+            headers=admin_headers,
+        )
+        assert del_sheet.status_code == 200
+        assert len(del_sheet.json()["workbooks"]) == 1
+
+        del_mixed = client.delete(
+            "/api/admin/sheets/links/MixedSheet",
+            headers=admin_headers,
+        )
+        assert del_mixed.status_code == 200
+        assert del_mixed.json()["workbooks"] == []

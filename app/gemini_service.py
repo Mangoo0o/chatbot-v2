@@ -1,0 +1,565 @@
+"""Gemini 3.8 Flash service using official google-genai Interactions API with hidden thinking SSE."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import json
+import logging
+import re
+import threading
+import time
+from typing import Any, Callable, Iterator
+
+from google import genai
+from google.genai import types
+
+from app.config import settings
+from app.sheets_service import sheet_service
+
+logger = logging.getLogger(__name__)
+
+ALLOWED_GEMINI_MODELS = frozenset(
+    {
+        "gemini-3.8-flash",
+        "gemini-3.8-pro",
+        "gemini-3.5-flash-lite",
+        "gemini-4-argon",
+    }
+)
+FALLBACK_OVERLOAD_MODEL = "gemini-3.5-flash-lite"
+OVERLOAD_COOLDOWN_SECONDS = 120.0
+
+OnStreamComplete = Callable[[str, str | None], None]
+
+_CLIENT_CACHE: dict[str, genai.Client] = {}
+_CLIENT_CACHE_LOCK = threading.Lock()
+_OVERLOAD_COOLDOWN_UNTIL: dict[str, float] = {}
+
+
+@dataclass(frozen=True)
+class ChatStreamRequestContext:
+    """Encapsulates parameters for a single Gemini SSE chat stream."""
+
+    prompt: str
+    role: str
+    conversation_id: str
+    model_name: str = "gemini-3.5-flash-lite"
+    previous_interaction_id: str | None = None
+    context_tabs: list[str] = field(default_factory=list)
+    recent_history: tuple[tuple[str, str], ...] = ()
+    on_complete: OnStreamComplete | None = None
+
+
+def _get_genai_client(api_key: str) -> genai.Client:
+    with _CLIENT_CACHE_LOCK:
+        client = _CLIENT_CACHE.get(api_key)
+        if client is None:
+            client = genai.Client(api_key=api_key)
+            _CLIENT_CACHE[api_key] = client
+        return client
+
+
+def format_sse_event(payload: dict[str, Any]) -> str:
+    """Formats a dictionary as a Server-Sent Events (SSE) data frame."""
+    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+def _is_thought_part(obj: Any) -> bool:
+    """Returns True if an interaction chunk or delta represents internal model thinking."""
+    if obj is None:
+        return False
+
+    part_type = getattr(obj, "type", None) or (
+        obj.get("type") if isinstance(obj, dict) else None
+    )
+    if isinstance(part_type, str) and "thought" in part_type.lower():
+        return True
+
+    thought_flag = getattr(obj, "thought", None)
+    if thought_flag is None and isinstance(obj, dict):
+        thought_flag = obj.get("thought")
+    if thought_flag is True:
+        return True
+
+    if (
+        getattr(obj, "thought_summary", None) is not None
+        or (isinstance(obj, dict) and obj.get("thought_summary") is not None)
+    ):
+        return True
+
+    return False
+
+
+def _extract_visible_text_from_event(
+    event: Any,
+    in_thought_step: bool = False,
+) -> tuple[str | None, str | None, bool]:
+    """Extracts only visible answer text from a Gemini stream event, suppressing thought tokens."""
+    interaction_id: str | None = None
+    event_type = getattr(event, "event_type", None) or getattr(
+        event, "type", None
+    )
+    if event_type is None and isinstance(event, dict):
+        event_type = event.get("event_type") or event.get("type")
+
+    interaction_obj = getattr(event, "interaction", None) or (
+        event.get("interaction") if isinstance(event, dict) else None
+    )
+    if interaction_obj is not None:
+        interaction_id = getattr(interaction_obj, "id", None) or (
+            interaction_obj.get("id")
+            if isinstance(interaction_obj, dict)
+            else None
+        )
+
+    if isinstance(event_type, str):
+        lowered = event_type.lower()
+        if lowered == "step.start":
+            step_obj = getattr(event, "step", None) or (
+                event.get("step") if isinstance(event, dict) else None
+            )
+            step_type = getattr(step_obj, "type", None) or (
+                step_obj.get("type") if isinstance(step_obj, dict) else None
+            )
+            if _is_thought_part(step_obj) or (
+                isinstance(step_type, str) and "thought" in step_type.lower()
+            ):
+                return None, interaction_id, True
+        elif lowered == "step.stop":
+            return None, interaction_id, False
+        elif lowered == "error":
+            err_obj = getattr(event, "error", None) or (
+                event.get("error") if isinstance(event, dict) else "Stream error"
+            )
+            raise RuntimeError(f"Gemini interaction stream error: {err_obj}")
+        elif "thought" in lowered:
+            return None, interaction_id, in_thought_step
+
+    if in_thought_step or _is_thought_part(event):
+        return None, interaction_id, in_thought_step
+
+    delta = getattr(event, "delta", None) or (
+        event.get("delta") if isinstance(event, dict) else None
+    )
+    if delta is not None:
+        if _is_thought_part(delta):
+            return None, interaction_id, in_thought_step
+        delta_text = getattr(delta, "text", None) or (
+            delta.get("text") if isinstance(delta, dict) else None
+        )
+        if isinstance(delta_text, str) and delta_text:
+            return delta_text, interaction_id, in_thought_step
+
+    direct_text = getattr(event, "text", None) or (
+        event.get("text") if isinstance(event, dict) else None
+    )
+    if isinstance(direct_text, str) and direct_text:
+        return direct_text, interaction_id, in_thought_step
+
+    return None, interaction_id, in_thought_step
+
+
+def _build_local_sheet_answer(
+    prompt: str,
+    role: str,
+    context_tabs: list[str] | None = None,
+) -> str:
+    """Synthesizes a response directly from RBAC-filtered Google Sheet rows when offline."""
+    workbooks = sheet_service.get_workbooks_for_role(role=role)
+    if context_tabs:
+        normalized_requested = {t.lower() for t in context_tabs}
+        workbooks = [
+            wb
+            for wb in workbooks
+            if wb.get("mentionKey", "").lower() in normalized_requested
+            or wb.get("workbookTitle", "").lower() in normalized_requested
+        ]
+
+    if not workbooks:
+        return (
+            "No accessible Google Sheets are connected for your current role. "
+            "Open **Connect Google Sheets** to paste a shared Google Sheet link (`https://docs.google.com/spreadsheets/d/...`)."
+        )
+
+    cleaned_query = re.sub(r"@[a-zA-Z0-9_-]+", "", prompt).strip().lower()
+    stopwords = {
+        "the", "and", "for", "from", "with", "what", "who", "how", "many",
+        "show", "list", "all", "are", "in", "of", "to", "is", "on", "sheet", "tab",
+    }
+    terms = [
+        t for t in re.split(r"[^a-z0-9]+", cleaned_query)
+        if len(t) >= 2 and t not in stopwords
+    ]
+
+    summary_lines: list[str] = []
+    matched_entries: list[str] = []
+
+    for wb in workbooks:
+        wb_title = wb.get("workbookTitle", "Workbook")
+        mention = wb.get("mentionKey", "Sheet")
+        rows = wb.get("rows", [])
+        headers = wb.get("headers", [])
+        summary_lines.append(
+            f"- **{wb_title}** (`@{mention}`) — {len(rows)} row(s), {len(headers)} column(s) (`{wb.get('tabsSummary', 'Primary Tab')}`)"
+        )
+        for idx, row in enumerate(rows):
+            haystack = " ".join(
+                f"{k} {v}".lower() for k, v in row.items() if str(v).strip()
+            )
+            score = (
+                sum(1 for term in terms if term in haystack)
+                if terms
+                else (1 if idx < 5 else 0)
+            )
+            if score > 0 and len(matched_entries) < 8:
+                pairs = [
+                    f"**{k}**: {v}"
+                    for k, v in list(row.items())[:8]
+                    if str(v).strip()
+                ]
+                matched_entries.append(
+                    f"1. `{wb_title}` (Row {idx + 1}): " + " · ".join(pairs)
+                )
+
+    response_parts = [
+        f"### Live Google Sheet Analysis (`{role.upper()}` scope)",
+        "Connected workbooks in scope:",
+        *summary_lines,
+    ]
+    if matched_entries:
+        response_parts.append("\n**Matching Live Records:**")
+        response_parts.extend(matched_entries)
+    else:
+        response_parts.append(
+            "\nNo exact keyword match found for your query terms. Try referencing a specific column value or `@Workbook` token."
+        )
+    return "\n".join(response_parts)
+
+
+def _resolve_stream_context(
+    ctx_or_prompt: ChatStreamRequestContext | str,
+    role: str,
+    conversation_id: str,
+    model_name: str,
+    previous_interaction_id: str | None,
+    context_tabs: list[str] | None,
+    on_complete: OnStreamComplete | None,
+) -> ChatStreamRequestContext:
+    if isinstance(ctx_or_prompt, ChatStreamRequestContext):
+        return ctx_or_prompt
+    return ChatStreamRequestContext(
+        prompt=ctx_or_prompt,
+        role=role,
+        conversation_id=conversation_id,
+        model_name=model_name,
+        previous_interaction_id=previous_interaction_id,
+        context_tabs=context_tabs or [],
+        on_complete=on_complete,
+    )
+
+
+def _stream_gemini_interaction(
+    client: genai.Client,
+    ctx: ChatStreamRequestContext,
+    system_instruction: str,
+    model_override: str | None = None,
+    include_previous_id: bool = True,
+) -> Iterator[tuple[str | None, str | None]]:
+    effective_model = model_override or (
+        ctx.model_name
+        if ctx.model_name in ALLOWED_GEMINI_MODELS
+        else settings.gemini_model
+    )
+    create_kwargs: dict[str, Any] = {
+        "model": effective_model,
+        "input": ctx.prompt,
+        "system_instruction": system_instruction,
+        "stream": True,
+        "timeout": 12.0,
+        "generation_config": {
+            "thinking_level": settings.gemini_thinking_level or "medium",
+            "thinking_summaries": "none",
+        },
+    }
+    if include_previous_id and ctx.previous_interaction_id:
+        create_kwargs["previous_interaction_id"] = ctx.previous_interaction_id
+
+    stream = client.interactions.create(**create_kwargs)
+    in_thought_step = False
+    for event in stream:
+        visible_text, maybe_id, in_thought_step = (
+            _extract_visible_text_from_event(
+                event, in_thought_step=in_thought_step
+            )
+        )
+        yield visible_text, maybe_id
+
+
+def _build_generate_contents(ctx: ChatStreamRequestContext) -> list[dict[str, Any]]:
+    contents: list[dict[str, Any]] = []
+    for sender, text in ctx.recent_history[-6:]:
+        role = "model" if sender == "assistant" else "user"
+        contents.append({"role": role, "parts": [{"text": text}]})
+    contents.append({"role": "user", "parts": [{"text": ctx.prompt}]})
+    return contents
+
+
+def _extract_visible_chunk_text(chunk: Any) -> str:
+    """Extracts non-thought text from a generate_content_stream chunk."""
+    candidates = getattr(chunk, "candidates", None) or []
+    parts_out: list[str] = []
+    for candidate in candidates:
+        content = getattr(candidate, "content", None)
+        parts = getattr(content, "parts", None) or []
+        for part in parts:
+            if getattr(part, "thought", False):
+                continue
+            part_text = getattr(part, "text", None)
+            if isinstance(part_text, str) and part_text:
+                parts_out.append(part_text)
+    if candidates:
+        return "".join(parts_out)
+    if getattr(chunk, "thought", False):
+        return ""
+    fallback = getattr(chunk, "text", None)
+    return fallback if isinstance(fallback, str) else ""
+
+
+def _stream_fast_generate_content(
+    client: genai.Client,
+    ctx: ChatStreamRequestContext,
+    system_instruction: str,
+    model_name: str = FALLBACK_OVERLOAD_MODEL,
+) -> Iterator[tuple[str | None, str | None]]:
+    """Streams ultra-low-latency visible tokens via models.generate_content_stream."""
+    config = types.GenerateContentConfig(
+        system_instruction=system_instruction,
+        http_options=types.HttpOptions(timeout=12_000),
+        thinking_config=types.ThinkingConfig(
+            thinking_level="MINIMAL",
+            include_thoughts=False,
+        ),
+    )
+    stream = client.models.generate_content_stream(
+        model=model_name,
+        contents=_build_generate_contents(ctx),
+        config=config,
+    )
+    for chunk in stream:
+        text = _extract_visible_chunk_text(chunk)
+        if text:
+            yield text, None
+
+
+def _is_transient_overload_error(exc: Exception) -> bool:
+    status_code = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    if status_code in (429, 500, 502, 503, 504):
+        return True
+    return type(exc).__name__ in {
+        "APITimeoutError",
+        "InternalServerError",
+        "ServerError",
+    }
+
+
+def _sanitized_api_notice(exc: Exception) -> str:
+    """Returns a non-sensitive diagnostic notice when Gemini API returns an error."""
+    status_code = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    if status_code == 402:
+        return (
+            "> **Gemini API Notice (HTTP 402):** Your AI Studio project's "
+            "prepayment credits are depleted. Top up at https://ai.studio/projects "
+            "or switch to a Free Tier project, then retry. Showing live local sheet "
+            "search below.\n\n"
+        )
+    if status_code in (401, 403):
+        return (
+            "> **Gemini API Notice (Auth):** Your `GEMINI_API_KEY` was rejected. "
+            "Verify the key in https://aistudio.google.com/apikey and update `.env`.\n\n"
+        )
+    if status_code == 429:
+        return (
+            "> **Gemini API Notice (Quota):** Gemini API rate limit reached. "
+            "Showing live local sheet search below.\n\n"
+        )
+    if _is_transient_overload_error(exc):
+        return (
+            "> **Gemini API Notice (High Demand):** Gemini servers are currently "
+            "overloaded. Showing live local sheet search below.\n\n"
+        )
+    return (
+        "> **Gemini API Notice:** Live Gemini request could not complete. "
+        "Showing live local sheet search below.\n\n"
+    )
+
+
+def _is_model_in_cooldown(model_name: str) -> bool:
+    with _CLIENT_CACHE_LOCK:
+        until = _OVERLOAD_COOLDOWN_UNTIL.get(model_name, 0.0)
+    return time.monotonic() < until
+
+
+def _mark_model_cooldown(model_name: str) -> None:
+    with _CLIENT_CACHE_LOCK:
+        _OVERLOAD_COOLDOWN_UNTIL[model_name] = (
+            time.monotonic() + OVERLOAD_COOLDOWN_SECONDS
+        )
+
+
+def _run_gemini_with_failover(
+    client: genai.Client,
+    resolved: ChatStreamRequestContext,
+    system_instruction: str,
+) -> Iterator[tuple[str | None, str | None]]:
+    """Streams from primary Gemini model with instant fast-path and overload cooldown failover."""
+    primary_model = (
+        resolved.model_name
+        if resolved.model_name in ALLOWED_GEMINI_MODELS
+        else settings.gemini_model
+    )
+    has_models_api = hasattr(client, "models")
+    if primary_model == FALLBACK_OVERLOAD_MODEL and has_models_api:
+        yield from _stream_fast_generate_content(
+            client, resolved, system_instruction, model_name=primary_model
+        )
+        return
+
+    if (
+        primary_model != FALLBACK_OVERLOAD_MODEL
+        and _is_model_in_cooldown(primary_model)
+        and has_models_api
+    ):
+        yield from _stream_fast_generate_content(
+            client,
+            resolved,
+            system_instruction,
+            model_name=FALLBACK_OVERLOAD_MODEL,
+        )
+        return
+
+    emitted_any = False
+    try:
+        for visible_text, maybe_id in _stream_gemini_interaction(
+            client, resolved, system_instruction, model_override=primary_model
+        ):
+            if visible_text:
+                emitted_any = True
+            yield visible_text, maybe_id
+        return
+    except Exception as exc:
+        if (
+            emitted_any
+            or not _is_transient_overload_error(exc)
+            or primary_model == FALLBACK_OVERLOAD_MODEL
+        ):
+            raise
+        _mark_model_cooldown(primary_model)
+        logger.warning(
+            "Primary model %s hit transient %s; failing over to %s",
+            primary_model,
+            type(exc).__name__,
+            FALLBACK_OVERLOAD_MODEL,
+        )
+
+    if has_models_api:
+        yield from _stream_fast_generate_content(
+            client,
+            resolved,
+            system_instruction,
+            model_name=FALLBACK_OVERLOAD_MODEL,
+        )
+    else:
+        yield from _stream_gemini_interaction(
+            client,
+            resolved,
+            system_instruction,
+            model_override=FALLBACK_OVERLOAD_MODEL,
+            include_previous_id=False,
+        )
+
+
+def generate_chat_sse_stream(
+    ctx: ChatStreamRequestContext | str = "",
+    *,
+    prompt: str = "",
+    role: str = "user",
+    conversation_id: str = "",
+    model_name: str = "gemini-3.8-flash",
+    previous_interaction_id: str | None = None,
+    context_tabs: list[str] | None = None,
+    on_complete: OnStreamComplete | None = None,
+) -> Iterator[str]:
+    """Yields SSE events: initial thinking status, visible text chunks only, and done event."""
+    resolved = _resolve_stream_context(
+        ctx if isinstance(ctx, ChatStreamRequestContext) else (prompt or ctx),
+        role,
+        conversation_id,
+        model_name,
+        previous_interaction_id,
+        context_tabs,
+        on_complete,
+    )
+    yield format_sse_event({"status": "thinking"})
+
+    system_instruction = sheet_service.build_system_instruction(
+        role=resolved.role,
+        context_tabs=resolved.context_tabs,
+        query=resolved.prompt,
+    )
+    accumulated_text: list[str] = []
+    latest_interaction_id: str | None = resolved.previous_interaction_id
+    api_key = settings.gemini_api_key
+
+    if api_key:
+        try:
+            client = _get_genai_client(api_key)
+            for visible_text, maybe_id in _run_gemini_with_failover(
+                client, resolved, system_instruction
+            ):
+                if maybe_id:
+                    latest_interaction_id = maybe_id
+                if visible_text:
+                    accumulated_text.append(visible_text)
+                    yield format_sse_event(
+                        {"type": "text", "content": visible_text}
+                    )
+        except Exception as exc:
+            logger.error(
+                "Gemini stream failed for conversation %s: %s",
+                resolved.conversation_id,
+                type(exc).__name__,
+            )
+            if not accumulated_text:
+                fallback_text = _sanitized_api_notice(exc) + _build_local_sheet_answer(
+                    prompt=resolved.prompt,
+                    role=resolved.role,
+                    context_tabs=resolved.context_tabs,
+                )
+                accumulated_text.append(fallback_text)
+                yield format_sse_event(
+                    {"type": "text", "content": fallback_text}
+                )
+            else:
+                notice = "\n\n*(Stream interrupted; partial response shown above.)*"
+                accumulated_text.append(notice)
+                yield format_sse_event({"type": "text", "content": notice})
+    else:
+        fallback_text = _build_local_sheet_answer(
+            prompt=resolved.prompt,
+            role=resolved.role,
+            context_tabs=resolved.context_tabs,
+        )
+        accumulated_text.append(fallback_text)
+        yield format_sse_event({"type": "text", "content": fallback_text})
+
+    full_text = "".join(accumulated_text)
+    if resolved.on_complete is not None:
+        resolved.on_complete(full_text, latest_interaction_id)
+
+    yield format_sse_event(
+        {
+            "type": "done",
+            "conversation_id": resolved.conversation_id,
+            "interaction_id": latest_interaction_id,
+        }
+    )

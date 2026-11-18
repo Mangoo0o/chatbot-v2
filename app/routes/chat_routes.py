@@ -1,0 +1,271 @@
+"""Chat routes for conversation threads and Gemini 3.8 Flash SSE streaming."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any
+import uuid
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session, selectinload
+
+from app.auth import get_current_user
+from app.database import get_db
+from app.gemini_service import ChatStreamRequestContext, generate_chat_sse_stream
+from app.models import Conversation, Message, User
+from app.routes.admin_routes import (
+    SheetLinksResponse,
+    sync_memory_cache_from_db,
+)
+from app.sheets_service import sheet_service
+
+router = APIRouter(prefix="/api/chat", tags=["chat"])
+
+
+class ChatStreamRequest(BaseModel):
+    """Payload for streaming a chat prompt against connected Google Sheets."""
+
+    thread_id: str = Field(default="")
+    message: str = Field(..., min_length=1)
+    context_tabs: list[str] = Field(default_factory=list)
+    model: str = Field(default="gemini-3.8-flash")
+
+
+class ChatMessageOut(BaseModel):
+    """Serialized chat turn message."""
+
+    id: str
+    sender: str
+    text: str
+    timestamp: str
+    roleAtTurn: str
+
+
+class ChatThreadOut(BaseModel):
+    """Serialized conversation thread with messages."""
+
+    id: str
+    title: str
+    updatedAt: str
+    status: str
+    statusLabel: str
+    messages: list[ChatMessageOut]
+
+
+class ThreadListResponse(BaseModel):
+    """Envelope containing user conversation threads."""
+
+    threads: list[ChatThreadOut]
+
+
+class DeleteThreadResponse(BaseModel):
+    """Envelope confirming deletion of a conversation thread."""
+
+    ok: bool
+
+
+@router.get("/sheets", response_model=SheetLinksResponse)
+def list_permitted_sheets(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> SheetLinksResponse:
+    """Lists RBAC-filtered Google Sheet metadata permitted for the authenticated user."""
+    if not sheet_service.get_cached_workbooks():
+        sync_memory_cache_from_db(db)
+    workbooks = sheet_service.get_workbooks_for_role(role=current_user.role)
+    if current_user.role != "admin":
+        workbooks = [
+            {
+                **wb,
+                "sharedUrl": "",
+                "spreadsheetId": "",
+                "rows": [],
+            }
+            for wb in workbooks
+        ]
+    return SheetLinksResponse(workbooks=workbooks)
+
+
+@router.get("/threads", response_model=ThreadListResponse)
+def list_threads(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> ThreadListResponse:
+    """Lists saved conversations strictly owned by the authenticated user."""
+    conversations = (
+        db.query(Conversation)
+        .options(selectinload(Conversation.messages))
+        .filter(Conversation.user_id == current_user.id)
+        .order_by(Conversation.updated_at.desc())
+        .limit(50)
+        .all()
+    )
+    threads = [
+        ChatThreadOut(
+            id=conv.id,
+            title=conv.title,
+            updatedAt=conv.updated_at.isoformat(),
+            status="success",
+            statusLabel="Complete",
+            messages=[
+                ChatMessageOut(
+                    id=msg.id,
+                    sender=msg.sender,
+                    text=msg.text,
+                    timestamp=msg.created_at.isoformat(),
+                    roleAtTurn=msg.role_at_turn,
+                )
+                for msg in conv.messages
+            ],
+        )
+        for conv in conversations
+    ]
+    return ThreadListResponse(threads=threads)
+
+
+@router.delete("/threads/{thread_id}", response_model=DeleteThreadResponse)
+def delete_thread(
+    thread_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> DeleteThreadResponse:
+    """Deletes a conversation thread owned by the authenticated user."""
+    conv = (
+        db.query(Conversation)
+        .filter(
+            Conversation.id == thread_id,
+            Conversation.user_id == current_user.id,
+        )
+        .first()
+    )
+    if conv:
+        db.delete(conv)
+        db.commit()
+    return DeleteThreadResponse(ok=True)
+
+
+def _persist_assistant_turn(
+    db_bind: Any,
+    conv_id: str,
+    effective_role: str,
+    full_text: str,
+    new_interaction_id: str | None,
+) -> None:
+    if not full_text.strip():
+        return
+    with Session(bind=db_bind) as write_db:
+        target_conv = (
+            write_db.query(Conversation)
+            .filter(Conversation.id == conv_id)
+            .first()
+        )
+        if target_conv:
+            if new_interaction_id:
+                target_conv.previous_interaction_id = new_interaction_id
+            target_conv.updated_at = datetime.now(timezone.utc)
+            assistant_msg = Message(
+                conversation_id=conv_id,
+                sender="assistant",
+                text=full_text,
+                role_at_turn=effective_role,
+            )
+            write_db.add(assistant_msg)
+            write_db.commit()
+
+
+def _resolve_or_create_conversation(
+    db: Session,
+    current_user: User,
+    thread_id: str,
+    message: str,
+) -> Conversation:
+    conv = (
+        db.query(Conversation)
+        .options(selectinload(Conversation.messages))
+        .filter(Conversation.id == thread_id)
+        .first()
+    )
+    if conv is not None:
+        if conv.user_id != current_user.id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Not authorized to access this conversation.",
+            )
+        return conv
+
+    title = f"{message[:44]}…" if len(message) > 44 else message
+    new_conv = Conversation(
+        id=thread_id,
+        user_id=current_user.id,
+        title=title,
+    )
+    db.add(new_conv)
+    db.commit()
+    db.refresh(new_conv)
+    return new_conv
+
+
+@router.post("/stream")
+def stream_chat(
+    payload: ChatStreamRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> StreamingResponse:
+    """Streams a Gemini 3.8 Flash response over SSE with hidden thinking and RBAC filtering."""
+    if not sheet_service.get_cached_workbooks():
+        sync_memory_cache_from_db(db)
+
+    effective_role = current_user.role
+    thread_id = payload.thread_id.strip() or f"thread-{uuid.uuid4()}"
+    conv = _resolve_or_create_conversation(
+        db=db,
+        current_user=current_user,
+        thread_id=thread_id,
+        message=payload.message,
+    )
+
+    role_changed = any(
+        msg.role_at_turn != effective_role for msg in (conv.messages or [])
+    )
+    prev_interaction_id = None if role_changed else conv.previous_interaction_id
+    safe_history = tuple(
+        (msg.sender, msg.text)
+        for msg in (conv.messages or [])
+        if msg.role_at_turn == effective_role
+    )[-6:]
+
+    user_msg = Message(
+        conversation_id=conv.id,
+        sender="user",
+        text=payload.message,
+        role_at_turn=effective_role,
+    )
+    db.add(user_msg)
+    db.commit()
+
+    conv_id = conv.id
+    db_bind = db.get_bind()
+    stream_ctx = ChatStreamRequestContext(
+        prompt=payload.message,
+        role=effective_role,
+        conversation_id=conv_id,
+        model_name=payload.model,
+        previous_interaction_id=prev_interaction_id,
+        context_tabs=payload.context_tabs,
+        recent_history=safe_history,
+        on_complete=lambda text, int_id: _persist_assistant_turn(
+            db_bind, conv_id, effective_role, text, int_id
+        ),
+    )
+
+    return StreamingResponse(
+        generate_chat_sse_stream(stream_ctx),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )

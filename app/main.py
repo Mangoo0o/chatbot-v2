@@ -1,0 +1,90 @@
+"""FastAPI application entrypoint for MedAxis Clinical AI."""
+
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, AsyncIterator
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+
+from app.auth import seed_initial_admin
+from app.database import Base, SessionLocal, engine
+from app.routes.admin_routes import router as admin_router
+from app.routes.admin_routes import sync_memory_cache_from_db
+from app.routes.auth_routes import router as auth_router
+from app.routes.chat_routes import router as chat_router
+from app.sheets_service import sheet_service
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+STATIC_DIR = REPO_ROOT / "static"
+TEMPLATES_DIR = REPO_ROOT / "templates"
+
+
+def _refresh_sheet_cache_from_db() -> list[dict[str, Any]]:
+    """Callback registered with SheetService to reload cached workbooks from the DB on TTL expiry."""
+    with SessionLocal() as db:
+        return sync_memory_cache_from_db(db)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    """Initializes database schema, seeds initial Admin user, and hydrates Google Sheet cache."""
+    Base.metadata.create_all(bind=engine)
+    sheet_service.register_refresh_callback(_refresh_sheet_cache_from_db)
+    with SessionLocal() as db:
+        seed_initial_admin(db)
+        sync_memory_cache_from_db(db)
+    yield
+
+
+app = FastAPI(
+    title="MedAxis Clinical AI",
+    description="Google Sheets RBAC & Gemini 3.8 Flash Clinical Workspace API",
+    version="1.0.0",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:8000",
+        "http://127.0.0.1:8000",
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+app.include_router(auth_router)
+app.include_router(admin_router)
+app.include_router(chat_router)
+
+
+@app.get("/api/health")
+def health_check() -> dict[str, Any]:
+    """Health check endpoint for Railway and local readiness monitoring."""
+    return {
+        "status": "ok",
+        "service": "medaxis-clinical-ai",
+        "connected_sheets": len(sheet_service.get_cached_workbooks()),
+    }
+
+
+if STATIC_DIR.is_dir():
+    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+    app.mount("/assets", StaticFiles(directory=str(STATIC_DIR)), name="assets")
+
+
+@app.get("/", include_in_schema=False)
+def serve_spa_index() -> FileResponse:
+    """Serves the compiled React + Astryx SPA from templates/index.html."""
+    index_path = TEMPLATES_DIR / "index.html"
+    if not index_path.is_file():
+        index_path = REPO_ROOT / "index.html"
+    return FileResponse(str(index_path))
