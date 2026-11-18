@@ -1,0 +1,130 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-11-18T19:38:30+08:00",
+  "title": "Design System: MedAxis Clinical AI",
+  "extensions": {
+    "colorMeta": {
+      "primary": {
+        "role": "primary",
+        "displayName": "Gemini Indigo Blue",
+        "canonical": "#4c8df6",
+        "tonalRamp": [
+          "#061b42",
+          "#0b2e6b",
+          "#10428f",
+          "#2563eb",
+          "#4c8df6",
+          "#7baaf7",
+          "#a6c8ff",
+          "#dceaff"
+        ]
+      },
+      "obsidian-body": {
+        "role": "neutral",
+        "displayName": "Obsidian Canvas",
+        "canonical": "#090b10",
+        "tonalRamp": [
+          "#090b10",
+          "#111319",
+          "#12141a",
+          "#1b1e26",
+          "#282c37",
+          "#505257",
+          "#9b9ea3",
+          "#c4c6cb"
+        ]
+      }
+    },
+    "typographyMeta": {
+      "display": {
+        "displayName": "Zero-State Greeting Display",
+        "purpose": "Centered 'Where should we start?' hero headline."
+      },
+      "body": {
+        "displayName": "Clinical Consultation Body",
+        "purpose": "Streaming clinical prose, tables, and prompt suggestions."
+      },
+      "label": {
+        "displayName": "Telemetry & Sheet Token Mono",
+        "purpose": "Google Sheet tab tokens (@Public_Triage_Guidelines) and row counts."
+      }
+    },
+    "shadows": [
+      {
+        "name": "ambient-radial-aura",
+        "value": "radial-gradient(56% 50% at 50% 48%, rgba(36, 68, 168, 0.36) 0%, rgba(20, 38, 102, 0.17) 42%, rgba(9, 11, 16, 0) 76%)",
+        "purpose": "Atmospheric indigo-blue radial field behind the centered composer."
+      }
+    ],
+    "motion": [
+      {
+        "name": "ease-standard",
+        "value": "cubic-bezier(0.2, 0, 0, 1)",
+        "purpose": "Standard Astryx transition curve for sidebar collapse and pill hover states."
+      }
+    ],
+    "breakpoints": [
+      { "name": "sm", "value": "390px" },
+      { "name": "md", "value": "768px" },
+      { "name": "lg", "value": "1024px" },
+      { "name": "xl", "value": "1440px" }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary Action Pill Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "Single primary commit button inside dialogs (Instant Sync Sheet).",
+      "html": "<button class=\"ds-btn-primary\">Instant Sync Sheet</button>",
+      "css": ".ds-btn-primary { background: #4c8df6; color: #090b10; padding: 8px 18px; border-radius: 9999px; border: none; font-family: Figtree, sans-serif; font-size: 14px; font-weight: 500; cursor: pointer; transition: filter 0.16s ease; } .ds-btn-primary:hover { filter: brightness(1.08); } .ds-btn-primary:focus-visible { outline: 2px solid #4c8df6; outline-offset: 2px; }"
+    },
+    {
+      "name": "Secondary Telemetry Pill Button",
+      "kind": "button",
+      "refersTo": "button-secondary",
+      "description": "Top-right sheet sync status pill and mode toggle buttons.",
+      "html": "<button class=\"ds-btn-secondary\">Synced 2m ago</button>",
+      "css": ".ds-btn-secondary { background: #111319; color: #ffffff; padding: 6px 14px; border-radius: 9999px; border: 1px solid rgba(255,255,255,0.1); font-family: Figtree, sans-serif; font-size: 13px; font-weight: 500; cursor: pointer; transition: background 0.16s ease; } .ds-btn-secondary:hover { background: #1b1e26; } .ds-btn-secondary:focus-visible { outline: 2px solid #4c8df6; outline-offset: 2px; }"
+    },
+    {
+      "name": "Gemini Stadium Composer Pill",
+      "kind": "input",
+      "refersTo": "composer-pill",
+      "description": "Centered floating prompt bar with + connector trigger, model/role selector, and send button.",
+      "html": "<div class=\"ds-composer\"><span class=\"ds-composer-placeholder\">Type @ for Google Sheet tabs, protocols, and clinical tools</span><div class=\"ds-composer-bar\"><span>+</span><span class=\"ds-composer-model\">3.8 Flash · Patient-Safe ▾</span></div></div>",
+      "css": ".ds-composer { background: #1b1e26; color: #ffffff; border-radius: 28px; padding: 14px 18px; border: 1px solid rgba(255,255,255,0.1); font-family: Figtree, sans-serif; display: flex; flex-direction: column; gap: 12px; } .ds-composer-placeholder { color: #9b9ea3; font-size: 14px; } .ds-composer-bar { display: flex; justify-content: space-between; align-items: center; color: #c4c6cb; font-size: 13px; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Bioluminescent Clinical Observatory",
+    "overview": "MedAxis Clinical AI adopts a near-1:1 Google Gemini dark spatial architecture—pairing a deep obsidian canvas (#090b10), a slightly elevated charcoal navigation rail (#12141a), and an atmospheric deep royal-indigo radial glow centered behind the 'Where should we start?' display prompt and stadium-pill composer. Rather than cluttering the primary viewport with administrative tables or multi-card dashboards, RBAC role switching and live Google Sheet synchronization are tucked cleanly inside the composer's model selector menu and the Settings & Governance dialog.",
+    "keyCharacteristics": [
+      "Near-1:1 Gemini Spatial Rhythm: Left 272px collapsible navigation rail beside an expansive centered zero-state canvas.",
+      "Atmospheric Indigo-Blue Radial Field: A single soft radial gradient illuminates the center of the dark canvas behind the greeting and composer.",
+      "Zero-Clutter RBAC & Sheet Governance: Active role scope is visible at a glance in the subtle top status bar and composer selector pill, with full worksheet telemetry one click away in Dialog."
+    ],
+    "rules": [
+      {
+        "name": "The Quiet Chrome Rule",
+        "body": "Administrative controls (RBAC role switching and Google Sheet cache sync) never occupy persistent cards on the main canvas; they live inside the composer's model selector menu and the Settings dialog so the consultation canvas remains calm.",
+        "section": "colors"
+      },
+      {
+        "name": "The Weightless Greeting Rule",
+        "body": "Display and section headings use regular weight (400) rather than heavy bold (700), preserving Gemini's calm, conversational authority.",
+        "section": "typography"
+      }
+    ],
+    "dos": [
+      "Do use @astryxdesign/core layout and UI components (AppShell, SideNav, Layout, Center, VStack, HStack, ChatComposer, ToggleButtonGroup, List, Dialog, Table) with zero raw <div> or <span> wrappers.",
+      "Do keep RBAC role switching and Google Sheet cache telemetry inside the composer selector menu and the Settings Dialog so the main canvas stays as clean as Google Gemini.",
+      "Do run npm run build after any UI or theme change so dist/, static/app.js, static/app.css, and templates/index.html stay synchronized."
+    ],
+    "donts": [
+      "Don't place multi-card admin dashboards or persistent telemetry tables on the zero-state hero canvas.",
+      "Don't leak internal Gemini thought or thought_summary chunks in the SSE stream reader (src/App.tsx).",
+      "Don't hardcode hex colors or pixel styles in JSX; route all visual adjustments through the medaxis Astryx theme."
+    ]
+  }
+}
