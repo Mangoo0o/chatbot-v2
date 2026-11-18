@@ -18,3 +18,17 @@ htmlcov/
 # Local SQLite DB
 *.db
 *.sqlite3
+
+# Node / Vite
+node_modules/
+dist/
+
+# Local dummy datasets & tooling/review artifacts
+sheets/
+.taste-skill/
+.impeccable/review/
+
+# ECC agent scaffolding
+.agents/agents/
+.agents/workflows/
+.agents/.ecc-*
