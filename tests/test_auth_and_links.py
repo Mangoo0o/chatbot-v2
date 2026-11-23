@@ -39,6 +39,9 @@ def _override_get_db() -> Iterator[Session]:
 
 @contextmanager
 def _make_client() -> Iterator[TestClient]:
+    from app.routes.auth_routes import reset_auth_rate_limits
+
+    reset_auth_rate_limits()
     Base.metadata.drop_all(bind=TEST_ENGINE)
     Base.metadata.create_all(bind=TEST_ENGINE)
     sheet_service.set_cached_workbooks([])
@@ -371,3 +374,55 @@ def test_sheet_link_registry_sync_and_chat_sse_stream(monkeypatch) -> None:
         )
         assert del_mixed.status_code == 200
         assert del_mixed.json()["workbooks"] == []
+
+
+def test_auth_security_hardening_guards(monkeypatch) -> None:
+    """Verifies constant-time login check, admin self-demotion guard, and brute-force rate limit."""
+    from app.routes import auth_routes
+
+    with _make_client() as client:
+        if hasattr(auth_routes, "reset_auth_rate_limits"):
+            auth_routes.reset_auth_rate_limits()
+
+        # 1. Admin cannot demote their own active account
+        admin_headers = _login_admin(client)
+        me_res = client.get("/api/auth/me", headers=admin_headers)
+        assert me_res.status_code == 200
+        admin_id = me_res.json()["id"]
+
+        self_demote = client.patch(
+            f"/api/admin/users/{admin_id}/role",
+            json={"role": "user"},
+            headers=admin_headers,
+        )
+        assert self_demote.status_code == 400
+        assert "own" in self_demote.json()["detail"].lower()
+
+        # 2. Non-existent email login still invokes verify_password (timing side-channel defense)
+        verify_calls: list[str] = []
+        orig_verify = auth_routes.verify_password
+
+        def tracked_verify(plain: str, hashed: str) -> bool:
+            verify_calls.append(plain)
+            return orig_verify(plain, hashed)
+
+        monkeypatch.setattr(auth_routes, "verify_password", tracked_verify)
+        missing_res = client.post(
+            "/api/auth/login",
+            json={"email": "nobody@medaxis.org", "password": "wrongpassword123"},
+        )
+        assert missing_res.status_code == 401
+        assert len(verify_calls) == 1
+
+        # 3. Brute-force login rate limiting returns 429 Too Many Requests
+        statuses = []
+        for _ in range(12):
+            res = client.post(
+                "/api/auth/login",
+                json={"email": "nobody@medaxis.org", "password": "wrongpassword123"},
+                headers={"X-Forwarded-For": "203.0.113.77"},
+            )
+            statuses.append(res.status_code)
+        assert 429 in statuses
+        if hasattr(auth_routes, "reset_auth_rate_limits"):
+            auth_routes.reset_auth_rate_limits()

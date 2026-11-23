@@ -333,6 +333,7 @@ def update_user_role(
     user_id: str,
     payload: UpdateUserRoleRequest,
     db: Session = Depends(get_db),
+    current_user: User = Depends(require_admin),
 ) -> UserAccountOut:
     """Promotes or demotes a user account between 'user' and 'admin'."""
     user = db.query(User).filter(User.id == user_id).first()
@@ -340,6 +341,11 @@ def update_user_role(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="User not found.",
+        )
+    if user.id == current_user.id and payload.role != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot demote your own active admin account.",
         )
     user.role = payload.role
     db.commit()

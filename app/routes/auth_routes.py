@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
 import secrets
+import threading
+import time
 import uuid
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, Field
@@ -17,11 +21,50 @@ from app.auth import (
 )
 from app.config import settings
 from app.database import get_db
-from app.models import User
+from app.models import Conversation, User
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
 EMAIL_PATTERN = r"^[^@\s]+@[^@\s]+\.[^@\s]+$"
+_DUMMY_PASSWORD_HASH = hash_password("hamaka-constant-time-shield-2026")
+_RATE_LIMIT_LOCK = threading.Lock()
+_RATE_LIMIT_BUCKETS: dict[str, list[float]] = defaultdict(list)
+
+
+def reset_auth_rate_limits() -> None:
+    """Clears in-memory auth rate limit counters (used by test fixtures)."""
+    with _RATE_LIMIT_LOCK:
+        _RATE_LIMIT_BUCKETS.clear()
+
+
+def _client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for", "").strip()
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    if request.client and request.client.host:
+        return request.client.host
+    return "unknown"
+
+
+def _enforce_rate_limit(
+    request: Request,
+    action: str,
+    max_attempts: int = 10,
+    window_seconds: float = 60.0,
+) -> None:
+    now = time.monotonic()
+    key = f"{action}:{_client_ip(request)}"
+    cutoff = now - window_seconds
+    with _RATE_LIMIT_LOCK:
+        recent = [ts for ts in _RATE_LIMIT_BUCKETS[key] if ts > cutoff]
+        if len(recent) >= max_attempts:
+            _RATE_LIMIT_BUCKETS[key] = recent
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Too many authentication attempts. Please wait a minute and try again.",
+            )
+        recent.append(now)
+        _RATE_LIMIT_BUCKETS[key] = recent
 
 
 class AuthCredentialsRequest(BaseModel):
@@ -76,6 +119,7 @@ def signup(
     db: Session = Depends(get_db),
 ) -> AuthTokenResponse:
     """Registers a new standard user account (`role='user'`)."""
+    _enforce_rate_limit(request, "signup", max_attempts=10)
     normalized_email = payload.email.strip().lower()
     existing = db.query(User).filter(User.email == normalized_email).first()
     if existing:
@@ -116,9 +160,16 @@ def login(
     db: Session = Depends(get_db),
 ) -> AuthTokenResponse:
     """Authenticates a user or admin account and issues a JWT."""
+    _enforce_rate_limit(request, "login", max_attempts=10)
     normalized_email = payload.email.strip().lower()
     user = db.query(User).filter(User.email == normalized_email).first()
-    if not user or not verify_password(payload.password, user.password_hash):
+    if user is None:
+        verify_password(payload.password, _DUMMY_PASSWORD_HASH)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid email or password.",
+        )
+    if not verify_password(payload.password, user.password_hash):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or password.",
@@ -151,6 +202,25 @@ def resolve_session(
     )
 
 
+def _prune_stale_guests(db: Session) -> None:
+    """Removes abandoned guest accounts older than 7 days with no conversations."""
+    cutoff = datetime.now(timezone.utc) - timedelta(days=7)
+    active_user_ids = db.query(Conversation.user_id).filter(
+        Conversation.user_id.isnot(None)
+    )
+    stale_guests = (
+        db.query(User)
+        .filter(
+            User.email.like("guest_%@guest.hamaka.local"),
+            User.created_at < cutoff,
+            ~User.id.in_(active_user_ids),
+        )
+        .all()
+    )
+    for guest in stale_guests:
+        db.delete(guest)
+
+
 @router.post("/guest", response_model=AuthTokenResponse)
 def login_as_guest(
     request: Request,
@@ -158,6 +228,8 @@ def login_as_guest(
     db: Session = Depends(get_db),
 ) -> AuthTokenResponse:
     """Provisions a unique, isolated guest clinician account (`role='user'`)."""
+    _enforce_rate_limit(request, "guest", max_attempts=15)
+    _prune_stale_guests(db)
     guest_uid = uuid.uuid4().hex[:12]
     guest_email = f"guest_{guest_uid}@guest.hamaka.local"
     user = User(
