@@ -503,27 +503,29 @@ class SheetService:
         tab_name: str,
         tab_gid: str,
     ) -> str | None:
-        if tab_name and tab_name != "Primary Tab":
-            encoded_sheet = quote(tab_name, safe="")
-            csv_url = (
-                f"https://docs.google.com/spreadsheets/d/{safe_id}"
-                f"/gviz/tq?tqx=out:csv&sheet={encoded_sheet}"
-            )
-        elif tab_gid:
+        urls_to_try: list[str] = []
+        if tab_gid:
             safe_gid = quote(tab_gid, safe="")
-            csv_url = (
+            urls_to_try.append(
                 f"https://docs.google.com/spreadsheets/d/{safe_id}"
                 f"/gviz/tq?tqx=out:csv&gid={safe_gid}"
             )
-        else:
-            csv_url = (
+        if tab_name and tab_name != "Primary Tab":
+            encoded_sheet = quote(tab_name, safe="")
+            urls_to_try.append(
+                f"https://docs.google.com/spreadsheets/d/{safe_id}"
+                f"/gviz/tq?tqx=out:csv&sheet={encoded_sheet}"
+            )
+        if not urls_to_try:
+            urls_to_try.append(
                 f"https://docs.google.com/spreadsheets/d/{safe_id}"
                 f"/gviz/tq?tqx=out:csv"
             )
-        resp = client.get(csv_url)
-        if resp.status_code != 200 or "<!DOCTYPE html>" in resp.text[:250]:
-            return None
-        return resp.text
+        for csv_url in urls_to_try:
+            resp = client.get(csv_url)
+            if resp.status_code == 200 and "<!DOCTYPE html>" not in resp.text[:250]:
+                return resp.text
+        return None
 
     def fetch_workbook_from_google(
         self,

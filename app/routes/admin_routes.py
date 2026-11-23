@@ -274,14 +274,9 @@ def add_or_update_sheet_link(
 
 @router.post("/sheets/sync", response_model=SheetLinksResponse)
 def sync_all_sheet_links(db: Session = Depends(get_db)) -> SheetLinksResponse:
-    """Re-fetches all registered Google Sheet links from Google Sheets and updates the DB and cache."""
+    """Re-fetches all registered Google Sheet links (auto-discovering all tabs) and updates the DB and cache."""
     links = db.query(SheetLink).order_by(SheetLink.created_at.asc()).all()
     for link in links:
-        requested_tabs = [
-            str(t)
-            for t in _safe_json_list(link.tabs_json, [])
-            if t and t != "Primary Tab"
-        ]
         title_hint = (
             ""
             if is_placeholder_workbook_title(
@@ -294,7 +289,7 @@ def sync_all_sheet_links(db: Session = Depends(get_db)) -> SheetLinksResponse:
                 spreadsheet_id=link.spreadsheet_id,
                 workbook_title=title_hint,
                 shared_url=link.shared_url,
-                requested_tabs=requested_tabs,
+                requested_tabs=[],
                 access_scope=link.access_scope,
             )
             resolved_title = (
