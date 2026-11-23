@@ -1,6 +1,26 @@
-"""Domain knowledge base describing HAMAKA's rationale, origin, and objectives."""
+"""Domain knowledge base and document retriever for HAMAKA and DOH-TRCLU reference documents."""
 
 from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+import logging
+from pathlib import Path
+import re
+import threading
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class CorpusSection:
+    """Immutable reference document section loaded from reference_corpus.json."""
+
+    id: str
+    source: str
+    title: str
+    keywords: str
+    content: str
 
 HAMAKA_IDENTITY_LINE = (
     "You are HAMAKA, an AI-powered chatbot developed for the Treatment and "
@@ -10,37 +30,149 @@ HAMAKA_IDENTITY_LINE = (
     "Picar, Statistician II."
 )
 
-HAMAKA_PROJECT_KNOWLEDGE = """[ABOUT HAMAKA — PROJECT RATIONALE & OBJECTIVES]:
-I. RATIONALE:
-- Program & Creator: The Development Academy of the Philippines (DAP) offers capability-building training to strengthen the capacity of public servants and improve government services across Local Government Units (LGUs), National Line Agencies (NLAs), State Universities and Colleges (SUCs), and Government-Owned and Controlled Corporations (GOCCs). Under DAP's flagship National Capability-Building Program on Artificial Intelligence (AI CAPB), Mr. Celestino Jerome B. Picar, Statistician II, qualified as a scholar and developed HAMAKA as his capstone project applying AI to a real operational challenge in the public sector.
-- Purpose: HAMAKA is an AI-powered chatbot designed to automate client and patient information management, monitor services availed and attendance, and provide assessment, analysis, and recommendations for clients, patients, program managers, and top management at the Treatment and Rehabilitation Center – La Union (TRCLU).
-- Name Origin & Symbolism: HAMAKA is named after the Ilocano term "hamaka" (also spelled "amaka"), an indigenous hammock-stretcher traditionally made from a sturdy piece of cloth or blanket tied to a long bamboo pole. Historically used in the Cordilleras and in La Union, the hamaka carried sick people, the elderly, and pregnant women over long distances through rugged mountain trails where vehicles could not pass. More than transportation, it symbolized the community coming together to carry someone who could not walk on their own — mirroring TRCLU's mission to carry and support patients until they are ready to stand on their own feet.
-- Vision: HAMAKA carries patient and client data through its entire journey — from raw encoding and automated profiling, to real-time monitoring of services and attendance, to assessment, analysis, and generating recommendations and reports for decision-making — ensuring a safe, organized, well-supported flow of information until TRCLU and the patient can stand on their own through evidence-based decisions.
-- Prototype Scope: Given the one-month duration of the DAP capstone project, HAMAKA is designed as a working prototype demonstrating clear and immediate improvement in TRCLU service delivery.
-
-II. OBJECTIVES:
+HAMAKA_PROJECT_KNOWLEDGE = """[ABOUT HAMAKA & DOH-TRCLU OFFICIAL REFERENCE KNOWLEDGE BASE]:
+I. HAMAKA RATIONALE, ORIGIN & OBJECTIVES:
+- Program & Creator: Under the Development Academy of the Philippines (DAP) flagship National Capability-Building Program on Artificial Intelligence (AI CAPB), Mr. Celestino Jerome B. Picar, Statistician II, qualified as a scholar and developed HAMAKA as his capstone project applying AI to a real operational challenge at the Treatment and Rehabilitation Center – La Union (TRCLU).
+- Purpose: HAMAKA automates client and patient information management, monitors services availed and attendance, consolidates daily census forms into a single source of truth, and provides assessment, analysis, and recommendations for clients, patients, program managers, and top management at TRCLU.
+- Name Origin & Symbolism: Named after the Ilocano term "hamaka" (also spelled "amaka"), an indigenous hammock-stretcher made from a sturdy cloth/blanket tied to a bamboo pole used in the Cordilleras and La Union to carry the sick, elderly, and pregnant women across rugged mountain trails — symbolizing the community coming together to carry someone until they can stand on their own feet.
 - General Objective: To develop HAMAKA, an AI-powered chatbot that automates the management and monitoring of client and patient information, services availed, and attendance, and consolidates multiple daily census forms from different sections into a single source of truth, providing accurate, real-time, and consolidated information for assessment, analysis, recommendations, and evidence-based decision-making in TRCLU.
 - Specific Objectives:
-  1. Automate the validation and retrieval of client and patient information through a query or request, eliminating repeated encoding across sections.
-  2. Generate automated, consolidated census and periodic reports to support strategic goals, periodic reporting, and continuous quality improvement.
-  3. Provide automated assessment, analysis, and recommendations tailored to the needs of TRCLU patients and personnel.
-  4. Reduce the administrative workload of personnel with direct patient care, allowing them to focus more on case assessment, intervention, and direct client care.
-  5. Improve data accessibility, accuracy, efficiency, transparency, and quality of service delivery in TRCLU.
-
-III. HAMAKA CORE SERVICES & TRCLU CARE SUPPORT:
+  1. Automate validation and retrieval of client/patient information via chat query, eliminating repeated encoding across sections.
+  2. Generate automated, consolidated census and periodic reports for strategic planning and continuous quality improvement.
+  3. Provide tailored assessment, analysis, and recommendations for TRCLU patients and personnel.
+  4. Reduce administrative workload on direct-care staff so they can focus on case assessment, intervention, and client care.
+  5. Improve data accessibility, accuracy, efficiency, transparency, and service delivery quality in TRCLU.
 - HAMAKA's 5 Core Digital & AI Services:
-  1. Automated Client & Patient Information Lookup & Validation — instant retrieval and verification of client/patient profiles via chat query, eliminating repeated encoding across TRCLU sections.
-  2. Real-Time Service & Attendance Monitoring — tracking rehabilitation services availed and daily patient attendance across programs.
-  3. Single-Source-of-Truth Daily Census Consolidation — merging multiple daily census forms from different TRCLU sections into one unified, live dataset.
-  4. Automated Census & Periodic Report Generation — producing consolidated statistics and periodic reports for strategic planning and continuous quality improvement.
-  5. Tailored Assessment, Analysis & Recommendations — delivering actionable, evidence-based insights for patients, clinicians, program managers, and top management.
-- Support for TRCLU Direct Patient Care: By automating census consolidation and record retrieval, HAMAKA lightens the administrative load on clinical staff so they can dedicate more time to case assessment, clinical intervention, and direct rehabilitation care."""
+  1. Automated Client & Patient Information Lookup & Validation
+  2. Real-Time Service & Attendance Monitoring
+  3. Single-Source-of-Truth Daily Census Consolidation
+  4. Automated Census & Periodic Report Generation
+  5. Tailored Assessment, Analysis & Recommendations
+
+II. DOH-TRCLU INSTITUTIONAL PROFILE (CITIZEN'S CHARTER 2026):
+- Official Name: Department of Health – San Fernando La Union Treatment and Rehabilitation Center (DOH-TRCLU / DOH-SFLU TRC)
+- Address & Contact: RMC Compound, Parian, San Fernando City, La Union 2500 | Tel: (072) 619-6272 | Mobile: +63 9171143562 | Email: oh@trclu.doh.gov.ph
+- Chief of Hospital III: Dr. Marvin F. Munar, MD, MDM, FPAFP
+- Mandate: Executive Order No. 273 (transferring operation of government Drug Treatment and Rehabilitation Centers nationwide to DOH) and Article VIII, Section 76 of Republic Act No. 9165 ("Comprehensive Dangerous Drugs Act of 2002"), mandating DOH to regulate, oversee, and monitor all drug rehabilitation, intervention, aftercare, and follow-up programs and DATRC operations nationwide.
+- Vision: "A prime TRC in Northern Luzon providing collaborative healthcare for substance dependents and vulnerable by 2029."
+- Mission: "We Transform and Reach Communities, towards a sustainable and inclusive treatment and rehabilitative care."
+  Commitments: (1) Pursue a health-oriented approach to care for PWUDs, their families, and support groups across healthy settings; (2) Promote an excellent quality management system through good governance; (3) Ensure relevance in the era of Universal Health Care (UHC).
+- Core Values:
+  1. Compassion – Promote human dignity while preserving quality of life through the delivery of quality health services with empathy and generosity.
+  2. Rectitude – Uphold social justice while striving for integrity, responsibility, and regularity in the Center's operations toward sustainable and inclusive treatment and rehabilitative care.
+  3. Teamwork – Collaborate with a goal-oriented attitude towards the provision of collaborative healthcare transforming and reaching communities.
+
+III. DOH-TRCLU 2026 UPDATED PRICELIST OF PROGRAMS, SERVICES & CERTIFICATES (UPDATED-PRICELIST-2026-2-NEW.pdf):
+A. Programs (Fees in PHP / ₱):
+  - Admission to Inception Phase Area (IPA) (14 Days, inclusive of Psychological Test, Admission Kit): ₱1,900.00
+  - Formal Rehabilitation (6 months up to 1 year, inclusive of Psychotherapeutic Activities, Admission Kit, Utilities, and Board & Lodging): ₱17,500.00 / month
+  - Out-Patient Program (Livelihood): ₱5,460.00
+  - Aftercare Program (inclusive of Psychological Management, Vocational and Livelihood): ₱9,750.00
+  - Alcohol Brief Intervention Program (ABIP): ₱2,000.00
+  - Drug-Free Workplace Program (inclusive of Psychological Counselling and Drug Test): ₱1,000.00
+B. Services (Fees in PHP / ₱):
+  - Drug Dependency Examination (DDE): ₱1,000.00
+  - Drug Test: ₱250.00
+  - Medical Consultation (Generalist): ₱650.00
+  - Medical Consultation (Generalist) with Transportation Services: ₱850.00
+  - Medical Consultation (Specialist): ₱850.00
+  - Medical Consultation (Specialist/Generalist) with Transportation Services: ₱1,050.00
+  - Psychological Counselling (Face to Face): ₱1,700.00
+  - Psychological Counselling (Online Service): ₱750.00
+  - Psychological Test: ₱700.00
+  - Emergency Room: ₱650.00
+  - Ambulance Conduction (first 15km back and forth, plus additional ₱50.00 per km): ₱800.00 (+ ₱50.00/km beyond 15km)
+C. Certificates & Others (Fees in PHP / ₱):
+  - Drug Dependency Examination (DDE) Certificate: ₱100.00
+  - Clinical Abstract: ₱200.00
+  - Certificate of Treatment and Rehabilitation: ₱100.00
+  - Medical Certificate: ₱100.00
+  - Certified True Copy (CTC): ₱50.00
+  - Additional fee per document if request is sent through registered mail: ₱50.00
+D. Pricelist Signatories:
+  - Prepared by: Lee Ann C. Lambogon (Secretariat)
+  - Approved by: Cristine Caasi (Chairperson), Marjorie Amkinit (Vice-Chairperson), Mildred Mangaoang (Member), Jolina Hilado (Member), Pergie Honey Austria (Member).
+
+IV. DATA ANALYTICS (DA) AND KNOWLEDGE MANAGEMENT GROUP (KMG) GUIDELINES (ISO 9001:2015):
+- Document Control: Revision 0 established by Process Owner Celestino Jerome B. Picar; Revision 1 (Partial, pages 4–7) by Process Owner Lucky Jay T. Untalasco (HIMS) — converted DA Committee to a Role (3.3 & 5.1.1), updated Daily Census Form submission guideline (5.2.5), changed Weekly/Monthly report to Periodic Report (5.3), and added Knowledge Management (5.5). Verified by Jeomar G. Balao-as (ISO Facilitator); Approved by Dr. Marvin F. Munar (Chief of Hospital III).
+- Key Definitions:
+  - Caseload Managers (3.1): Trained Social Welfare Officers (SWO) and Health Program Officers (HPO) in TRD overseeing comprehensive DOH-prescribed care.
+  - Census (3.2): Count of patients present at a specific cut-off time on any given day.
+  - Data Analytics (DA, 3.3): Function designated by Center Chief (with HIMS acting as official DA) to initiate, facilitate, monitor, and analyze statistics; serves as a Data User.
+  - Data Analytics Google Drive Folder (DAGDF, 3.4): Official data bank of DA.
+  - Daily Census Forms (DCF, 3.5): Tool developed by DA to collect daily patient data and generate reports; serves as Data Providers' official exit document at end of shift.
+  - Data Providers (DP, 3.6): TRCLU employees (Caseload Managers and Process Owners) tasked with entering data into DCFs.
+  - Knowledge Management Group (KMG, 3.9): Institutional committee (created Jan 22, 2026) that verifies, audits, and recommends policies/processes to improve TRCLU services.
+  - Patients vs. Clients (3.10): "Patients" refer to individuals in medical detoxification and residential programs; "Clients" refer to individuals in other programs (outpatient, aftercare, etc.).
+- Key Operational Rules & Timelines:
+  - DCF Encoding & Submission: DPs encode DCF entries before the end of their shift (Shifts 7AM–7PM, 7AM–3PM, 11AM–7PM encode in the 7AM–7PM window; Shifts 3PM–11PM, 7PM–7AM, 1PM–9PM encode in the 7PM–7AM window; if overlapping, time service is rendered prevails). Hard copy of DCFs submitted to Office of the Center Chief every Wednesday at 8:30 AM. Once signed, no information on DCFs may be altered or deleted.
+  - Discrepancy Escalation: DA monitors accuracy via Data Entries Monitoring Form. Discrepancies must be resolved by concerned personnel/division chief within 1 day; if unresolved, DA sends a formal escalation letter copied to Division Chief, HIMS, and Center Chief granting 2 additional working days before recommending disciplinary action.
+  - Power/Internet Interruption Grace Period: Interruption within 1 week -> 3 days to accomplish; Interruption of 2 weeks or more -> 1 week to accomplish.
+  - Consolidated Periodic Census Reports: Submitted by the 10th day of the succeeding month and uploaded to DAGDF once signed (7 working days allotted for unsubmitted/uncorrected reports before disciplinary recommendation).
+  - Official Statistics Google Sheet & Data Bank: Comprises DCFs, DAGDF, and Official Statistics Google Sheet (updated by DA by the 15th day of the succeeding month; strictly confidential).
+  - KMG Audit Reports: Submitted to Center Chief within 5 working days of audit completion; implementation follows Citizen's Charter complexity timelines (Simple, Complex, Highly Technical); archived in the Planning Unit.
+
+V. CY 2026 OPCR INDICATORS METADATA (DO 2023-0084, DM 2025-0540, DM 2026-0091 FOR DATRCs):
+A. Annex 6 — Drug Abuse Treatment and Rehabilitation Center (DATRC) Core Indicators (4 Core Indicators):
+  1. Percentage of technical assistance (TA) requests responded to within prescribed timeline:
+     - Target: 100% | Formula: (TA written requests acted upon / Total TA written requests received) x 100%
+     - Prescribed Timelines: Simple = 3 working days; Complex = 7 working days; Highly Technical = 20 working days.
+     - Rating Scale: Efficiency 5 = 100%, 2 = <100%; Timeliness 5 = within timeline, 2 = beyond timeline.
+  2. Percent of in-patients, out-patients and aftercare drug abuse cases managed:
+     - Target: 100% | Formula: [Inpatient (Num) + Outpatient (Num) + Aftercare (Num)] x 100 / [Inpatient (Den) + Outpatient (Den) + Aftercare (Den)]
+     - Inpatient Services: Prescribed (1. Medical, 2. Psychiatric, 3. Dental, 4. Psychological, 5. Social, 6. Referral [Medical, Psychiatric, Livelihood, Social, Legal], 7. Spiritual/Religious, 8. Sports/Recreation, 9. Residential & House Care [Dietary & Dormitory], 10. Aftercare & Follow-up) + Optional Support (DDE, Placement, Volunteer, Educational, Detoxification).
+     - Outpatient Services (mild to moderate dependency): Prescribed (1. Screening, Assessment & DDE, 2. Medical & Mental Health Assessment, 3. Structured Outpatient Modalities) + Optional Support (Drug Testing Lab, Psychiatric, HIV Prevention Education, Community Reinforcement Approach, Multi-dimensional Family/Social Networking).
+     - Aftercare Services: Main (1. Medical & Mental Health Management, 2. Structured Aftercare Modalities, 3. Skills & Vocational Training, 4. Spiritual Enhancement, 5. Individual Coaching, 6. Recreational, 7. Social & Psychological, 8. Family Support, 9. Referral, 10. Outreach) + Optional Services.
+     - Rating Scale: 5 = 100%, 4 = 95.01–99.99%, 3 = 80–95%, 2 = 50–79.99%, 1 = <=50%.
+  3. Drug Abuse Treatment Completion Rate:
+     - Target: 85.8% | Formula: (Total PWUDs who completed primary treatment within rating period) / (Carry over from previous year + newly admitted PWUDs before rating period) x 100%
+     - Definitions: Primary Treatment Program Completion = minimum 6 months to maximum 12 months in residential facility; Carry Over PWUDs = completed within rating period after >12 months enrollment; Extendees = enrolled within 12 months who had not completed the 12-month program; Outpatients =clients who did not attend sessions for more than 3 months are considered Drop Out or Discharged.
+     - Rating Scale: 5 = >=130% of target, 4 = 115–129%, 3 = 100–114%, 2 = 51–99%, 1 = <=50%.
+  4. Percent of drug awareness activities conducted within the rating period:
+     - Target: 100% of WFP target (excludes activities for DATRC's own patients/families or external agency requests) | Rating Scale: 5 = >=130% of target, 4 = 115–129%, 3 = 100–114%, 2 = 51–99%, 1 = <=50%.
+B. Annex 7 — CY 2026 OPCR Support Indicators (All DOH Units / DATRCs):
+  1. FY 2026 Current Budget Utilization Rate (MOOE + CO net of PS):
+     - Obligation (OBUR) Target: 95% cumulative (5 = 99–100%, 4 = 90–98.99%, 3 = 80–89.99%, 2 = 50.01–79.99%, 1 = <=50%).
+     - Disbursement (DBUR) Target: 85% office-set (5 = 96–100%, 4 = 85–95.99%, 3 = 75–84.99%, 2 = 50–74.99%, 1 = <=49.99%). SAA issuance cutoff: March 31, 2026 (DM 2024-0475).
+  2. FY 2025 Continuing Appropriations (CONAP) Utilization Rate:
+     - Obligation Targets: MOOE 100% by March 31, 2026 (Q1, DM 2026-0073); CO except HFEP 100% by Dec 31, 2026 (DO 2026-0005); HFEP 100% by Jan 31, 2026. Disbursement (DBUR) Target: 90% office-set.
+  3. Percent of internal staff provided with at least one (1) Learning and Development Intervention (LDI):
+     - Target: 100% cumulative based on HHRDB-approved LD Plan (each employee counted once; JO/COS incur no cost to Government).
+  4. Percent of other cross-cutting requirements complied within prescribed timeline:
+     - (a) IQA/EQA Non-conformities (Request for Action / RFA) closed: Target 100% (Timeliness per DOH-QP-03: 15 working days for Correction, 60 working days for Corrective Action; Efficiency 5 = 85–100% closed).
+     - (b) Percent of concerns closed (CART Secretariat / 8888 / CCB / PACE / ARTA): Target 100% (5 = 100%).
+     - (c) Percent of COA Audit Recommendations (2025 CAAR & prior years) fully implemented: Target 80% in Q3 (5 = 100%, 4 = 95.01–99%, 3 = 80–95%, 2 = 50–79.99%, 1 = <=50%).
+     - (d) Percent of received FOI requests responded to within prescribed timeline (EO No. 2 s. 2016): Target 100% (15 working days for simple requests; 20 working days extension for complex requests; Timeliness 2 = 36 working days and beyond).
+     - (e) Percent of all documents/requests processed within Citizen's Charter timeline (RA 11032): Target 100% (Simple = max 3 working days, Complex = max 7 working days, Highly Technical = max 20 working days).
+     - (f) Percent of Internal Audit Service (IAS) Recommendations fully implemented: Target 80% annual (45 calendar days compliance window; 5 = 90–100%, 4 = 80–89%, 3 = 70–79%, 2 = 50–69%, 1 = <50%).
+  5. Percent of vacant positions filled within prescribed timelines with 100% CSC-attested appointment:
+     - Target: 80% cumulative (reported semi-annually Q2 & Q4; excludes 3rd-level officials; Timeliness: 5 = filled within 4 months, 4 = 5 months, 3 = 6 months, 2 = 7 months, 1 = >=8 months).
+  6. Percent of submission of indicative PPMP (Early Procurement Activity / EPA): Target 100% (Q2 Pre-NEP & Q4 NEP; Central Office units).
+  7. Percent of Procurement Requests (PR/TOR/SOW) completely submitted on time: Target 100% (Q3; Central Office units).
+
+VI. ARTA MC NO. 2023-05 — HARMONIZED CLIENT SATISFACTION MEASUREMENT (CSM) GUIDELINES:
+- Issued 08 June 2023 (amending ARTA MC 2022-005); signed by Usec. Gerald G. Divinagracia and Sec. Ernesto V. Perez.
+- Citizen's Charter Questions: CC1 (Awareness, options 1–4), CC2 (Visibility, options 1–5), CC3 (Helpfulness, options 1–4).
+- 8 Service Quality Dimensions (SQD1–SQD8) + SQD0 (Overall Satisfaction):
+  - SQD0: Overall Satisfaction | SQD1: Responsiveness | SQD2: Reliability | SQD3: Access and Facilities | SQD4: Communication | SQD5: Costs | SQD6: Integrity ("walang palakasan" on-site / online security) | SQD7: Assurance (courteous & helpful staff / quick online support) | SQD8: Outcome.
+- Overall CSM Score Formula:
+  Overall Score = (Number of 'Strongly Agree' + Number of 'Agree') / (Total Number of Respondents - Number of 'N/A' answers) across SQD1–SQD8.
+- Rating Scale & Agency Target (Minimum 80% Satisfactory):
+  - Below 60.0% = Poor | 60.0%–79.9% = Fair | 80.0%–89.9% = Satisfactory | 90.0%–94.9% = Very Satisfactory | 95.0%–100% = Outstanding.
+
+VII. CITIZEN'S CHARTER 2026 SERVICE DIRECTORY (25 EXTERNAL & 12 INTERNAL SERVICES) & MANUAL BOOK II (28 PROCEDURES):
+- External Services (25): (1) Admission to Medical Detoxification [3–15 days, Complex, Medical Section, Drug Test ₱250], (2) Admission to Residential Treatment & Rehabilitation Program, (3) Availment of Client Social Classification & Re-Classification [MSWD], (4) Counseling & Psychotherapy (Non-Urgent) [₱1,700 F2F / ₱750 Online], (5) Drug Dependency Examination (DDE) [₱1,000], (6) Drug Testing [₱250, 2 hrs], (7) Electronic-Payment of Fees, (8) Medical Consultation (Non-Severe) [₱650 Generalist / ₱850 Specialist], (9) Medical Consultation (Severe / ER) [₱650], (10) Nutrition Assessment & Counseling, (11) Psychological Evaluation [₱700], (12) Virtual DDE, (13) Cash Operations (Collection), (14) Cash Operations (Disbursement), (15) Discharge from Medical Detoxification, (16) Discharge from Aftercare Program, (17) Discharge from Outpatient Program, (18) Discharge from Residential Program, (19) Dispensing of Drugs & Medicines (External), (20) Enrollment to Aftercare Program [₱9,750], (21) Enrollment to Alcoholism Brief Intervention Program (ABIP) [₱2,000], (22) Enrollment to Out-Patient Program [₱5,460], (23) Request for Billing Statement, (24) Issuance of Certificate for Treatment Services [DDE Cert ₱100, Clinical Abstract ₱200, Treatment Cert ₱100, Medical Cert ₱100, CTC ₱50, Registered Mail +₱50], (25) Request for Data (FOI) & Response to Technical Assistance.
+- Internal Services (12): (1) Approval of Purchase Request (PR), (2) Internal Medical Consultation, (3) Internal Telemedicine Consultation, (4) Conference Room Reservation, (5) Corrective Maintenance (GSS), (6) Corrective Maintenance (ICTS), (7) Internal Dispensing of Drugs & Medicines, (8) Issuance & Preparation of HR Related Documents, (9) Internal Medical Certificate, (10) Leave Administration [HRMS: 2 Working Days, 35 Minutes], (11) Transport Request Process [GSS: 20 Minutes], (12) Receiving of RIS & Releasing of Stocks [MMS: 1 Working Day, 7 Hours, 59 Minutes].
+- Operations Manual Book II (28 Procedures):
+  - Finance and Administrative Division (FAD I–XVI): I. Accounting Control, II. Billing Control, III. Budget Control, IV. Collection & Remittance Control, V. Control of External Providers, VI. Customer Satisfaction, VII. Disbursement Control, VIII. Human Resource Management, IX. Learning & Development, X. Legal Control, XI. Records Management, XII. PACD Control, XIII. PhilHealth Claims Control, XIV. Procurement Control, XV. Warehouse Control, XVI. Maintenance Program.
+  - Treatment and Rehabilitation Division (TRD I–XII): I. Medical Services, II. Nursing Services, III. Clinical Laboratory Services, IV. Psychological Services, V. Social Welfare Services Control, VI. Dietary Control, VII. Dormitory Management, VIII. OPD Treatment & Rehabilitation Service, IX. Aftercare Program & Reintegration, X. Residential Treatment & Rehabilitation Program, XI. Treatment & Rehabilitation Modalities (Therapeutic Community / TC, Hazelden-Minnesota, Spiritual, Family, Livelihood), XII. Support Services (Optional)."""
 
 _ABOUT_KEYWORDS: frozenset[str] = frozenset(
     {
         "hamaka",
         "amaka",
         "trclu",
+        "trc",
         "dap",
         "capb",
         "capstone",
@@ -48,6 +180,15 @@ _ABOUT_KEYWORDS: frozenset[str] = frozenset(
         "celestino",
         "jerome",
         "statistician",
+        "untalasco",
+        "munar",
+        "balao-as",
+        "lambogon",
+        "caasi",
+        "amkinit",
+        "mangaoang",
+        "hilado",
+        "austria",
         "rationale",
         "objective",
         "objectives",
@@ -77,13 +218,338 @@ _ABOUT_KEYWORDS: frozenset[str] = frozenset(
         "your goal",
         "your goals",
         "why hamaka",
+        "mandate",
+        "vision",
+        "mission",
+        "core values",
+        "compassion",
+        "rectitude",
+        "teamwork",
+        "ra 9165",
+        "eo 273",
+        "citizen",
+        "charter",
+        "pricelist",
+        "price",
+        "fee",
+        "fees",
+        "cost",
+        "how much",
+        "service rate",
+        "service rates",
+        "rehab rate",
+        "rehab rates",
+        "payment",
+        "ipa",
+        "inception phase",
+        "formal rehabilitation",
+        "outpatient",
+        "out-patient",
+        "opd",
+        "aftercare",
+        "abip",
+        "alcohol brief",
+        "drug-free workplace",
+        "drug free workplace",
+        "dde",
+        "drug dependency examination",
+        "drug test",
+        "drug testing",
+        "consultation",
+        "counselling",
+        "counseling",
+        "psychological",
+        "emergency room",
+        "ambulance",
+        "conduction",
+        "clinical abstract",
+        "certificate",
+        "certified true copy",
+        "ctc",
+        "detox",
+        "detoxification",
+        "residential",
+        "social classification",
+        "nutrition",
+        "billing",
+        "foi",
+        "freedom of information",
+        "purchase request",
+        "telemedicine",
+        "conference room",
+        "corrective maintenance",
+        "leave administration",
+        "transport request",
+        "requisition and issue slip",
+        "opcr",
+        "ipcr",
+        "spms",
+        "datrc",
+        "datrcs",
+        "completion rate",
+        "carry over",
+        "extendee",
+        "extendees",
+        "obur",
+        "dbur",
+        "conap",
+        "budget utilization",
+        "ldi",
+        "learning and development",
+        "non-conformities",
+        "nonconformities",
+        "rfa",
+        "request for action",
+        "cart",
+        "8888",
+        "caar",
+        "coa",
+        "ias",
+        "internal audit",
+        "vacant positions",
+        "ppmp",
+        "epa",
+        "early procurement",
+        "zbb",
+        "zero balance billing",
+        "purokalusugan",
+        "stunting",
+        "immunized",
+        "maifip",
+        "malasakit",
+        "arta",
+        "mc 2023-05",
+        "2023-05",
+        "2022-005",
+        "csm",
+        "client satisfaction",
+        "customer satisfaction",
+        "sqd",
+        "sqd0",
+        "sqd1",
+        "sqd2",
+        "sqd3",
+        "sqd4",
+        "sqd5",
+        "sqd6",
+        "sqd7",
+        "sqd8",
+        "walang palakasan",
+        "likert",
+        "data analytics",
+        "kmg",
+        "knowledge management",
+        "daily census form",
+        "dcf",
+        "dcfs",
+        "dagdf",
+        "data provider",
+        "data providers",
+        "caseload manager",
+        "caseload managers",
+        "periodic census",
+        "manual",
+        "book ii",
+        "operations manual",
+        "procedure",
+        "procedures",
+        "accounting control",
+        "billing control",
+        "budget control",
+        "collection and remittance",
+        "disbursement control",
+        "records management",
+        "pacd",
+        "philhealth",
+        "procurement control",
+        "warehouse control",
+        "nursing services",
+        "laboratory services",
+        "social welfare",
+        "dietary",
+        "dormitory",
+        "therapeutic community",
+        "modalities",
+    }
+)
+
+_ABOUT_PATTERN = re.compile(
+    r"\b(?:"
+    + "|".join(
+        re.escape(k) for k in sorted(_ABOUT_KEYWORDS, key=len, reverse=True)
+    )
+    + r")\b",
+    re.IGNORECASE,
+)
+
+_CORPUS_PATH = Path(__file__).resolve().parent / "reference_corpus.json"
+_CORPUS_CACHE: tuple[CorpusSection, ...] | None = None
+_CORPUS_LOCK = threading.Lock()
+
+_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "the",
+        "and",
+        "for",
+        "from",
+        "with",
+        "what",
+        "who",
+        "how",
+        "many",
+        "much",
+        "show",
+        "list",
+        "all",
+        "are",
+        "was",
+        "were",
+        "will",
+        "can",
+        "you",
+        "this",
+        "that",
+        "have",
+        "has",
+        "had",
+        "does",
+        "there",
+        "their",
+        "they",
+        "please",
+        "give",
+        "tell",
+        "about",
+        "what's",
+        "whats",
+        "explain",
+        "define",
+        "into",
+        "onto",
+        "under",
+        "over",
+        "when",
+        "where",
+        "which",
+        "why",
     }
 )
 
 
+def _parse_corpus_entries(raw: object) -> tuple[CorpusSection, ...]:
+    """Validates and converts parsed JSON list entries into immutable CorpusSection objects."""
+    if not isinstance(raw, list):
+        logger.warning("Reference corpus JSON root is not a list.")
+        return ()
+    sections: list[CorpusSection] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        sections.append(
+            CorpusSection(
+                id=str(item.get("id") or ""),
+                source=str(item.get("source") or "Reference Document"),
+                title=str(item.get("title") or "Section"),
+                keywords=str(item.get("keywords") or ""),
+                content=str(item.get("content") or ""),
+            )
+        )
+    return tuple(sections)
+
+
+def _load_reference_corpus() -> tuple[CorpusSection, ...]:
+    """Thread-safely loads and caches the 59-section TRCLU reference document corpus."""
+    global _CORPUS_CACHE
+    with _CORPUS_LOCK:
+        if _CORPUS_CACHE is not None:
+            return _CORPUS_CACHE
+        if not _CORPUS_PATH.is_file():
+            logger.warning("Reference corpus file not found at %s", _CORPUS_PATH)
+            return ()
+        try:
+            raw = json.loads(_CORPUS_PATH.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            logger.warning("Failed to load reference corpus: %s", exc)
+            return ()
+        _CORPUS_CACHE = _parse_corpus_entries(raw)
+        return _CORPUS_CACHE
+
+
 def is_about_hamaka_query(query: str) -> bool:
-    """Returns True when the prompt asks about HAMAKA's identity, background, or objectives."""
-    lowered = query.strip().lower()
-    if not lowered:
+    """Returns True when the prompt asks about HAMAKA or any TRCLU reference document."""
+    cleaned = query.strip()
+    if not cleaned:
         return False
-    return any(keyword in lowered for keyword in _ABOUT_KEYWORDS)
+    return bool(_ABOUT_PATTERN.search(cleaned))
+
+
+def _score_corpus_section(sec: CorpusSection, tokens: list[str]) -> int:
+    """Computes relevance score of a CorpusSection against tokenized query terms."""
+    title_l = sec.title.lower()
+    kw_l = sec.keywords.lower()
+    content_l = sec.content.lower()
+    score = 0
+    for tok in tokens:
+        if tok in title_l:
+            score += 12
+        if tok in kw_l:
+            score += 8
+        if tok in content_l:
+            score += 2
+    for i in range(len(tokens) - 1):
+        bigram = f"{tokens[i]} {tokens[i + 1]}"
+        if bigram in title_l or bigram in kw_l:
+            score += 18
+        elif bigram in content_l:
+            score += 6
+    return score
+
+
+def retrieve_reference_context(
+    query: str,
+    max_sections: int = 3,
+    max_chars_per_section: int = 5500,
+) -> str:
+    """Retrieves highest-scoring full-text sections from reference_corpus.json."""
+    tokens = [
+        t
+        for t in re.split(r"[^a-z0-9_-]+", query.strip().lower())
+        if len(t) >= 2 and t not in _STOPWORDS
+    ]
+    if not tokens:
+        return ""
+    corpus = _load_reference_corpus()
+    scored = [
+        (score, idx, sec)
+        for idx, sec in enumerate(corpus)
+        if (score := _score_corpus_section(sec, tokens)) >= 8
+    ]
+    if not scored:
+        return ""
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    blocks = [
+        "[DETAILED EXCERPTS FROM OFFICIAL DOH-TRCLU REFERENCE DOCUMENTS (data_references/)]:"
+    ]
+    for _score, _idx, sec in scored[:max_sections]:
+        body = (
+            f"{sec.content[:max_chars_per_section]}\n...[truncated]"
+            if len(sec.content) > max_chars_per_section
+            else sec.content
+        )
+        blocks.append(f"\n--- Source: {sec.source} | {sec.title} ---\n{body}")
+    return "\n".join(blocks)
+
+
+def build_hamaka_knowledge_context(
+    query: str = "",
+    detailed: str | None = None,
+) -> str:
+    """Returns core HAMAKA & TRCLU reference knowledge plus query-matched detailed sections."""
+    resolved_detailed = (
+        detailed
+        if detailed is not None
+        else (retrieve_reference_context(query) if query else "")
+    )
+    if resolved_detailed:
+        return f"{HAMAKA_PROJECT_KNOWLEDGE}\n\n{resolved_detailed}"
+    return HAMAKA_PROJECT_KNOWLEDGE

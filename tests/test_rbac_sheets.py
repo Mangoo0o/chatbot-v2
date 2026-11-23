@@ -322,3 +322,89 @@ def test_compact_query_ranking_finds_rows_beyond_300_while_enforcing_rbac() -> N
     assert "does not require reading spreadsheet rows" in probe_restricted
     assert "SECRET_ADMIN_ONLY" not in probe_restricted
 
+
+def test_data_references_corpus_retrieval_and_error_handling(
+    monkeypatch, tmp_path
+) -> None:
+    """Verifies retrieval of detailed excerpts from all 6 data_references docs and corpus loader edge cases."""
+    import app.hamaka_knowledge as hk
+
+    service = SheetService()
+
+    # 1. Pricelist 2026 detailed excerpt
+    pricelist_prompt = service.build_system_instruction(
+        role="user",
+        query="How much is Formal Rehabilitation and DDE in the 2026 Pricelist?",
+    )
+    assert "[DETAILED EXCERPTS FROM OFFICIAL DOH-TRCLU REFERENCE DOCUMENTS" in pricelist_prompt
+    assert "UPDATED-PRICELIST-2026-2-NEW.pdf" in pricelist_prompt
+    assert "17,500.00" in pricelist_prompt
+
+    # 2. CY 2026 OPCR DATRC Annex 6 detailed excerpt
+    opcr_prompt = service.build_system_instruction(
+        role="user",
+        query="What is the 2026 OPCR target for Drug Abuse Treatment Completion Rate in DATRCs?",
+    )
+    assert "CY 2026 OPCR Indicators Metadata" in opcr_prompt
+    assert "85.8%" in opcr_prompt
+
+    # 3. Data Analytics & KMG Guideline (.docx) detailed excerpt
+    kmg_prompt = service.build_system_instruction(
+        role="user",
+        query="When are Daily Census Forms submitted under the Data Analytics and KMG Guideline?",
+    )
+    assert "Data Analytics and KMG Guideline.docx" in kmg_prompt
+    assert "8:30 AM, Wednesday" in kmg_prompt
+
+    # 4. ARTA MC 2023-05 CSM detailed excerpt
+    csm_prompt = service.build_system_instruction(
+        role="user",
+        query="What are the 8 Service Quality Dimensions and CSM rating scale in ARTA MC 2023-05?",
+    )
+    assert "MC-2023-05_Amendment-to-CSM-1-1.pdf" in csm_prompt
+    assert "Undersecretary Gerald G. Divinagracia" in csm_prompt
+
+    # 5. Citizen's Charter 2026 detailed excerpt
+    cc_prompt = service.build_system_instruction(
+        role="user",
+        query="What are the requirements for Admission to Medical Detoxification in the Citizen's Charter 2026?",
+    )
+    assert "DOH-TRC-LU_CC_2026-2.docx.pdf" in cc_prompt
+    assert "Baptismal Certificate" in cc_prompt
+
+    # 6. Operations Manual Book II detailed excerpt (with truncation test)
+    book2_prompt = service.build_system_instruction(
+        role="user",
+        query="Explain the Dormitory Management Procedure in Operations Manual Book II",
+    )
+    assert "Manual Book II version1-Final.pdf" in book2_prompt
+    assert "...[truncated]" in hk.retrieve_reference_context(
+        "Procurement Control Procedure RA 9184", max_chars_per_section=200
+    )
+
+    # 7. Word-boundary check: "heart rate" must not false-positive trigger is_about_hamaka_query
+    assert hk.is_about_hamaka_query("") is False
+    assert hk.is_about_hamaka_query("normal heart rate") is False
+    assert hk.is_about_hamaka_query("what is the fee in the pricelist") is True
+    assert hk.retrieve_reference_context("   ") == ""
+    assert hk.retrieve_reference_context("what who how") == ""
+    assert hk.retrieve_reference_context("zzzz_nonexistent_token_9999") == ""
+    assert hk.build_hamaka_knowledge_context("") == hk.HAMAKA_PROJECT_KNOWLEDGE
+
+    # 8. Error handling in _parse_corpus_entries and _load_reference_corpus
+    assert hk._parse_corpus_entries({"not": "a list"}) == ()
+    parsed = hk._parse_corpus_entries(["skip_non_dict", {"id": "1", "title": "T"}])
+    assert len(parsed) == 1
+    assert parsed[0].title == "T"
+
+    monkeypatch.setattr(hk, "_CORPUS_CACHE", None)
+    monkeypatch.setattr(hk, "_CORPUS_PATH", tmp_path / "missing.json")
+    assert hk._load_reference_corpus() == ()
+
+    bad_json = tmp_path / "bad.json"
+    bad_json.write_text("{corrupt_json", encoding="utf-8")
+    monkeypatch.setattr(hk, "_CORPUS_PATH", bad_json)
+    assert hk._load_reference_corpus() == ()
+
+
+

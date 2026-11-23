@@ -19,8 +19,9 @@ import httpx
 from app.config import settings
 from app.hamaka_knowledge import (
     HAMAKA_IDENTITY_LINE,
-    HAMAKA_PROJECT_KNOWLEDGE,
+    build_hamaka_knowledge_context,
     is_about_hamaka_query,
+    retrieve_reference_context,
 )
 
 logger = logging.getLogger(__name__)
@@ -625,6 +626,35 @@ class SheetService:
             return [(idx + 1, row) for idx, row in enumerate(rows[:5])]
         return [(idx + 1, row) for _score, idx, row in scored[:max_rows]]
 
+    def _format_workbooks_context(
+        self,
+        safe_workbooks: list[dict[str, Any]],
+        query: str,
+    ) -> list[str]:
+        """Formats permitted workbooks and query-ranked rows for the Gemini system instruction."""
+        lines: list[str] = ["\n[LIVE GOOGLE SHEETS CONTEXT]:"]
+        for wb in safe_workbooks:
+            title = wb.get("workbookTitle", "Untitled")
+            mention = wb.get("mentionKey", "Sheet")
+            tabs_summary = wb.get("tabsSummary", "Primary Tab")
+            headers = wb.get("headers", [])
+            rows = wb.get("rows", [])
+            selected = self._select_relevant_rows(rows, query=query)
+            header_banner = (
+                f"\n=== Workbook: {title} (@{mention}) | Tabs: {tabs_summary} "
+                f"| Total Rows: {len(rows)} | Shown Rows: {len(selected)} ==="
+            )
+            lines.append(header_banner)
+            lines.append(f"Columns: {', '.join(headers)}")
+            for row_num, row in selected:
+                pairs = [
+                    f"{k}: {v}"
+                    for k, v in row.items()
+                    if str(v).strip() != ""
+                ]
+                lines.append(f"Row {row_num}: " + " | ".join(pairs))
+        return lines
+
     def build_system_instruction(
         self,
         role: str,
@@ -632,6 +662,7 @@ class SheetService:
         query: str = "",
     ) -> str:
         """Builds a compact Gemini system prompt, skipping heavy sheet rows for non-sheet questions."""
+        role_label = (role or "user").strip().upper()
         safe_workbooks = self.get_workbooks_for_role(role=role)
         if context_tabs:
             normalized_requested = {t.lower() for t in context_tabs}
@@ -648,58 +679,74 @@ class SheetService:
             context_tabs=context_tabs,
         ):
             catalog = ", ".join(
-                f"@{wb.get('mentionKey', 'Sheet')} ({wb.get('workbookTitle', 'Workbook')}, {len(wb.get('rows', []))} rows)"
+                f"@{wb.get('mentionKey', 'Sheet')} "
+                f"({wb.get('workbookTitle', 'Workbook')}, {len(wb.get('rows', []))} rows)"
                 for wb in safe_workbooks
             ) or "none for this role"
             return "\n".join(
                 [
                     HAMAKA_IDENTITY_LINE,
-                    f"Current Role: {role.upper()}",
+                    f"Current Role: {role_label}",
                     "This query does not require reading spreadsheet rows.",
                     "Be straightforward and clear: give a direct, helpful answer without unnecessary filler.",
-                    "Never repeat an earlier assistant response verbatim. If the user asks the same or a similar question again in the conversation, rephrase naturally, expand with a structured bulleted or numbered breakdown, and offer a helpful follow-up angle.",
+                    (
+                        "Never repeat an earlier assistant response verbatim. "
+                        "If the user asks the same or a similar question again in the conversation, "
+                        "rephrase naturally, expand with a structured bulleted or numbered breakdown, "
+                        "and offer a helpful follow-up angle."
+                    ),
                     "Do not mention Google Sheets, your role, or system capabilities unless relevant to the question.",
-                    "Answer general medical questions from established clinical knowledge, and answer questions about HAMAKA, TRCLU, DAP AI CAPB, its services, rationale, name origin, creator, or objectives from the project knowledge below. Never invent patient records.",
+                    (
+                        "Answer general medical questions from established clinical knowledge, "
+                        "and answer questions about HAMAKA, TRCLU, DAP AI CAPB, Citizen's Charter 2026 "
+                        "services/requirements/timelines, the 2026 Updated Pricelist & fees, "
+                        "CY 2026 OPCR Indicators Metadata, Data Analytics (DA) & Knowledge Management "
+                        "Group (KMG) Guidelines, ARTA MC 2023-05 Client Satisfaction Measurement (CSM), "
+                        "or Operations Manual Book II procedures from the official reference knowledge below. "
+                        "Never invent patient records."
+                    ),
                     f"Connected sheets (only mention if asked): {catalog}",
                     "",
-                    HAMAKA_PROJECT_KNOWLEDGE,
+                    build_hamaka_knowledge_context(query),
                 ]
             )
 
         lines: list[str] = [
             HAMAKA_IDENTITY_LINE,
-            f"Current Role: {role.upper()}",
-            "Be straightforward and concise. Lead directly with the answer in 1–2 sentences (or brief bullets only if multiple distinct items are requested).",
-            "Never repeat an earlier assistant response verbatim. If the user repeats a question in the same conversation, rephrase naturally and provide a clearer breakdown or additional relevant details.",
+            f"Current Role: {role_label}",
+            (
+                "Be straightforward and concise. Lead directly with the answer in 1–2 sentences "
+                "(or brief bullets only if multiple distinct items are requested)."
+            ),
+            (
+                "Never repeat an earlier assistant response verbatim. If the user repeats a question "
+                "in the same conversation, rephrase naturally and provide a clearer breakdown or "
+                "additional relevant details."
+            ),
             "Do not use preambles like 'Based on the live Google Sheet records...'.",
-            "Do NOT include 'Record Citation' blocks, Workbook Titles, Tab Names, row numbers, or repeated field dumps unless the user explicitly asks for sources, row numbers, or full record details.",
+            (
+                "Do NOT include 'Record Citation' blocks, Workbook Titles, Tab Names, row numbers, "
+                "or repeated field dumps unless the user explicitly asks for sources, row numbers, "
+                "or full record details."
+            ),
             "If identical matching rows exist for the same person/entity, state the answer once cleanly without repeating row numbers.",
-            "For questions about records, patients, or counts, answer strictly from the sheet data below; for general medical questions, use established clinical knowledge. Never fabricate records or values.",
+            (
+                "For questions about individual patient/client records or sheet counts, answer strictly "
+                "from the sheet data below; for questions about TRCLU programs, 2026 Pricelist fees, "
+                "Citizen's Charter 2026 services/requirements/timelines, CY 2026 OPCR indicators/targets/formulas, "
+                "Data Analytics & KMG Guidelines, ARTA MC 2023-05 CSM, Operations Manual Book II procedures, "
+                "or HAMAKA/DAP AI CAPB, answer from the official reference knowledge below; for general "
+                "medical questions, use established clinical knowledge. Never fabricate records or values."
+            ),
         ]
-        if is_about_hamaka_query(query):
+        detailed_ref = retrieve_reference_context(query)
+        if is_about_hamaka_query(query) or detailed_ref:
             lines.append("")
-            lines.append(HAMAKA_PROJECT_KNOWLEDGE)
-
-        lines.append("\n[LIVE GOOGLE SHEETS CONTEXT]:")
-        for wb in safe_workbooks:
-            title = wb.get("workbookTitle", "Untitled")
-            mention = wb.get("mentionKey", "Sheet")
-            tabs_summary = wb.get("tabsSummary", "Primary Tab")
-            headers = wb.get("headers", [])
-            rows = wb.get("rows", [])
-            selected = self._select_relevant_rows(rows, query=query)
             lines.append(
-                f"\n=== Workbook: {title} (@{mention}) | Tabs: {tabs_summary} | Total Rows: {len(rows)} | Shown Rows: {len(selected)} ==="
+                build_hamaka_knowledge_context(query, detailed=detailed_ref)
             )
-            lines.append(f"Columns: {', '.join(headers)}")
-            for row_num, row in selected:
-                pairs = [
-                    f"{k}: {v}"
-                    for k, v in row.items()
-                    if str(v).strip() != ""
-                ]
-                lines.append(f"Row {row_num}: " + " | ".join(pairs))
 
+        lines.extend(self._format_workbooks_context(safe_workbooks, query))
         return "\n".join(lines)
 
 

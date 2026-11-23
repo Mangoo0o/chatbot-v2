@@ -231,21 +231,27 @@ export function ChatThreadView({
             {thinkingLabel ? (
               <ChatMessage sender="assistant">
                 <ChatMessageBubble variant="ghost">
-                  <HStack gap={1.5} vAlign="center">
+                  <HStack
+                    gap={1.5}
+                    paddingBlock={1.5}
+                    vAlign="center"
+                    role="status"
+                    aria-label={thinkingLabel}
+                    data-thinking-indicator="true">
                     <StatusDot
                       variant="accent"
-                      isPulsing
                       label="HAMAKA is generating a response"
+                      aria-hidden="true"
                     />
                     <StatusDot
                       variant="accent"
-                      isPulsing
                       label="Thinking step 2"
+                      aria-hidden="true"
                     />
                     <StatusDot
                       variant="accent"
-                      isPulsing
                       label="Thinking step 3"
+                      aria-hidden="true"
                     />
                   </HStack>
                 </ChatMessageBubble>
