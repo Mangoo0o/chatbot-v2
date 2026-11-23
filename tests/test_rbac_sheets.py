@@ -223,7 +223,7 @@ def test_discover_and_fetch_public_tabs_via_mock_httpx(monkeypatch) -> None:
 
         def get(self, url: str) -> Any:
             if "/htmlview" in url:
-                html = 'items.push({name: "OPD_RFM", gid: "101"}); items.push({name: "Res_RFM", gid: "202"});'
+                html = '<title>Form 4 - Residential - Google Drive</title>items.push({name: "OPD_RFM", gid: "101"}); items.push({name: "Res_RFM", gid: "202"});'
                 return SimpleNamespace(status_code=200, text=html)
             if "gviz/tq" in url:
                 csv_data = "No.,Client,Status\n1,Patient X,Active\n2,Patient Y,Discharged\n"
@@ -235,10 +235,11 @@ def test_discover_and_fetch_public_tabs_via_mock_httpx(monkeypatch) -> None:
     service = SheetService()
     wb = service.fetch_workbook_from_google(
         spreadsheet_id="1testClinicalSheetId_0000000000000000000001",
-        workbook_title="Clinical Registry",
+        workbook_title="",
         shared_url="https://docs.google.com/spreadsheets/d/1testClinicalSheetId_0000000000000000000001/edit",
     )
-    assert wb["workbookTitle"] == "Clinical Registry"
+    assert wb["workbookTitle"] == "Form 4 - Residential"
+    assert wb["mentionKey"] == "Form_4_Residential"
     assert wb["tabNames"] == ["OPD_RFM", "Res_RFM"]
     assert wb["rowCount"] == 4
     assert "_Tab" in wb["headers"]

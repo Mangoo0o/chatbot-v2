@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import csv
 from datetime import datetime, timezone
+import html as html_lib
 import io
 import json
 import logging
@@ -88,8 +89,33 @@ def extract_google_sheet_gid(raw_url: str) -> str | None:
 def sanitize_mention_key(raw: str) -> str:
     """Normalizes a workbook title into an @Mention token."""
     cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "_", raw.strip())
+    cleaned = re.sub(r"_(?:[-_])+", "_", cleaned)
     cleaned = re.sub(r"^_+|_+$", "", cleaned)
     return cleaned or "Sheet_Source"
+
+
+def is_placeholder_workbook_title(title: str, spreadsheet_id: str = "") -> bool:
+    """Returns True if a title is blank or an auto-generated Sheet_<id> placeholder."""
+    trimmed = (title or "").strip()
+    if not trimmed:
+        return True
+    if spreadsheet_id and trimmed == f"Sheet_{spreadsheet_id[:6]}":
+        return True
+    return bool(re.match(r"^Sheet_[a-zA-Z0-9_-]{6,}$", trimmed))
+
+
+def _clean_google_workbook_title(raw_title: str) -> str:
+    """Strips Google Sheets / Google Drive suffixes from an HTML <title> tag."""
+    unescaped = html_lib.unescape(raw_title or "").strip()
+    cleaned = re.sub(
+        r"\s*[-–—]\s*Google\s+(?:Drive|Sheets| Docs)\s*$",
+        "",
+        unescaped,
+        flags=re.IGNORECASE,
+    ).strip()
+    if cleaned.lower() in {"", "google sheets", "google drive", "sign in - google accounts"}:
+        return ""
+    return cleaned
 
 
 def _normalize_col_key(raw_key: str) -> str:
@@ -235,21 +261,23 @@ def _extract_headers_and_records(
     return headers, records
 
 
-def discover_public_sheet_tabs(
+def discover_public_sheet_metadata(
     spreadsheet_id: str,
     timeout_sec: float = 12.0,
-) -> list[dict[str, str]]:
-    """Discovers all worksheet tabs (name + gid) from a shared Google Sheet."""
+) -> tuple[str, list[dict[str, str]]]:
+    """Discovers the real workbook title and all worksheet tabs (name + gid) from a shared Google Sheet."""
     if not _SPREADSHEET_ID_RE.match(spreadsheet_id):
-        return []
+        return "", []
     safe_id = quote(spreadsheet_id, safe="")
     urls = [
         f"https://docs.google.com/spreadsheets/d/{safe_id}/htmlview",
         f"https://docs.google.com/spreadsheets/d/{safe_id}/edit",
     ]
+    discovered_title = ""
     discovered: list[dict[str, str]] = []
     seen_names: set[str] = set()
 
+    pattern_title = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
     pattern_items = re.compile(
         r'items\.push\(\{name:\s*"((?:[^"\\]|\\.)*)"[^}]*?gid:\s*"(\d+)"'
     )
@@ -264,6 +292,13 @@ def discover_public_sheet_tabs(
                 if resp.status_code != 200:
                     continue
                 html = resp.text
+                if not discovered_title:
+                    title_match = pattern_title.search(html)
+                    if title_match:
+                        discovered_title = _clean_google_workbook_title(
+                            title_match.group(1)
+                        )
+
                 for m in pattern_items.finditer(html):
                     raw_name = bytes(m.group(1), "utf-8").decode(
                         "unicode_escape", errors="replace"
@@ -281,13 +316,21 @@ def discover_public_sheet_tabs(
                             seen_names.add(raw_name)
                             discovered.append({"name": raw_name, "gid": gid})
 
-                if discovered:
+                if discovered or discovered_title:
                     break
             except httpx.HTTPError as exc:
                 logger.debug("Tab discovery skipped for %s: %s", url, exc)
                 continue
 
-    return discovered
+    return discovered_title, discovered
+
+
+def discover_public_sheet_tabs(
+    spreadsheet_id: str,
+    timeout_sec: float = 12.0,
+) -> list[dict[str, str]]:
+    """Discovers all worksheet tabs (name + gid) from a shared Google Sheet."""
+    return discover_public_sheet_metadata(spreadsheet_id, timeout_sec)[1]
 
 
 _DIRECT_STYLE_RULES: tuple[str, ...] = (
@@ -382,7 +425,7 @@ class SheetService:
         self,
         spreadsheet_id: str,
         requested_tabs: list[str],
-    ) -> tuple[list[str], list[str], list[dict[str, str]]] | None:
+    ) -> tuple[str, list[str], list[str], list[dict[str, str]]] | None:
         """Attempts to read all (or requested) tabs via gspread Service Account if configured."""
         sa_raw = settings.google_service_account_json
         if not sa_raw:
@@ -432,7 +475,7 @@ class SheetService:
                         all_headers.append(h)
                 all_rows.extend(records)
 
-            return tab_names, all_headers, all_rows
+            return str(getattr(sh, "title", "") or "").strip(), tab_names, all_headers, all_rows
         except Exception as exc:
             logger.warning("gspread fetch fallback triggered: %s", exc)
             return None
@@ -442,14 +485,16 @@ class SheetService:
         spreadsheet_id: str,
         shared_url: str,
         requested_tabs: list[str],
-    ) -> list[dict[str, str]]:
+    ) -> tuple[str, list[dict[str, str]]]:
+        discovered_title, discovered = discover_public_sheet_metadata(
+            spreadsheet_id
+        )
         if requested_tabs:
-            return [{"name": t, "gid": ""} for t in requested_tabs]
-        discovered = discover_public_sheet_tabs(spreadsheet_id)
+            return discovered_title, [{"name": t, "gid": ""} for t in requested_tabs]
         if discovered:
-            return discovered
+            return discovered_title, discovered
         gid = extract_google_sheet_gid(shared_url) or ""
-        return [{"name": "Primary Tab", "gid": gid}]
+        return discovered_title, [{"name": "Primary Tab", "gid": gid}]
 
     def _fetch_single_public_tab_csv(
         self,
@@ -495,16 +540,25 @@ class SheetService:
         clean_tabs = [t.strip() for t in (requested_tabs or []) if t.strip()]
         gspread_result = self._fetch_via_gspread(spreadsheet_id, clean_tabs)
         if gspread_result is not None:
-            tab_names, all_headers, all_rows = gspread_result
+            discovered_title, tab_names, all_headers, all_rows = gspread_result
         else:
-            tab_names, all_headers, all_rows = self._fetch_public_tabs(
+            discovered_title, tab_names, all_headers, all_rows = self._fetch_public_tabs(
                 spreadsheet_id, shared_url, clean_tabs
             )
 
+        if is_placeholder_workbook_title(workbook_title, spreadsheet_id):
+            final_title = (
+                discovered_title.strip()
+                or workbook_title.strip()
+                or f"Sheet_{spreadsheet_id[:6]}"
+            )
+        else:
+            final_title = workbook_title.strip()
+
         now_str = datetime.now(timezone.utc).strftime("%H:%M UTC")
         return {
-            "mentionKey": sanitize_mention_key(workbook_title),
-            "workbookTitle": workbook_title.strip(),
+            "mentionKey": sanitize_mention_key(final_title),
+            "workbookTitle": final_title,
             "tabsSummary": ", ".join(tab_names) if tab_names else "Primary Tab",
             "tabNames": tab_names or ["Primary Tab"],
             "tabCount": len(tab_names) or 1,
@@ -523,8 +577,8 @@ class SheetService:
         spreadsheet_id: str,
         shared_url: str,
         clean_tabs: list[str],
-    ) -> tuple[list[str], list[str], list[dict[str, str]]]:
-        tabs_to_fetch = self._resolve_public_tabs_to_fetch(
+    ) -> tuple[str, list[str], list[str], list[dict[str, str]]]:
+        discovered_title, tabs_to_fetch = self._resolve_public_tabs_to_fetch(
             spreadsheet_id, shared_url, clean_tabs
         )
         tab_names: list[str] = []
@@ -557,7 +611,7 @@ class SheetService:
             raise ValueError(
                 "Could not fetch live rows from Google Sheet. Ensure it is shared as 'Anyone with the link can view' or shared with the Service Account."
             )
-        return tab_names, all_headers, all_rows
+        return discovered_title, tab_names, all_headers, all_rows
 
     @staticmethod
     def _extract_query_terms(query: str) -> list[str]:

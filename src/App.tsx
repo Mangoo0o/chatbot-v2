@@ -345,7 +345,8 @@ export default function App() {
       .split(',')
       .map(t => t.trim())
       .filter(Boolean);
-    const mentionKey = toMentionKey(workbookTitle);
+    const cleanTitle = workbookTitle.trim();
+    const mentionKey = cleanTitle ? toMentionKey(cleanTitle) : '';
 
     try {
       const response = await fetch('/api/admin/sheets/links', {
@@ -353,7 +354,7 @@ export default function App() {
         credentials: 'include',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({
-          workbook_title: workbookTitle,
+          workbook_title: cleanTitle,
           mention_key: mentionKey,
           shared_url: safeUrl,
           spreadsheet_id: extractedId,
@@ -389,17 +390,17 @@ export default function App() {
       if (Array.isArray(payload.workbooks)) {
         setWorkbooks(payload.workbooks);
         const added =
-          payload.workbooks.find(
-            wb =>
-              wb.spreadsheetId === extractedId && wb.mentionKey === mentionKey,
-          ) ?? payload.workbooks[payload.workbooks.length - 1];
+          payload.workbooks.find(wb => wb.spreadsheetId === extractedId) ??
+          payload.workbooks[payload.workbooks.length - 1];
+        const resolvedTitle =
+          added?.workbookTitle || cleanTitle || 'Google Sheet';
         const fetchedRows = added?.rowCount ?? 0;
         const fetchedCols = Array.isArray(added?.headers)
           ? added.headers.length
           : 0;
         return {
           ok: true,
-          message: `Saved "${workbookTitle}" — fetched ${fetchedRows} live row(s) and ${fetchedCols} column(s).`,
+          message: `Saved "${resolvedTitle}" — fetched ${fetchedRows} live row(s) and ${fetchedCols} column(s).`,
         };
       }
       return {ok: false, message: 'Unexpected server response.'};

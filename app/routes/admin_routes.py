@@ -16,6 +16,7 @@ from app.database import get_db
 from app.models import SheetLink, User
 from app.sheets_service import (
     extract_google_spreadsheet_id,
+    is_placeholder_workbook_title,
     sanitize_mention_key,
     sheet_service,
 )
@@ -32,7 +33,7 @@ router = APIRouter(
 class AddSheetLinkRequest(BaseModel):
     """Request payload for connecting and syncing a shared Google Sheet link."""
 
-    workbook_title: str = Field(..., min_length=1, max_length=255)
+    workbook_title: str = Field(default="", max_length=255)
     mention_key: str = Field(default="")
     shared_url: str = Field(..., min_length=10, max_length=2048)
     spreadsheet_id: str = Field(default="")
@@ -150,8 +151,22 @@ def _upsert_sheet_link_record(
         )
         .first()
     )
+    if existing is None:
+        same_sheet_rows = (
+            db.query(SheetLink)
+            .filter(SheetLink.spreadsheet_id == spreadsheet_id)
+            .all()
+        )
+        for candidate in same_sheet_rows:
+            if is_placeholder_workbook_title(
+                candidate.workbook_title, spreadsheet_id
+            ) or len(same_sheet_rows) == 1:
+                existing = candidate
+                break
+
     if existing:
         existing.workbook_title = workbook_title
+        existing.mention_key = mention_key
         existing.shared_url = shared_url
         existing.tabs_summary = fetched["tabsSummary"]
         existing.tabs_json = json.dumps(fetched["tabNames"])
@@ -207,13 +222,12 @@ def add_or_update_sheet_link(
             detail="Invalid Google Sheet link. Expected https://docs.google.com/spreadsheets/d/<ID>/edit",
         )
 
-    workbook_title = payload.workbook_title.strip()
-    mention_key = sanitize_mention_key(payload.mention_key or workbook_title)
+    requested_title = payload.workbook_title.strip()
 
     try:
         fetched = sheet_service.fetch_workbook_from_google(
             spreadsheet_id=spreadsheet_id,
-            workbook_title=workbook_title,
+            workbook_title=requested_title,
             shared_url=payload.shared_url.strip(),
             requested_tabs=payload.tabs,
             access_scope=payload.access_scope,
@@ -231,6 +245,19 @@ def add_or_update_sheet_link(
                 "'Anyone with the link can view' or with the configured Service Account."
             ),
         ) from exc
+
+    workbook_title = (
+        str(fetched.get("workbookTitle") or "").strip()
+        or requested_title
+        or f"Sheet_{spreadsheet_id[:6]}"
+    )
+    raw_mention = payload.mention_key.strip()
+    if not raw_mention or is_placeholder_workbook_title(
+        raw_mention, spreadsheet_id
+    ):
+        mention_key = sanitize_mention_key(workbook_title)
+    else:
+        mention_key = sanitize_mention_key(raw_mention)
 
     _upsert_sheet_link_record(
         db=db,
@@ -255,14 +282,30 @@ def sync_all_sheet_links(db: Session = Depends(get_db)) -> SheetLinksResponse:
             for t in _safe_json_list(link.tabs_json, [])
             if t and t != "Primary Tab"
         ]
+        title_hint = (
+            ""
+            if is_placeholder_workbook_title(
+                link.workbook_title, link.spreadsheet_id
+            )
+            else link.workbook_title
+        )
         try:
             fetched = sheet_service.fetch_workbook_from_google(
                 spreadsheet_id=link.spreadsheet_id,
-                workbook_title=link.workbook_title,
+                workbook_title=title_hint,
                 shared_url=link.shared_url,
                 requested_tabs=requested_tabs,
                 access_scope=link.access_scope,
             )
+            resolved_title = (
+                str(fetched.get("workbookTitle") or "").strip()
+                or link.workbook_title
+            )
+            link.workbook_title = resolved_title
+            if is_placeholder_workbook_title(
+                link.mention_key, link.spreadsheet_id
+            ):
+                link.mention_key = sanitize_mention_key(resolved_title)
             link.tabs_summary = fetched["tabsSummary"]
             link.tabs_json = json.dumps(fetched["tabNames"])
             link.row_count = fetched["rowCount"]

@@ -14,7 +14,6 @@ import {
   ArrowPathIcon,
   ArrowTopRightOnSquareIcon,
   LinkIcon,
-  TableCellsIcon,
   TrashIcon,
 } from '@heroicons/react/24/outline';
 import {
@@ -63,7 +62,6 @@ export function GovernanceDialog({
   onSyncSheets,
 }: GovernanceDialogProps) {
   const canManageSheets = isAuthenticated && role === 'admin';
-  const [titleDraft, setTitleDraft] = useState<string>('');
   const [urlDraft, setUrlDraft] = useState<string>('');
   const [tabsDraft, setTabsDraft] = useState<string>('');
   const [isConnecting, setIsConnecting] = useState<boolean>(false);
@@ -175,14 +173,11 @@ export function GovernanceDialog({
       return;
     }
 
-    const resolvedTitle =
-      titleDraft.trim() || `Sheet_${extractedId.slice(0, 6)}`;
-
     setIsConnecting(true);
     setUrlStatus(undefined);
     try {
       const result = await onConnectWorkbookUrl(
-        resolvedTitle,
+        '',
         urlDraft.trim(),
         tabsDraft.trim(),
       );
@@ -191,7 +186,6 @@ export function GovernanceDialog({
         message: result.message,
       });
       if (result.ok) {
-        setTitleDraft('');
         setUrlDraft('');
         setTabsDraft('');
       }
@@ -243,34 +237,6 @@ export function GovernanceDialog({
 
         <Card variant="muted" padding={4}>
           <VStack gap={3}>
-            <HStack gap={3} vAlign="end" wrap="wrap" width="100%">
-              <StackItem size="fill">
-                <TextInput
-                  type="text"
-                  label="Workbook Name"
-                  value={titleDraft}
-                  onChange={setTitleDraft}
-                  placeholder="e.g. PWUDs Dashboard"
-                  startIcon={TableCellsIcon}
-                  hasClear
-                  width="100%"
-                />
-              </StackItem>
-
-              <StackItem size="fill">
-                <TextInput
-                  type="text"
-                  label="Worksheet Tabs"
-                  isOptional
-                  value={tabsDraft}
-                  onChange={setTabsDraft}
-                  placeholder="Blank for first tab, or OPD_RFM, Res_RFM"
-                  hasClear
-                  width="100%"
-                />
-              </StackItem>
-            </HStack>
-
             <HStack gap={2} vAlign="end" width="100%">
               <StackItem size="fill">
                 <TextInput
@@ -305,6 +271,17 @@ export function GovernanceDialog({
                 }}
               />
             </HStack>
+
+            <TextInput
+              type="text"
+              label="Worksheet Tabs"
+              isOptional
+              value={tabsDraft}
+              onChange={setTabsDraft}
+              placeholder="Blank for all tabs, or OPD_RFM, Res_RFM"
+              hasClear
+              width="100%"
+            />
 
             {urlStatus ? (
               <Banner
