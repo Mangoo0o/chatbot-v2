@@ -290,6 +290,33 @@ def discover_public_sheet_tabs(
     return discovered
 
 
+_DIRECT_STYLE_RULES: tuple[str, ...] = (
+    (
+        "STYLE (STRICT): Be straightforward and concise. Start immediately with the direct answer "
+        "in 1–2 sentences or clean bullets. NEVER start with 'Based on...', 'According to...', "
+        "'Per the...', 'From the...', 'Here are...', or 'Sure,'."
+    ),
+    (
+        "Example — BAD: 'Based on the DOH-TRCLU 2026 Pricelist, here are the fees: ... "
+        "Please let me know if you need anything else.' "
+        "| GOOD: '- **Formal Rehabilitation:** ₱17,500.00 / month ...'"
+    ),
+    (
+        "NEVER add closing filler like 'Please let me know if you need...', 'Feel free to ask...', "
+        "or 'Let me know if you want more details.' Stop right after the answer."
+    ),
+    (
+        "Only mention a document title, workbook name, or source if the user explicitly asks for "
+        "sources or citations."
+    ),
+    (
+        "Never repeat an earlier assistant response verbatim. If the user repeats a question in "
+        "the same conversation, rephrase naturally and give a clearer breakdown or additional "
+        "relevant details."
+    ),
+)
+
+
 class SheetService:
     """Manages Google Sheet fetching, in-memory TTL cache, and Python-first RBAC context synthesis."""
 
@@ -688,13 +715,7 @@ class SheetService:
                     HAMAKA_IDENTITY_LINE,
                     f"Current Role: {role_label}",
                     "This query does not require reading spreadsheet rows.",
-                    "Be straightforward and clear: give a direct, helpful answer without unnecessary filler.",
-                    (
-                        "Never repeat an earlier assistant response verbatim. "
-                        "If the user asks the same or a similar question again in the conversation, "
-                        "rephrase naturally, expand with a structured bulleted or numbered breakdown, "
-                        "and offer a helpful follow-up angle."
-                    ),
+                    *_DIRECT_STYLE_RULES,
                     "Do not mention Google Sheets, your role, or system capabilities unless relevant to the question.",
                     (
                         "Answer general medical questions from established clinical knowledge, "
@@ -702,7 +723,8 @@ class SheetService:
                         "services/requirements/timelines, the 2026 Updated Pricelist & fees, "
                         "CY 2026 OPCR Indicators Metadata, Data Analytics (DA) & Knowledge Management "
                         "Group (KMG) Guidelines, ARTA MC 2023-05 Client Satisfaction Measurement (CSM), "
-                        "or Operations Manual Book II procedures from the official reference knowledge below. "
+                        "or Operations Manual Book II procedures using the official reference data below "
+                        "(without announcing 'Based on...' or naming the file unless asked). "
                         "Never invent patient records."
                     ),
                     f"Connected sheets (only mention if asked): {catalog}",
@@ -714,16 +736,7 @@ class SheetService:
         lines: list[str] = [
             HAMAKA_IDENTITY_LINE,
             f"Current Role: {role_label}",
-            (
-                "Be straightforward and concise. Lead directly with the answer in 1–2 sentences "
-                "(or brief bullets only if multiple distinct items are requested)."
-            ),
-            (
-                "Never repeat an earlier assistant response verbatim. If the user repeats a question "
-                "in the same conversation, rephrase naturally and provide a clearer breakdown or "
-                "additional relevant details."
-            ),
-            "Do not use preambles like 'Based on the live Google Sheet records...'.",
+            *_DIRECT_STYLE_RULES,
             (
                 "Do NOT include 'Record Citation' blocks, Workbook Titles, Tab Names, row numbers, "
                 "or repeated field dumps unless the user explicitly asks for sources, row numbers, "
@@ -735,7 +748,7 @@ class SheetService:
                 "from the sheet data below; for questions about TRCLU programs, 2026 Pricelist fees, "
                 "Citizen's Charter 2026 services/requirements/timelines, CY 2026 OPCR indicators/targets/formulas, "
                 "Data Analytics & KMG Guidelines, ARTA MC 2023-05 CSM, Operations Manual Book II procedures, "
-                "or HAMAKA/DAP AI CAPB, answer from the official reference knowledge below; for general "
+                "or HAMAKA/DAP AI CAPB, answer from the official reference data below; for general "
                 "medical questions, use established clinical knowledge. Never fabricate records or values."
             ),
         ]

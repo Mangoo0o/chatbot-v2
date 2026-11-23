@@ -309,6 +309,7 @@ def test_compact_query_ranking_finds_rows_beyond_300_while_enforcing_rbac() -> N
     assert "Specific Objectives:" in mixed_prompt
     assert "Shown Rows:" in mixed_prompt
     assert "Never repeat an earlier assistant response verbatim" in mixed_prompt
+    assert "NEVER start with 'Based on...'" in mixed_prompt
     assert "HAMAKA's 5 Core Digital & AI Services" in mixed_prompt
 
     general_medical = service.build_system_instruction(
@@ -331,7 +332,7 @@ def test_data_references_corpus_retrieval_and_error_handling(
 
     service = SheetService()
 
-    # 1. Pricelist 2026 detailed excerpt
+    # 1. Pricelist 2026 detailed excerpt + strict anti-preamble/filler rules on non-sheet branch
     pricelist_prompt = service.build_system_instruction(
         role="user",
         query="How much is Formal Rehabilitation and DDE in the 2026 Pricelist?",
@@ -339,6 +340,8 @@ def test_data_references_corpus_retrieval_and_error_handling(
     assert "[DETAILED EXCERPTS FROM OFFICIAL DOH-TRCLU REFERENCE DOCUMENTS" in pricelist_prompt
     assert "UPDATED-PRICELIST-2026-2-NEW.pdf" in pricelist_prompt
     assert "17,500.00" in pricelist_prompt
+    assert "NEVER start with 'Based on...'" in pricelist_prompt
+    assert "NEVER add closing filler" in pricelist_prompt
 
     # 2. CY 2026 OPCR DATRC Annex 6 detailed excerpt
     opcr_prompt = service.build_system_instruction(
