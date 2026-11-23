@@ -21,58 +21,58 @@ export const medaxisTheme = {
   tokens: {
     "--font-size-4xs": "0.375rem",
     "--font-size-3xs": "0.4375rem",
-    "--font-size-2xs": "0.5rem",
+    "--font-size-2xs": "0.5625rem",
     "--font-size-xs": "0.625rem",
-    "--font-size-sm": "0.75rem",
-    "--font-size-base": "0.875rem",
-    "--font-size-lg": "1.0625rem",
-    "--font-size-xl": "1.25rem",
-    "--font-size-2xl": "1.5rem",
-    "--font-size-3xl": "1.8125rem",
-    "--font-size-4xl": "2.1875rem",
-    "--font-size-5xl": "2.625rem",
+    "--font-size-sm": "0.8125rem",
+    "--font-size-base": "0.9375rem",
+    "--font-size-lg": "1.125rem",
+    "--font-size-xl": "1.375rem",
+    "--font-size-2xl": "1.625rem",
+    "--font-size-3xl": "1.9375rem",
+    "--font-size-4xl": "2.3125rem",
+    "--font-size-5xl": "2.8125rem",
     "--text-heading-1-size": "var(--font-size-2xl)",
     "--text-heading-1-weight": "400",
-    "--text-heading-1-leading": "1.3333",
+    "--text-heading-1-leading": "1.3846",
     "--text-heading-2-size": "var(--font-size-xl)",
     "--text-heading-2-weight": "400",
-    "--text-heading-2-leading": "1.4",
+    "--text-heading-2-leading": "1.4545",
     "--text-heading-3-size": "var(--font-size-lg)",
     "--text-heading-3-weight": "400",
-    "--text-heading-3-leading": "1.4118",
+    "--text-heading-3-leading": "1.5556",
     "--text-heading-4-size": "var(--font-size-base)",
     "--text-heading-4-weight": "400",
-    "--text-heading-4-leading": "1.4286",
+    "--text-heading-4-leading": "1.6",
     "--text-heading-5-size": "var(--font-size-sm)",
     "--text-heading-5-weight": "400",
-    "--text-heading-5-leading": "1.6667",
+    "--text-heading-5-leading": "1.5385",
     "--text-heading-6-size": "var(--font-size-xs)",
     "--text-heading-6-weight": "400",
     "--text-heading-6-leading": "1.6",
     "--text-body-size": "var(--font-size-base)",
     "--text-body-weight": "var(--font-weight-normal)",
-    "--text-body-leading": "1.4286",
+    "--text-body-leading": "1.6",
     "--text-large-size": "var(--font-size-lg)",
     "--text-large-weight": "var(--font-weight-semibold)",
-    "--text-large-leading": "1.4118",
+    "--text-large-leading": "1.5556",
     "--text-label-size": "var(--font-size-base)",
     "--text-label-weight": "var(--font-weight-medium)",
-    "--text-label-leading": "1.4286",
+    "--text-label-leading": "1.6",
     "--text-code-size": "var(--font-size-base)",
     "--text-code-weight": "var(--font-weight-normal)",
-    "--text-code-leading": "1.4286",
+    "--text-code-leading": "1.6",
     "--text-supporting-size": "var(--font-size-sm)",
     "--text-supporting-weight": "var(--font-weight-normal)",
-    "--text-supporting-leading": "1.6667",
+    "--text-supporting-leading": "1.5385",
     "--text-display-1-size": "var(--font-size-5xl)",
     "--text-display-1-weight": "400",
-    "--text-display-1-leading": "1.2381",
+    "--text-display-1-leading": "1.2444",
     "--text-display-2-size": "var(--font-size-4xl)",
     "--text-display-2-weight": "400",
-    "--text-display-2-leading": "1.2571",
+    "--text-display-2-leading": "1.2973",
     "--text-display-3-size": "var(--font-size-3xl)",
     "--text-display-3-weight": "400",
-    "--text-display-3-leading": "1.3793",
+    "--text-display-3-leading": "1.4194",
     "--duration-fast-min": "95ms",
     "--duration-fast": "125ms",
     "--duration-fast-max": "165ms",
@@ -472,6 +472,18 @@ export const medaxisTheme = {
       "base": {
         "borderRadius": "12px"
       }
+    },
+    "chat-message-bubble": {
+      "base": {
+        "fontSize": "1rem",
+        "lineHeight": "1.65"
+      }
+    },
+    "markdown": {
+      "base": {
+        "fontSize": "1rem",
+        "lineHeight": "1.65"
+      }
     }
   },
   __onDark: {
@@ -541,7 +553,7 @@ export const medaxisTheme = {
   __axes: {
     "typography": {
       "scale": {
-        "base": 14,
+        "base": 15,
         "ratio": 1.2
       },
       "body": {
@@ -552,8 +564,12 @@ export const medaxisTheme = {
         "family": "Figtree",
         "fallbacks": "-apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, Helvetica, Arial, sans-serif",
         "weights": {
-          "3": "bold",
-          "4": "bold"
+          "1": "400",
+          "2": "400",
+          "3": "400",
+          "4": "400",
+          "5": "400",
+          "6": "400"
         }
       },
       "code": {

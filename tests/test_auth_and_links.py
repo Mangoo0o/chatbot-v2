@@ -115,7 +115,7 @@ def test_signup_login_and_admin_role_management() -> None:
         assert guest_res1.status_code == 200
         guest_data1 = guest_res1.json()
         assert guest_data1["user"]["role"] == "user"
-        assert "@guest.medaxis.local" in guest_data1["user"]["email"]
+        assert "@guest.hamaka.local" in guest_data1["user"]["email"]
 
         guest_res2 = client.post("/api/auth/guest")
         assert guest_res2.status_code == 200

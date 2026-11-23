@@ -298,6 +298,18 @@ def test_compact_query_ranking_finds_rows_beyond_300_while_enforcing_rbac() -> N
     casual_prompt = service.build_system_instruction(role="user", query="hi")
     assert "does not require reading spreadsheet rows" in casual_prompt
     assert "Patient_1" not in casual_prompt
+    assert "Celestino Jerome B. Picar" in casual_prompt
+    assert "Treatment and Rehabilitation Center – La Union (TRCLU)" in casual_prompt
+    assert "Ilocano" in casual_prompt
+
+    mixed_prompt = service.build_system_instruction(
+        role="user", query="What are HAMAKA objectives and list @Registry rows"
+    )
+    assert "General Objective:" in mixed_prompt
+    assert "Specific Objectives:" in mixed_prompt
+    assert "Shown Rows:" in mixed_prompt
+    assert "Never repeat an earlier assistant response verbatim" in mixed_prompt
+    assert "HAMAKA's 5 Core Digital & AI Services" in mixed_prompt
 
     general_medical = service.build_system_instruction(
         role="user", query="what is normal blood pressure?"

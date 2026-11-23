@@ -54,9 +54,12 @@ class LogoutResponse(BaseModel):
 
 
 def _set_auth_cookie(request: Request, response: Response, token: str) -> None:
-    is_https = request.url.scheme == "https"
+    is_https = (
+        request.url.scheme == "https"
+        or request.headers.get("x-forwarded-proto", "").lower() == "https"
+    )
     response.set_cookie(
-        key="medaxis_token",
+        key="hamaka_token",
         value=token,
         httponly=True,
         samesite="lax",
@@ -156,7 +159,7 @@ def login_as_guest(
 ) -> AuthTokenResponse:
     """Provisions a unique, isolated guest clinician account (`role='user'`)."""
     guest_uid = uuid.uuid4().hex[:12]
-    guest_email = f"guest_{guest_uid}@guest.medaxis.local"
+    guest_email = f"guest_{guest_uid}@guest.hamaka.local"
     user = User(
         email=guest_email,
         password_hash=hash_password(secrets.token_urlsafe(24)),
@@ -184,6 +187,7 @@ def login_as_guest(
 @router.post("/logout", response_model=LogoutResponse)
 def logout(response: Response) -> LogoutResponse:
     """Clears the HTTP-only authentication cookie."""
+    response.delete_cookie("hamaka_token")
     response.delete_cookie("medaxis_token")
     return LogoutResponse(ok=True)
 

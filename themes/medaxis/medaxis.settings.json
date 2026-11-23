@@ -75,6 +75,11 @@
       "thing": "--color-background-surface",
       "value": "#111319",
       "source": "token"
+    },
+    {
+      "thing": "text-size",
+      "value": "large",
+      "source": "dial"
     }
   ],
   "lifted": [],

@@ -270,9 +270,18 @@ def _stream_gemini_interaction(
         if ctx.model_name in ALLOWED_GEMINI_MODELS
         else settings.gemini_model
     )
+    repeat_count = _count_prior_same_user_prompts(ctx)
+    effective_input = (
+        f"{ctx.prompt}\n\n"
+        f"[System note: The user has asked this question {repeat_count + 1} times in this thread. "
+        "Do NOT repeat your previous wording verbatim. Rephrase with fresh language, "
+        "present a clearer bulleted or numbered breakdown with concrete details, and ask what specific area they want to explore next.]"
+        if repeat_count > 0
+        else ctx.prompt
+    )
     create_kwargs: dict[str, Any] = {
         "model": effective_model,
-        "input": ctx.prompt,
+        "input": effective_input,
         "system_instruction": system_instruction,
         "stream": True,
         "timeout": 12.0,
@@ -295,12 +304,38 @@ def _stream_gemini_interaction(
         yield visible_text, maybe_id
 
 
+def _normalize_prompt_for_repeat_check(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", text.strip().lower()).strip()
+
+
+def _count_prior_same_user_prompts(ctx: ChatStreamRequestContext) -> int:
+    target = _normalize_prompt_for_repeat_check(ctx.prompt)
+    if not target:
+        return 0
+    return sum(
+        1
+        for sender, text in ctx.recent_history
+        if sender == "user"
+        and _normalize_prompt_for_repeat_check(text) == target
+    )
+
+
 def _build_generate_contents(ctx: ChatStreamRequestContext) -> list[dict[str, Any]]:
     contents: list[dict[str, Any]] = []
     for sender, text in ctx.recent_history[-6:]:
         role = "model" if sender == "assistant" else "user"
         contents.append({"role": role, "parts": [{"text": text}]})
-    contents.append({"role": "user", "parts": [{"text": ctx.prompt}]})
+
+    repeat_count = _count_prior_same_user_prompts(ctx)
+    user_text = ctx.prompt
+    if repeat_count > 0:
+        user_text = (
+            f"{ctx.prompt}\n\n"
+            f"[System note: The user has asked this question {repeat_count + 1} times in this thread. "
+            "Do NOT repeat your previous wording verbatim. Rephrase with fresh language, "
+            "present a clearer bulleted or numbered breakdown with concrete details, and ask what specific area they want to explore next.]"
+        )
+    contents.append({"role": "user", "parts": [{"text": user_text}]})
     return contents
 
 

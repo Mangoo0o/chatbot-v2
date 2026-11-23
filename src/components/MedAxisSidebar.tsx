@@ -4,13 +4,11 @@ import {
   SideNavSection,
   SideNavItem,
 } from '@astryxdesign/core/SideNav';
-import {NavIcon} from '@astryxdesign/core/NavIcon';
+import {Avatar} from '@astryxdesign/core/Avatar';
 import {MoreMenu} from '@astryxdesign/core/MoreMenu';
 import {StatusDot} from '@astryxdesign/core/StatusDot';
-import {Icon} from '@astryxdesign/core/Icon';
 import {Divider} from '@astryxdesign/core/Divider';
 import {
-  SparklesIcon,
   PencilSquareIcon,
   TableCellsIcon,
   BookOpenIcon,
@@ -68,12 +66,21 @@ export function MedAxisSidebar({
         defaultWidth: 268,
         minWidth: 220,
         maxWidth: 360,
-        autoSaveId: 'medaxis-gemini-sidenav',
+        autoSaveId: 'hamaka-gemini-sidenav',
       }}
       header={
         <SideNavHeading
-          heading="MedAxis"
-          icon={<NavIcon icon={<Icon icon={SparklesIcon} size="sm" />} />}
+          heading="HAMAKA"
+          icon={
+            <Avatar
+              src="/static/hamaka-logo.png"
+              name="HAMAKA"
+              alt="HAMAKA"
+              size={24}
+              shape="square"
+              tooltip={false}
+            />
+          }
         />
       }
       footer={

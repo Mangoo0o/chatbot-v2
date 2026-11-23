@@ -80,7 +80,9 @@ def _extract_bearer_token(request: Request) -> str | None:
     auth_header = request.headers.get("Authorization", "")
     if auth_header.startswith("Bearer "):
         return auth_header.removeprefix("Bearer ").strip()
-    cookie_token = request.cookies.get("medaxis_token")
+    cookie_token = request.cookies.get("hamaka_token") or request.cookies.get(
+        "medaxis_token"
+    )
     if cookie_token:
         return cookie_token
     return None

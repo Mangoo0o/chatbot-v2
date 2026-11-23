@@ -1,1 +1,1 @@
-"""MedAxis Clinical AI FastAPI Backend Package."""
+"""HAMAKA FastAPI Backend Package."""

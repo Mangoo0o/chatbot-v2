@@ -16,6 +16,14 @@
       "skillPath": "skills/taste-skill/SKILL.md",
       "computedHash": "b10eab0a9684cd09cf34c31ef04a3bf530a5f4404422f9c520d42372d670c7fc",
       "installMode": "copy"
+    },
+    "ip-as-logo": {
+      "source": "s1dashu/ip-as-logo-skill",
+      "commit": "6e808f31f30f6a358ccacc85cc145573de3f74a2",
+      "sourceType": "github",
+      "skillPath": "SKILL.md",
+      "computedHash": "8c5b3f57e6b89650def1134b2995f766b19bae63c7670329fa972a0049403c4f",
+      "installMode": "copy"
     }
   }
 }

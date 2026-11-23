@@ -135,7 +135,7 @@ export function AuthDialog({
       purpose="form">
       <VStack gap={4}>
         <DialogHeader
-          title="MedAxis Workspace Access"
+          title="HAMAKA Workspace Access"
           subtitle="Sign in to access role-filtered Google Sheets and consultation history"
           onOpenChange={onOpenChange}
           endContent={
@@ -198,7 +198,7 @@ export function AuthDialog({
               label="Work Email"
               value={email}
               onChange={setEmail}
-              placeholder="clinician@medaxis.local"
+              placeholder="clinician@hamaka.local"
               startIcon={EnvelopeIcon}
               autoComplete="email"
               isRequired

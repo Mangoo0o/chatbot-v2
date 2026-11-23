@@ -28,6 +28,15 @@ function syncFastApiOutput(): Plugin {
         }
       }
 
+      const distStaticDir = path.join(distDir, 'static');
+      if (fs.existsSync(distStaticDir)) {
+        for (const file of fs.readdirSync(distStaticDir)) {
+          const srcFile = path.join(distStaticDir, file);
+          const destFile = path.join(staticDir, file);
+          fs.copyFileSync(srcFile, destFile);
+        }
+      }
+
       const distHtmlPath = path.join(distDir, 'index.html');
       if (fs.existsSync(distHtmlPath)) {
         const rawHtml = fs.readFileSync(distHtmlPath, 'utf8');

@@ -38,5 +38,17 @@ export const medaxisTheme = defineTheme({
         borderColor: '#4C8DF6',
       },
     },
+    'chat-message-bubble': {
+      base: {
+        fontSize: '1rem',
+        lineHeight: '1.65',
+      },
+    },
+    'markdown': {
+      base: {
+        fontSize: '1rem',
+        lineHeight: '1.65',
+      },
+    },
   },
 });

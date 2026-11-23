@@ -1,4 +1,4 @@
-"""FastAPI application entrypoint for MedAxis Clinical AI."""
+"""FastAPI application entrypoint for HAMAKA."""
 
 from __future__ import annotations
 
@@ -42,7 +42,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
 
 app = FastAPI(
-    title="MedAxis Clinical AI",
+    title="HAMAKA",
     description="Google Sheets RBAC & Gemini 3.8 Flash Clinical Workspace API",
     version="1.0.0",
     lifespan=lifespan,
@@ -71,7 +71,7 @@ def health_check() -> dict[str, Any]:
     """Health check endpoint for Railway and local readiness monitoring."""
     return {
         "status": "ok",
-        "service": "medaxis-clinical-ai",
+        "service": "hamaka-clinical-ai",
         "connected_sheets": len(sheet_service.get_cached_workbooks()),
     }
 

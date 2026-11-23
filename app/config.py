@@ -1,4 +1,4 @@
-"""Environment configuration for MedAxis Clinical AI."""
+"""Environment configuration for HAMAKA."""
 
 from __future__ import annotations
 
@@ -66,7 +66,7 @@ def load_settings() -> Settings:
         jwt_secret_key=jwt_secret,
         jwt_algorithm=jwt_alg,
         jwt_expire_minutes=int(os.getenv("JWT_EXPIRE_MINUTES", "1440").strip()),
-        admin_email=os.getenv("ADMIN_EMAIL", "admin@medaxis.local").strip(),
+        admin_email=os.getenv("ADMIN_EMAIL", "admin@hamaka.local").strip(),
         admin_password=admin_pw,
     )
 

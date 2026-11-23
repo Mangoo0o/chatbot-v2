@@ -171,11 +171,15 @@ export default function App() {
       return;
     }
 
-    if (previousUserIdRef.current !== (currentUser?.id ?? null)) {
-      previousUserIdRef.current = currentUser?.id ?? null;
-      setActiveThreadId(null);
-      setActiveMonograph(null);
-      cancelInFlightOperations();
+    const nextUserId = currentUser?.id ?? null;
+    if (previousUserIdRef.current !== nextUserId) {
+      const hadPreviousUser = previousUserIdRef.current !== null;
+      previousUserIdRef.current = nextUserId;
+      if (hadPreviousUser || nextUserId === null) {
+        setActiveThreadId(null);
+        setActiveMonograph(null);
+        cancelInFlightOperations();
+      }
     }
 
     if (!currentUser) {
@@ -224,7 +228,7 @@ export default function App() {
               if (activeStreaming) {
                 return incomingThreads.map(t =>
                   t.id === activeStreaming.id &&
-                  activeStreaming.messages.length > t.messages.length
+                  activeStreaming.messages.length >= t.messages.length
                     ? activeStreaming
                     : t,
                 );
@@ -551,6 +555,7 @@ export default function App() {
             user: AuthSessionUser;
           };
           activeUser = guestData.user;
+          previousUserIdRef.current = guestData.user.id;
           setCurrentUser(guestData.user);
         } else {
           setIsAuthOpen(true);
@@ -670,18 +675,45 @@ export default function App() {
         const decoder = new TextDecoder();
         let lineBuffer = '';
         let accumulated = '';
-        let assistantTurnCreated = false;
+        const assistantTimestamp = new Date().toISOString();
 
         const appendAssistantChunk = (chunkText: string) => {
           accumulated += chunkText;
+          const nextText = accumulated;
           setThinkingLabel(null);
-          setThreads(prev =>
-            prev.map(t => {
+          setThreads(prev => {
+            const hasThread = prev.some(t => t.id === targetThreadId);
+            if (!hasThread) {
+              return [
+                {
+                  id: targetThreadId,
+                  title: threadTitle,
+                  updatedAt: assistantTimestamp,
+                  status: 'success',
+                  statusLabel: 'Complete',
+                  messages: [
+                    userTurn,
+                    {
+                      id: assistantTurnId,
+                      sender: 'assistant',
+                      text: nextText,
+                      timestamp: assistantTimestamp,
+                      roleAtTurn: effectiveRole,
+                    },
+                  ],
+                },
+                ...prev,
+              ];
+            }
+
+            return prev.map(t => {
               if (t.id !== targetThreadId) {
                 return t;
               }
-              if (!assistantTurnCreated) {
-                assistantTurnCreated = true;
+              const hasAssistantTurn = t.messages.some(
+                m => m.id === assistantTurnId,
+              );
+              if (!hasAssistantTurn) {
                 return {
                   ...t,
                   status: 'success',
@@ -691,8 +723,8 @@ export default function App() {
                     {
                       id: assistantTurnId,
                       sender: 'assistant',
-                      text: accumulated,
-                      timestamp: new Date().toISOString(),
+                      text: nextText,
+                      timestamp: assistantTimestamp,
                       roleAtTurn: effectiveRole,
                     },
                   ],
@@ -703,11 +735,11 @@ export default function App() {
                 status: 'success',
                 statusLabel: 'Complete',
                 messages: t.messages.map(m =>
-                  m.id === assistantTurnId ? {...m, text: accumulated} : m,
+                  m.id === assistantTurnId ? {...m, text: nextText} : m,
                 ),
               };
-            }),
-          );
+            });
+          });
         };
 
         const processLine = (rawLine: string) => {
@@ -814,7 +846,7 @@ export default function App() {
         setThinkingLabel(null);
       }}
       isStopShown={isStreaming}
-      placeholder="Ask MedAxis or type @ for connected Google Sheets"
+      placeholder="Ask HAMAKA or type @ for connected Google Sheets"
       input={
         <ChatComposerInput
           label="Clinical prompt input"

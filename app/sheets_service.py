@@ -17,6 +17,11 @@ from urllib.parse import quote
 import httpx
 
 from app.config import settings
+from app.hamaka_knowledge import (
+    HAMAKA_IDENTITY_LINE,
+    HAMAKA_PROJECT_KNOWLEDGE,
+    is_about_hamaka_query,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -648,25 +653,32 @@ class SheetService:
             ) or "none for this role"
             return "\n".join(
                 [
-                    "You are MedAxis Clinical AI, a medical and operational assistant.",
+                    HAMAKA_IDENTITY_LINE,
                     f"Current Role: {role.upper()}",
                     "This query does not require reading spreadsheet rows.",
-                    "Be straightforward and concise: give the direct answer first with no filler, preambles, or unrequested details.",
-                    "Do not mention Google Sheets, your role, or system capabilities unless asked.",
-                    "Answer general medical questions from established clinical knowledge. Never invent patient records.",
+                    "Be straightforward and clear: give a direct, helpful answer without unnecessary filler.",
+                    "Never repeat an earlier assistant response verbatim. If the user asks the same or a similar question again in the conversation, rephrase naturally, expand with a structured bulleted or numbered breakdown, and offer a helpful follow-up angle.",
+                    "Do not mention Google Sheets, your role, or system capabilities unless relevant to the question.",
+                    "Answer general medical questions from established clinical knowledge, and answer questions about HAMAKA, TRCLU, DAP AI CAPB, its services, rationale, name origin, creator, or objectives from the project knowledge below. Never invent patient records.",
                     f"Connected sheets (only mention if asked): {catalog}",
+                    "",
+                    HAMAKA_PROJECT_KNOWLEDGE,
                 ]
             )
 
         lines: list[str] = [
-            "You are MedAxis Clinical AI, a medical and operational assistant.",
+            HAMAKA_IDENTITY_LINE,
             f"Current Role: {role.upper()}",
             "Be straightforward and concise. Lead directly with the answer in 1–2 sentences (or brief bullets only if multiple distinct items are requested).",
+            "Never repeat an earlier assistant response verbatim. If the user repeats a question in the same conversation, rephrase naturally and provide a clearer breakdown or additional relevant details.",
             "Do not use preambles like 'Based on the live Google Sheet records...'.",
             "Do NOT include 'Record Citation' blocks, Workbook Titles, Tab Names, row numbers, or repeated field dumps unless the user explicitly asks for sources, row numbers, or full record details.",
             "If identical matching rows exist for the same person/entity, state the answer once cleanly without repeating row numbers.",
             "For questions about records, patients, or counts, answer strictly from the sheet data below; for general medical questions, use established clinical knowledge. Never fabricate records or values.",
         ]
+        if is_about_hamaka_query(query):
+            lines.append("")
+            lines.append(HAMAKA_PROJECT_KNOWLEDGE)
 
         lines.append("\n[LIVE GOOGLE SHEETS CONTEXT]:")
         for wb in safe_workbooks:
