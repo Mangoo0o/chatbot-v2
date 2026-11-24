@@ -478,9 +478,10 @@ def test_comprehensive_sheet_analytics_year_sex_tab_and_value_filters() -> None:
     )
     assert "[DETERMINISTIC PYTHON FULL-SHEET ANALYTICS" in prompt
     assert "2 unique clients across 4 rows" in prompt
+    assert "Rows by Quarter: 2025-Q2=3, 2026-Q1=1" in prompt
     assert "Filtered (Year=2025" in prompt
     assert "3 of 4 rows" in prompt
-    assert "- (A) Medical: Male=1 | Female=2 | Total=3" in prompt
+    assert "- (A) Medical: Male=1 | Female=2 | Total=3 (unique clients: Male=1, Female=1, Total=2)" in prompt
     assert "- (D) Psychological: Male=1 | Female=1 | Total=2" in prompt
 
     la_union_prompt = service.build_system_instruction(
