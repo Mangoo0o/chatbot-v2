@@ -31,6 +31,7 @@ class ChatStreamRequest(BaseModel):
     message: str = Field(..., min_length=1)
     context_tabs: list[str] = Field(default_factory=list)
     model: str = Field(default="gemini-4-hydrogen")
+    thinking_level: str = Field(default="low")
 
 
 class ChatMessageOut(BaseModel):
@@ -253,6 +254,7 @@ def stream_chat(
         role=effective_role,
         conversation_id=conv_id,
         model_name=payload.model,
+        thinking_level=payload.thinking_level,
         previous_interaction_id=prev_interaction_id,
         context_tabs=payload.context_tabs,
         recent_history=safe_history,

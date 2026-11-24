@@ -2,26 +2,60 @@ import type {StatusDotVariant} from '@astryxdesign/core/StatusDot';
 
 export type UserRole = 'user' | 'staff' | 'admin';
 export type ClinicalMode = 'consult' | 'protocol' | 'sheet';
-export type ModelTier = 'instant' | 'flash' | 'pro';
+export type ModelTier = 'hydrogen' | 'instant' | 'flash' | 'pro' | 'neon';
+export type ThinkingLevel = 'low' | 'medium' | 'high';
 
 export const MODEL_TIER_CONFIG: Record<
   ModelTier,
-  {id: string; shortLabel: string; fullLabel: string}
+  {id: string; shortLabel: string; fullLabel: string; description: string}
 > = {
-  instant: {
+  hydrogen: {
     id: 'gemini-4-hydrogen',
     shortLabel: 'Hydrogen',
     fullLabel: 'Gemini 4 Hydrogen',
+    description: 'Fast & accurate · Free Tier',
+  },
+  instant: {
+    id: 'gemini-3.5-flash-lite',
+    shortLabel: 'Flash-Lite',
+    fullLabel: 'Gemini 3.5 Flash-Lite',
+    description: 'Ultra-fast instant replies',
   },
   flash: {
     id: 'gemini-3.8-flash',
     shortLabel: '3.8 Flash',
     fullLabel: 'Gemini 3.8 Flash',
+    description: 'Balanced speed & reasoning',
   },
   pro: {
     id: 'gemini-3.8-pro',
     shortLabel: '3.8 Pro',
     fullLabel: 'Gemini 3.8 Pro',
+    description: 'Deep clinical analysis',
+  },
+  neon: {
+    id: 'gemini-4-neon',
+    shortLabel: 'Neon',
+    fullLabel: 'Gemini 4 Neon',
+    description: 'Frontier intelligence · Paid Tier',
+  },
+};
+
+export const THINKING_LEVEL_CONFIG: Record<
+  ThinkingLevel,
+  {label: string; description: string}
+> = {
+  low: {
+    label: 'Low',
+    description: 'Fastest responses, light reasoning',
+  },
+  medium: {
+    label: 'Medium',
+    description: 'Balanced speed & depth',
+  },
+  high: {
+    label: 'High',
+    description: 'Deepest multi-step reasoning',
   },
 };
 

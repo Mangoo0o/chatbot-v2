@@ -47,6 +47,7 @@ import {
 import {
   MODE_SUGGESTIONS,
   MODEL_TIER_CONFIG,
+  THINKING_LEVEL_CONFIG,
   SLASH_COMMAND_ITEMS,
   extractGidFromUrl,
   extractSpreadsheetIdFromUrl,
@@ -59,6 +60,7 @@ import {
   type ClinicalThread,
   type GoogleSheetWorkbookConfig,
   type ModelTier,
+  type ThinkingLevel,
   type UserRole,
 } from './data/clinicalData';
 import {MedAxisSidebar} from './components/MedAxisSidebar';
@@ -91,7 +93,8 @@ export default function App() {
   const [currentUser, setCurrentUser] = useState<AuthSessionUser | null>(null);
   const [authChecked, setAuthChecked] = useState<boolean>(false);
   const [isAuthOpen, setIsAuthOpen] = useState<boolean>(false);
-  const [modelTier, setModelTier] = useState<ModelTier>('instant');
+  const [modelTier, setModelTier] = useState<ModelTier>('hydrogen');
+  const [thinkingLevel, setThinkingLevel] = useState<ThinkingLevel>('low');
   const [clinicalMode, setClinicalMode] = useState<ClinicalMode>('consult');
   const [workbooks, setWorkbooks] = useState<GoogleSheetWorkbookConfig[]>([]);
   const [threads, setThreads] = useState<ClinicalThread[]>([]);
@@ -683,6 +686,7 @@ export default function App() {
           message: trimmed,
           context_tabs: activeContextTokens,
           model: activeModelConfig.id,
+          thinking_level: thinkingLevel,
         }),
       });
 
@@ -955,7 +959,58 @@ export default function App() {
           />
         </DropdownMenu>
       }
-      sendActions={<ChatDictationButton dictation={dictation} />}
+      sendActions={
+        <HStack gap={1} vAlign="center">
+          <DropdownMenu
+            button={{
+              label: activeModelConfig.shortLabel,
+              variant: 'ghost',
+              size: 'sm',
+            }}
+            menuWidth={260}>
+            {(Object.keys(MODEL_TIER_CONFIG) as ModelTier[]).map(tierKey => {
+              const cfg = MODEL_TIER_CONFIG[tierKey];
+              return (
+                <DropdownMenuItem
+                  key={tierKey}
+                  label={cfg.fullLabel}
+                  description={cfg.description}
+                  icon={
+                    tierKey === 'pro' || tierKey === 'neon'
+                      ? BeakerIcon
+                      : SparklesIcon
+                  }
+                  onClick={() => setModelTier(tierKey)}
+                />
+              );
+            })}
+          </DropdownMenu>
+
+          <DropdownMenu
+            button={{
+              label: `Thinking: ${THINKING_LEVEL_CONFIG[thinkingLevel].label}`,
+              variant: 'ghost',
+              size: 'sm',
+            }}
+            menuWidth={240}>
+            {(Object.keys(THINKING_LEVEL_CONFIG) as ThinkingLevel[]).map(
+              lvlKey => {
+                const cfg = THINKING_LEVEL_CONFIG[lvlKey];
+                return (
+                  <DropdownMenuItem
+                    key={lvlKey}
+                    label={`${cfg.label} Thinking`}
+                    description={cfg.description}
+                    onClick={() => setThinkingLevel(lvlKey)}
+                  />
+                );
+              },
+            )}
+          </DropdownMenu>
+
+          <ChatDictationButton dictation={dictation} />
+        </HStack>
+      }
     />
   );
 

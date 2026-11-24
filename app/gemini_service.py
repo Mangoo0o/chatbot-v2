@@ -21,12 +21,14 @@ logger = logging.getLogger(__name__)
 ALLOWED_GEMINI_MODELS = frozenset(
     {
         "gemini-4-hydrogen",
+        "gemini-4-neon",
         "gemini-3.8-flash",
         "gemini-3.8-pro",
         "gemini-3.5-flash-lite",
         "gemini-4-argon",
     }
 )
+ALLOWED_THINKING_LEVELS = frozenset({"low", "medium", "high"})
 FALLBACK_OVERLOAD_MODEL = "gemini-3.5-flash-lite"
 OVERLOAD_COOLDOWN_SECONDS = 120.0
 
@@ -45,6 +47,7 @@ class ChatStreamRequestContext:
     role: str
     conversation_id: str
     model_name: str = "gemini-4-hydrogen"
+    thinking_level: str | None = None
     previous_interaction_id: str | None = None
     context_tabs: list[str] = field(default_factory=list)
     recent_history: tuple[tuple[str, str], ...] = ()
@@ -280,10 +283,15 @@ def _stream_gemini_interaction(
         if repeat_count > 0
         else ctx.prompt
     )
+    requested_thinking = (ctx.thinking_level or "").strip().lower()
     effective_thinking = (
-        "low"
-        if effective_model == "gemini-4-hydrogen"
-        else (settings.gemini_thinking_level or "medium")
+        requested_thinking
+        if requested_thinking in ALLOWED_THINKING_LEVELS
+        else (
+            "low"
+            if effective_model == "gemini-4-hydrogen"
+            else (settings.gemini_thinking_level or "medium")
+        )
     )
     create_kwargs: dict[str, Any] = {
         "model": effective_model,
@@ -373,11 +381,17 @@ def _stream_fast_generate_content(
     model_name: str = FALLBACK_OVERLOAD_MODEL,
 ) -> Iterator[tuple[str | None, str | None]]:
     """Streams ultra-low-latency visible tokens via models.generate_content_stream."""
+    requested_thinking = (ctx.thinking_level or "").strip().lower()
+    fast_thinking = (
+        requested_thinking.upper()
+        if requested_thinking in ALLOWED_THINKING_LEVELS
+        else "MINIMAL"
+    )
     config = types.GenerateContentConfig(
         system_instruction=system_instruction,
         http_options=types.HttpOptions(timeout=45_000),
         thinking_config=types.ThinkingConfig(
-            thinking_level="MINIMAL",
+            thinking_level=fast_thinking,
             include_thoughts=False,
         ),
     )
