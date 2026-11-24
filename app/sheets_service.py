@@ -776,18 +776,36 @@ class SheetService:
         )
 
     @staticmethod
+    def _needs_full_aggregation(query: str) -> bool:
+        """Detects when the user asks for counts, totals, unique clients, breakdowns, or charts."""
+        lowered = (query or "").lower()
+        agg_keywords = (
+            "chart", "graph", "plot", "dashboard", "visualize",
+            "visualization", "breakdown", "distribution", "count",
+            "how many", "total", "unique", "summary", "summarize",
+            "statistics", "stats", "metrics", "provincial", "province",
+            "by ", "per ", "percentage", "average", "sum", "top ",
+            "most", "least", "compare", "comparison",
+        )
+        return any(kw in lowered for kw in agg_keywords)
+
+    @staticmethod
     def _summarize_workbooks_for_charts(
         safe_workbooks: list[dict[str, Any]],
     ) -> list[str]:
-        """Computes exact Python-side aggregations across ALL permitted rows for charting."""
-        lines: list[str] = ["\n[FULL-SHEET AGGREGATION SUMMARY (ALL PERMITTED ROWS)]:"]
+        """Computes exact Python-side aggregations across ALL permitted rows (never a preview)."""
+        lines: list[str] = [
+            "\n[EXACT FULL-SHEET AGGREGATION SUMMARY (COMPUTED ACROSS 100% OF PERMITTED ROWS)]:",
+            "ALWAYS use these exact full-sheet counts when answering totals, breakdowns, or unique counts.",
+        ]
+        name_col_hints = ("name", "client", "patient", "pwud", "enrollee", "resident")
         for wb in safe_workbooks:
             title = wb.get("workbookTitle", "Untitled")
             mention = wb.get("mentionKey", "Sheet")
             rows: list[dict[str, str]] = wb.get("rows", [])
             headers: list[str] = wb.get("headers", [])
             lines.append(
-                f"\n--- Aggregation for {title} (@{mention}): {len(rows)} total permitted rows ---"
+                f"\n--- Exact Full-Sheet Stats for {title} (@{mention}): {len(rows)} total rows ---"
             )
             if not rows:
                 continue
@@ -801,26 +819,31 @@ class SheetService:
             if len(tab_counts) > 1:
                 sorted_tabs = sorted(
                     tab_counts.items(), key=lambda kv: (-kv[1], kv[0])
-                )[:12]
+                )[:15]
                 lines.append(
                     "Rows by Tab: "
                     + ", ".join(f"{k}={v}" for k, v in sorted_tabs)
                 )
 
-            # 2. Categorical & numeric column aggregations across all permitted rows
+            # 2. Unique client/name counts + categorical & numeric aggregations across ALL rows
             aggregated_cols = 0
             for col in headers:
-                if col == "_Tab" or aggregated_cols >= 8:
+                if col == "_Tab" or aggregated_cols >= 16:
                     continue
                 freq: dict[str, int] = {}
+                unique_vals: set[str] = set()
                 numeric_sum = 0.0
                 numeric_count = 0
                 non_empty = 0
+                col_lower = col.lower()
+                is_name_col = any(h in col_lower for h in name_col_hints)
+
                 for r in rows:
                     raw = str(r.get(col, "")).strip()
-                    if not raw or raw in {"-", "N/A", "n/a", "None", "null"}:
+                    if not raw or raw in {"-", "N/A", "n/a", "None", "null", "NA"}:
                         continue
                     non_empty += 1
+                    unique_vals.add(raw.lower())
                     cleaned_num = raw.replace(",", "").replace("₱", "").strip()
                     try:
                         val_f = float(cleaned_num)
@@ -828,18 +851,26 @@ class SheetService:
                         numeric_count += 1
                     except ValueError:
                         pass
-                    if len(raw) <= 48:
+                    if len(raw) <= 64:
                         freq[raw] = freq.get(raw, 0) + 1
 
                 if non_empty == 0:
                     continue
-                # Include informative categorical columns (2..30 unique values)
-                if 2 <= len(freq) <= 30:
+
+                if is_name_col and len(unique_vals) >= 2:
+                    lines.append(
+                        f"Column '{col}': {non_empty} non-empty rows, {len(unique_vals)} unique values"
+                    )
+                    aggregated_cols += 1
+                    continue
+
+                # Include all informative categorical columns (1..40 unique values, e.g. Province, Sex, Status)
+                if 1 <= len(freq) <= 40:
                     top_items = sorted(
                         freq.items(), key=lambda kv: (-kv[1], kv[0])
-                    )[:10]
+                    )[:15]
                     lines.append(
-                        f"Column '{col}' counts ({non_empty} filled): "
+                        f"Column '{col}' exact counts ({non_empty} filled): "
                         + ", ".join(f"{k}={v}" for k, v in top_items)
                     )
                     aggregated_cols += 1
@@ -859,16 +890,20 @@ class SheetService:
     ) -> list[str]:
         """Formats permitted workbooks and query-ranked rows for the Gemini system instruction."""
         lines: list[str] = ["\n[LIVE GOOGLE SHEETS CONTEXT]:"]
-        per_wb_row_limit = 8 if len(safe_workbooks) > 2 else 16
         for wb in safe_workbooks:
             title = wb.get("workbookTitle", "Untitled")
             mention = wb.get("mentionKey", "Sheet")
             tabs_summary = wb.get("tabsSummary", "Primary Tab")
             headers = wb.get("headers", [])
             rows = wb.get("rows", [])
-            selected = self._select_relevant_rows(
-                rows, query=query, max_rows=per_wb_row_limit
-            )
+            # Show 100% of rows for small/medium sheets (<=50 rows); sample only for large sheets
+            if len(rows) <= 50:
+                selected = [(idx + 1, row) for idx, row in enumerate(rows)]
+            else:
+                per_wb_row_limit = 12 if len(safe_workbooks) > 2 else 25
+                selected = self._select_relevant_rows(
+                    rows, query=query, max_rows=per_wb_row_limit
+                )
             header_banner = (
                 f"\n=== Workbook: {title} (@{mention}) | Tabs: {tabs_summary} "
                 f"| Total Rows: {len(rows)} | Shown Rows: {len(selected)} ==="
@@ -970,8 +1005,9 @@ class SheetService:
             )
 
         lines.extend(self._format_workbooks_context(safe_workbooks, query))
-        if self._is_chart_request(query):
+        if self._needs_full_aggregation(query) or self._is_chart_request(query):
             lines.extend(self._summarize_workbooks_for_charts(safe_workbooks))
+        if self._is_chart_request(query):
             lines.extend(
                 [
                     "",
