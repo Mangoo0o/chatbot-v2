@@ -9,6 +9,7 @@ import functools
 import json
 import re
 from statistics import median
+import threading
 from typing import Any, Sequence
 
 _MONTH_NAME_TO_NUM: dict[str, int] = {
@@ -221,6 +222,12 @@ _IGNORE_QUERY_TERMS = frozenset(
 )
 
 _BASE_WORKBOOK_PROFILE_CACHE: dict[tuple[Any, ...], tuple[str, ...]] = {}
+_BASE_WORKBOOK_PROFILE_LOCK = threading.Lock()
+
+
+def sanitize_prompt_label(value: Any) -> str:
+    """Collapses control newlines and repeated whitespace for safe single-line prompt labels."""
+    return _WHITESPACE_RE.sub(" ", str(value or "")).strip()
 
 
 @dataclass(frozen=True, slots=True)
@@ -2150,12 +2157,11 @@ def _compute_rows_content_digest(
     rows: list[dict[str, str]],
     headers: tuple[str, ...],
 ) -> int:
-    """Computes a lightweight content hash across all rows so any cell edit invalidates the memoized base profile."""
+    """Computes a full-table content digest across all active rows so any cell edit invalidates the memoized profile."""
     acc = len(rows)
     for idx, r in enumerate(rows):
-        if idx < 25 or idx >= len(rows) - 25 or idx % 10 == 0:
-            row_sig = tuple(str(r.get(h, "")) for h in headers)
-            acc = hash((acc, idx, row_sig))
+        row_sig = tuple(str(r.get(h, "")) for h in headers)
+        acc = hash((acc, idx, row_sig))
     return acc
 
 
@@ -2163,9 +2169,12 @@ def _get_cached_base_workbook_lines(
     wb: dict[str, Any],
     rows: list[dict[str, str]],
     schema: WorkbookSchema,
+    role: str = "",
 ) -> tuple[str, ...]:
-    """Memoizes the base workbook profile by sync timestamp and content digest."""
+    """Thread-safely memoizes the base workbook profile by role, sync timestamp, and full content digest."""
+    norm_role = (role or "").strip().lower()
     cache_key = (
+        norm_role,
         wb.get("spreadsheetId", ""),
         wb.get("workbookTitle", ""),
         wb.get("lastSyncedAt", ""),
@@ -2174,7 +2183,8 @@ def _get_cached_base_workbook_lines(
         schema.headers,
         _compute_rows_content_digest(rows, schema.headers),
     )
-    cached = _BASE_WORKBOOK_PROFILE_CACHE.get(cache_key)
+    with _BASE_WORKBOOK_PROFILE_LOCK:
+        cached = _BASE_WORKBOOK_PROFILE_CACHE.get(cache_key)
     if cached is not None:
         return cached
 
@@ -2206,9 +2216,10 @@ def _get_cached_base_workbook_lines(
         )
 
     result = tuple(base_lines)
-    if len(_BASE_WORKBOOK_PROFILE_CACHE) >= 64:
-        _BASE_WORKBOOK_PROFILE_CACHE.clear()
-    _BASE_WORKBOOK_PROFILE_CACHE[cache_key] = result
+    with _BASE_WORKBOOK_PROFILE_LOCK:
+        if len(_BASE_WORKBOOK_PROFILE_CACHE) >= 64:
+            _BASE_WORKBOOK_PROFILE_CACHE.clear()
+        _BASE_WORKBOOK_PROFILE_CACHE[cache_key] = result
     return result
 
 
@@ -2247,15 +2258,238 @@ def _build_compact_workbook_summary_lines(
     return lines
 
 
-def build_comprehensive_sheet_analytics(
+@dataclass(frozen=True, slots=True)
+class PreparedWorkbook:
+    """Immutable pre-partitioned RBAC-filtered workbook for single-pass analytics and table rendering."""
+
+    workbook: dict[str, Any]
+    schema: WorkbookSchema
+    active_rows: list[dict[str, str]]
+    excluded_summary_count: int
+    excluded_template_count: int
+
+
+def partition_active_workbook_rows(
+    wb: dict[str, Any],
+) -> tuple[WorkbookSchema, list[dict[str, str]], int, int]:
+    """Splits a workbook into schema, active data rows, excluded summary count, and excluded template count."""
+    raw_rows: list[dict[str, str]] = list(wb.get("rows") or [])
+    headers: list[str] = list(wb.get("headers") or [])
+    schema = WorkbookSchema.from_headers(headers)
+
+    non_summary_rows = [
+        r for r in raw_rows if not is_summary_total_row(r, schema.headers)
+    ]
+    excluded_summary_count = len(raw_rows) - len(non_summary_rows)
+    active_rows = [
+        r for r in non_summary_rows if not is_unencoded_template_row(r, schema)
+    ]
+    excluded_template_count = len(non_summary_rows) - len(active_rows)
+    return schema, active_rows, excluded_summary_count, excluded_template_count
+
+
+def prepare_workbooks(
+    safe_workbooks: Sequence[dict[str, Any]],
+) -> list[PreparedWorkbook]:
+    """Partitions each permitted workbook once for shared analytics and table rendering."""
+    prepared: list[PreparedWorkbook] = []
+    for wb in safe_workbooks:
+        schema, active_rows, excl_summary, excl_template = (
+            partition_active_workbook_rows(wb)
+        )
+        prepared.append(
+            PreparedWorkbook(
+                workbook=wb,
+                schema=schema,
+                active_rows=active_rows,
+                excluded_summary_count=excl_summary,
+                excluded_template_count=excl_template,
+            )
+        )
+    return prepared
+
+
+def _format_exclusion_suffix(
+    excluded_summary_count: int,
+    excluded_template_count: int,
+) -> str:
+    """Formats a parenthetical exclusion note for summary and unencoded template rows."""
+    notes: list[str] = []
+    if excluded_summary_count:
+        notes.append(
+            f"{excluded_summary_count} summary/total row(s) excluded from sums"
+        )
+    if excluded_template_count:
+        notes.append(
+            f"{excluded_template_count} unencoded template/formula row(s) excluded from sums"
+        )
+    return f" ({'; '.join(notes)})" if notes else ""
+
+
+def build_static_workbook_analytics_prefix(
     safe_workbooks: list[dict[str, Any]],
-    query: str,
-    fallback_query: str = "",
+    *,
+    role: str = "",
+    prepared: Sequence[PreparedWorkbook] | None = None,
 ) -> list[str]:
-    """Computes complete, deterministic Python analytics across 100% of permitted rows and columns."""
+    """Builds the query-independent Python analytics prefix for Gemini implicit caching."""
     if not safe_workbooks:
         return []
 
+    items = (
+        list(prepared)
+        if prepared is not None
+        else prepare_workbooks(safe_workbooks)
+    )
+    multi_compact = len(safe_workbooks) >= 3
+    lines: list[str] = [
+        "\n[DETERMINISTIC PYTHON FULL-SHEET ANALYTICS (COMPUTED ACROSS 100% OF PERMITTED ROWS & COLUMNS)]:",
+        (
+            "CRITICAL RULE: Python has already scanned 100% of rows and 100% of columns below. "
+            "ALWAYS use these exact Python-computed numbers (and any [QUERY-FILTERED PYTHON ANALYTICS] below) "
+            "for any count, total, percentage, median, period delta, unique client list, client dossier, "
+            "executive ranking, missing-service client gap (clients_with_0_entries), duration/dorm stay, "
+            "date span, admission cohort, provincial breakdown by sex, service table, "
+            "year/quarter/month/date filter, age bracket, or chart. "
+            "NEVER count or sum manually from the row table."
+        ),
+    ]
+    lines.extend(_build_cross_workbook_client_summary(safe_workbooks))
+
+    for item in items:
+        wb = item.workbook
+        title = sanitize_prompt_label(wb.get("workbookTitle", "Untitled")) or "Untitled"
+        mention = sanitize_prompt_label(wb.get("mentionKey", "Sheet")) or "Sheet"
+        exclusion_suffix = _format_exclusion_suffix(
+            item.excluded_summary_count, item.excluded_template_count
+        )
+        lines.append(
+            f"\n=== PYTHON FULL-SHEET REPORT: {title} (@{mention}) — "
+            f"{len(item.active_rows)} Active Data Rows{exclusion_suffix}, "
+            f"{len(item.schema.headers)} Columns ==="
+        )
+        lines.extend(_build_institutional_database_match_lines(wb, item.schema))
+        if not item.active_rows:
+            continue
+        if multi_compact:
+            lines.extend(
+                _build_compact_workbook_summary_lines(item.active_rows, item.schema)
+            )
+        else:
+            lines.extend(
+                _get_cached_base_workbook_lines(
+                    wb, item.active_rows, item.schema, role=role
+                )
+            )
+
+    return lines
+
+
+def _collect_workbook_time_filters(
+    rows: list[dict[str, str]],
+    schema: WorkbookSchema,
+    query_time_filter: TimeFilter,
+    explicit_years: list[str],
+    *,
+    wants_yearly_split: bool,
+    multi_compact: bool,
+) -> list[TimeFilter]:
+    """Resolves query-requested time filters (exact date, quarter, month range, or multi-year split)."""
+    time_filters: list[TimeFilter] = []
+    if query_time_filter.is_active:
+        time_filters.append(query_time_filter)
+    if len(explicit_years) > 1:
+        for year_val in explicit_years[:3]:
+            time_filters.append(TimeFilter(year=year_val))
+    elif (
+        not multi_compact
+        and wants_yearly_split
+        and not query_time_filter.is_active
+        and schema.primary_date
+    ):
+        detected_years = sorted(
+            {
+                yr
+                for r in rows
+                for yr in (
+                    parse_year_month(str(r.get(schema.primary_date, "")))[0],
+                )
+                if yr is not None
+            }
+        )
+        if len(detected_years) > 1:
+            time_filters.extend(TimeFilter(year=y) for y in detected_years[-3:])
+    return time_filters
+
+
+def _build_single_workbook_dynamic_lines(
+    item: PreparedWorkbook,
+    *,
+    combined_value_query: str,
+    query_time_filter: TimeFilter,
+    explicit_years: list[str],
+    wants_yearly_split: bool,
+    multi_compact: bool,
+) -> list[str]:
+    """Builds query-specific value filters and time-sliced analytics for a single workbook."""
+    rows = item.active_rows
+    schema = item.schema
+    if not rows:
+        return []
+
+    wb_lines = _build_query_value_filter_lines(
+        rows,
+        schema,
+        query=combined_value_query,
+        time_filter=query_time_filter,
+    )
+    time_filters = _collect_workbook_time_filters(
+        rows,
+        schema,
+        query_time_filter,
+        explicit_years,
+        wants_yearly_split=wants_yearly_split,
+        multi_compact=multi_compact,
+    )
+    for tf in time_filters:
+        filtered_rows, scope_desc = _filter_rows_by_time(
+            rows, schema.date_cols, tf
+        )
+        wb_lines.append(f"\n  [{scope_desc}]:")
+        if not filtered_rows:
+            wb_lines.append("    0 matching rows.")
+            continue
+        if multi_compact:
+            wb_lines.extend(
+                _build_compact_workbook_summary_lines(filtered_rows, schema)
+            )
+        else:
+            wb_lines.extend(_profile_all_columns(filtered_rows, schema))
+            if schema.sex_col:
+                wb_lines.extend(
+                    _build_sex_crosstab_lines(
+                        filtered_rows, schema, scope_label=scope_desc
+                    )
+                )
+    return wb_lines
+
+
+def build_dynamic_query_analytics_suffix(
+    safe_workbooks: list[dict[str, Any]],
+    query: str,
+    fallback_query: str = "",
+    *,
+    prepared: Sequence[PreparedWorkbook] | None = None,
+) -> list[str]:
+    """Builds query-specific Python filters and time slices placed after the cached static prefix."""
+    if not safe_workbooks:
+        return []
+
+    items = (
+        list(prepared)
+        if prepared is not None
+        else prepare_workbooks(safe_workbooks)
+    )
     query_time_filter = extract_query_time_filter(
         query, fallback_query=fallback_query
     )
@@ -2266,113 +2500,52 @@ def build_comprehensive_sheet_analytics(
     wants_yearly_split = bool(_YEAR_COMPARE_INTENT_RE.search(query or ""))
     multi_compact = len(safe_workbooks) >= 3
 
-    lines: list[str] = [
-        "\n[DETERMINISTIC PYTHON FULL-SHEET ANALYTICS (COMPUTED ACROSS 100% OF PERMITTED ROWS & COLUMNS)]:",
-        (
-            "CRITICAL RULE: Python has already scanned 100% of rows and 100% of columns below. "
-            "ALWAYS use these exact Python-computed numbers for any count, total, percentage, median, period delta, "
-            "unique client list, client dossier, executive ranking, missing-service client gap (clients_with_0_entries), "
-            "duration/dorm stay, date span, admission cohort, provincial breakdown by sex, service table, "
-            "year/quarter/month/date filter, age bracket, or chart."
+    dynamic_blocks: list[str] = []
+    for item in items:
+        wb_lines = _build_single_workbook_dynamic_lines(
+            item,
+            combined_value_query=combined_value_query,
+            query_time_filter=query_time_filter,
+            explicit_years=explicit_years,
+            wants_yearly_split=wants_yearly_split,
+            multi_compact=multi_compact,
+        )
+        if wb_lines:
+            title = (
+                sanitize_prompt_label(item.workbook.get("workbookTitle", "Untitled"))
+                or "Untitled"
+            )
+            mention = (
+                sanitize_prompt_label(item.workbook.get("mentionKey", "Sheet"))
+                or "Sheet"
+            )
+            dynamic_blocks.append(f"\n=== QUERY FILTERS: {title} (@{mention}) ===")
+            dynamic_blocks.extend(wb_lines)
+
+    if not dynamic_blocks:
+        return []
+    return ["\n[QUERY-FILTERED PYTHON ANALYTICS]:", *dynamic_blocks]
+
+
+def build_comprehensive_sheet_analytics(
+    safe_workbooks: list[dict[str, Any]],
+    query: str,
+    fallback_query: str = "",
+    *,
+    role: str = "",
+) -> list[str]:
+    """Computes complete, deterministic Python analytics across 100% of permitted rows and columns."""
+    if not safe_workbooks:
+        return []
+    prepared = prepare_workbooks(safe_workbooks)
+    return [
+        *build_static_workbook_analytics_prefix(
+            safe_workbooks, role=role, prepared=prepared
+        ),
+        *build_dynamic_query_analytics_suffix(
+            safe_workbooks,
+            query=query,
+            fallback_query=fallback_query,
+            prepared=prepared,
         ),
     ]
-    lines.extend(_build_cross_workbook_client_summary(safe_workbooks))
-
-    for wb in safe_workbooks:
-        title = wb.get("workbookTitle", "Untitled")
-        mention = wb.get("mentionKey", "Sheet")
-        raw_rows: list[dict[str, str]] = wb.get("rows", [])
-        headers: list[str] = wb.get("headers", [])
-        schema = WorkbookSchema.from_headers(headers)
-
-        non_summary_rows = [
-            r for r in raw_rows if not is_summary_total_row(r, schema.headers)
-        ]
-        excluded_summary_count = len(raw_rows) - len(non_summary_rows)
-        rows = [
-            r for r in non_summary_rows if not is_unencoded_template_row(r, schema)
-        ]
-        excluded_template_count = len(non_summary_rows) - len(rows)
-
-        exclusion_notes: list[str] = []
-        if excluded_summary_count:
-            exclusion_notes.append(
-                f"{excluded_summary_count} summary/total row(s) excluded from sums"
-            )
-        if excluded_template_count:
-            exclusion_notes.append(
-                f"{excluded_template_count} unencoded template/formula row(s) excluded from sums"
-            )
-        exclusion_suffix = (
-            f" ({'; '.join(exclusion_notes)})" if exclusion_notes else ""
-        )
-
-        lines.append(
-            f"\n=== PYTHON FULL-SHEET REPORT: {title} (@{mention}) — {len(rows)} Active Data Rows"
-            + exclusion_suffix
-            + f", {len(headers)} Columns ==="
-        )
-        lines.extend(_build_institutional_database_match_lines(wb, schema))
-        if not rows:
-            continue
-
-        # 1. Base Workbook Profile (Compact mode when >=3 sheets are in scope at once to stay within Free-Tier TPM limits)
-        if multi_compact:
-            lines.extend(_build_compact_workbook_summary_lines(rows, schema))
-        else:
-            lines.extend(_get_cached_base_workbook_lines(wb, rows, schema))
-
-        # 2. Query-Specific Value, Substring, and Compound AND Filters
-        lines.extend(
-            _build_query_value_filter_lines(
-                rows,
-                schema,
-                query=combined_value_query,
-                time_filter=query_time_filter,
-            )
-        )
-
-        # 3. Time-Filtered Profile & Sex Cross-Tabulation (Exact Date / Month Range / Quarter / Multi-Year when requested)
-        time_filters: list[TimeFilter] = []
-        if query_time_filter.is_active:
-            time_filters.append(query_time_filter)
-        if len(explicit_years) > 1:
-            for y in explicit_years[:3]:
-                time_filters.append(TimeFilter(year=y))
-        elif (
-            not multi_compact
-            and wants_yearly_split
-            and not query_time_filter.is_active
-            and schema.primary_date
-        ):
-            detected_years = sorted(
-                {
-                    yr
-                    for r in rows
-                    for yr in (parse_year_month(str(r.get(schema.primary_date, "")))[0],)
-                    if yr is not None
-                }
-            )
-            if len(detected_years) > 1:
-                time_filters.extend(TimeFilter(year=y) for y in detected_years[-3:])
-
-        for tf in time_filters:
-            filtered_rows, scope_desc = _filter_rows_by_time(
-                rows, schema.date_cols, tf
-            )
-            lines.append(f"\n  [{scope_desc}]:")
-            if not filtered_rows:
-                lines.append("    0 matching rows.")
-                continue
-            if multi_compact:
-                lines.extend(_build_compact_workbook_summary_lines(filtered_rows, schema))
-            else:
-                lines.extend(_profile_all_columns(filtered_rows, schema))
-                if schema.sex_col:
-                    lines.extend(
-                        _build_sex_crosstab_lines(
-                            filtered_rows, schema, scope_label=scope_desc
-                        )
-                    )
-
-    return lines
