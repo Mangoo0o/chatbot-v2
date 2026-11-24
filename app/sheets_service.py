@@ -28,6 +28,7 @@ from app.hamaka_knowledge import (
 )
 from app.sheet_analytics import (
     WorkbookSchema,
+    build_chart_candidates_context,
     build_comprehensive_sheet_analytics,
     compact_header_label,
     extract_query_time_filter,
@@ -115,6 +116,21 @@ _CHART_INTENT_RE = re.compile(
             "chart", "graph", "plot", "dashboard", "visualize",
             "visualization", "bar chart", "pie chart", "line chart",
             "histogram", "diagram", "visual breakdown",
+        )
+    )
+    + r")\b",
+    re.IGNORECASE,
+)
+
+_FOLLOWUP_INTENT_RE = re.compile(
+    r"\b(?:"
+    + "|".join(
+        re.escape(kw)
+        for kw in (
+            "make it", "only for", "what about", "how about", "break it down",
+            "break that down", "separate", "turn that", "turn it", "same",
+            "those", "them", "2024", "2025", "2026", "q1", "q2", "q3", "q4",
+            "male", "female",
         )
     )
     + r")\b",
@@ -860,12 +876,30 @@ class SheetService:
         role: str,
         context_tabs: list[str] | None = None,
         query: str = "",
+        recent_history: tuple[tuple[str, str], ...] = (),
     ) -> str:
-        """Builds a compact Gemini system prompt, skipping heavy sheet rows for non-sheet questions."""
+        """Builds a compact Gemini system prompt, carrying over multi-turn sheet context when needed."""
         role_label = (role or "user").strip().upper()
         safe_workbooks = self.get_workbooks_for_role(role=role)
 
+        prior_user_turns = [
+            text for sender, text in recent_history if sender == "user" and text.strip()
+        ]
+        fallback_history_query = " ".join(prior_user_turns[-2:]) if prior_user_turns else ""
+        is_followup = bool(
+            fallback_history_query
+            and (
+                _FOLLOWUP_INTENT_RE.search(query or "")
+                or self._is_chart_request(query)
+            )
+        )
+
         inline_mentions = [m.lower() for m in _INLINE_MENTION_RE.findall(query or "")]
+        if not inline_mentions and not context_tabs and is_followup:
+            inline_mentions = [
+                m.lower() for m in _INLINE_MENTION_RE.findall(fallback_history_query)
+            ]
+
         requested_targets = {t.lower() for t in (context_tabs or [])} | set(
             inline_mentions
         )
@@ -879,11 +913,20 @@ class SheetService:
             if matched_workbooks or context_tabs:
                 safe_workbooks = matched_workbooks
 
-        if not safe_workbooks or not self._is_sheet_related_query(
+        sheet_related = self._is_sheet_related_query(
             query=query,
             safe_workbooks=safe_workbooks,
             context_tabs=context_tabs,
-        ):
+        ) or (
+            is_followup
+            and self._is_sheet_related_query(
+                query=fallback_history_query,
+                safe_workbooks=safe_workbooks,
+                context_tabs=None,
+            )
+        )
+
+        if not safe_workbooks or not sheet_related:
             catalog = ", ".join(
                 f"@{wb.get('mentionKey', 'Sheet')} "
                 f"({wb.get('workbookTitle', 'Workbook')}, {len(wb.get('rows', []))} rows)"
@@ -938,11 +981,28 @@ class SheetService:
                 build_hamaka_knowledge_context(query, detailed=detailed_ref)
             )
 
-        lines.extend(self._format_workbooks_context(safe_workbooks, query))
+        effective_fallback = fallback_history_query if is_followup else ""
         lines.extend(
-            build_comprehensive_sheet_analytics(safe_workbooks, query)
+            self._format_workbooks_context(
+                safe_workbooks,
+                f"{query} {effective_fallback}".strip(),
+            )
+        )
+        lines.extend(
+            build_comprehensive_sheet_analytics(
+                safe_workbooks,
+                query=query,
+                fallback_query=effective_fallback,
+            )
         )
         if self._is_chart_request(query):
+            lines.extend(
+                build_chart_candidates_context(
+                    safe_workbooks,
+                    query=query,
+                    fallback_query=effective_fallback,
+                )
+            )
             lines.extend(
                 [
                     "",

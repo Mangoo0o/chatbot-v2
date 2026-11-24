@@ -582,6 +582,7 @@ def generate_chat_sse_stream(
         role=resolved.role,
         context_tabs=resolved.context_tabs,
         query=resolved.prompt,
+        recent_history=resolved.recent_history,
     )
     accumulated_text: list[str] = []
     latest_interaction_id: str | None = resolved.previous_interaction_id

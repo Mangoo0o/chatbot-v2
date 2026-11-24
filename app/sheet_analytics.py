@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+from datetime import date
 import functools
+import json
 import re
 from typing import Any
 
@@ -59,14 +61,19 @@ _ISO_DATE_RE = re.compile(r"\b(20\d{2})[/-](\d{1,2})[/-](\d{1,2})\b")
 _MDY4_DATE_RE = re.compile(r"(?:^|\D)(\d{1,2})[/-](\d{1,2})[/-](20\d{2})(?:\D|$)")
 _MDY2_DATE_RE = re.compile(r"(?:^|\D)(\d{1,2})[/-](\d{1,2})[/-](\d{2})(?:\D|$)")
 _YEAR_RE = re.compile(r"\b(20\d{2})\b")
-_TEXT_MONTH_2YR_RE = re.compile(
-    r"\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*[\s,.-]+(?:\d{1,2}[\s,.-]+)?(\d{2})\b",
+_TEXT_MONTH_FULL_RE = re.compile(
+    r"\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|"
+    r"aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+    r"[\s,.-]+(?:(\d{1,2})[\s,.-]+)?(20\d{2}|\d{2})\b",
     re.IGNORECASE,
 )
 _SEX_HEADER_RE = re.compile(r"\b(sex|gender)\b", re.IGNORECASE)
 _AGE_HEADER_RE = re.compile(r"\bage\b", re.IGNORECASE)
 _STAY_HEADER_RE = re.compile(
     r"\b(dorm\s+stay|duration|length\s+of\s+stay|days\s+stayed)\b", re.IGNORECASE
+)
+_ADMITTED_HEADER_RE = re.compile(
+    r"\b(date\s+admitted|admission\s+date|admitted)\b", re.IGNORECASE
 )
 _MENTION_RE = re.compile(r"@[a-zA-Z0-9_-]+")
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
@@ -104,6 +111,11 @@ _IGNORE_QUERY_TERMS = frozenset(
         "breakdown", "summary", "unique", "client", "clients", "patient",
         "patients", "service", "services", "year", "month", "date", "2024",
         "2025", "2026", "only", "separate", "the", "and", "for", "from", "with",
+        "how", "many", "what", "who", "where", "when", "are", "were", "was",
+        "have", "has", "had", "did", "does", "duration", "stay", "long", "age",
+        "quarter", "first", "second", "third", "fourth", "turn", "into", "bar",
+        "pie", "line", "plot", "visualize", "province", "municipality", "city",
+        "address", "status", "active", "admitted", "rendered", "record", "records",
     }
 )
 
@@ -149,6 +161,7 @@ class WorkbookSchema:
     sex_col: str | None
     name_cols: tuple[str, ...]
     stay_col: str | None
+    admitted_col: str | None
 
     @property
     def primary_name(self) -> str | None:
@@ -160,24 +173,32 @@ class WorkbookSchema:
 
     @classmethod
     def from_headers(cls, headers: list[str]) -> WorkbookSchema:
+        date_cols = tuple(_find_date_columns(headers))
+        admitted_col = next(
+            (h for h in headers if _ADMITTED_HEADER_RE.search(h)),
+            None,
+        )
         return cls(
             headers=tuple(headers),
-            date_cols=tuple(_find_date_columns(headers)),
+            date_cols=date_cols,
             sex_col=_find_sex_column(headers),
             name_cols=tuple(_find_name_columns(headers)),
             stay_col=next((h for h in headers if _STAY_HEADER_RE.search(h)), None),
+            admitted_col=admitted_col,
         )
 
 
 @dataclass(slots=True)
 class ClientFootprint:
-    """Tracks a deduplicated client's attendance across tabs or workbooks."""
+    """Tracks a deduplicated client's attendance, date span, and max stay across tabs or workbooks."""
 
     display_name: str
     total_rows: int = 0
     workbooks: Counter[str] = field(default_factory=Counter)
     tabs: set[str] = field(default_factory=set)
     max_stay: float | None = None
+    min_date: date | None = None
+    max_date: date | None = None
 
 
 @functools.lru_cache(maxsize=4096)
@@ -215,36 +236,77 @@ def is_summary_total_row(row: dict[str, str], headers: tuple[str, ...] | list[st
     return False
 
 
-def _resolve_month_from_pair(first: int, second: int) -> int | None:
+def _resolve_month_day(first: int, second: int) -> tuple[int | None, int | None]:
+    if 1 <= first <= 12 and 1 <= second <= 31:
+        return first, second
+    if first > 12 and 1 <= second <= 12 and 1 <= first <= 31:
+        return second, first
     if 1 <= first <= 12:
-        return first
-    if first > 12 and 1 <= second <= 12:
-        return second
+        return first, None
+    return None, None
+
+
+@functools.lru_cache(maxsize=4096)
+def parse_full_date(raw: str) -> date | None:
+    """Extracts a calendar datetime.date from ISO, M/D/YYYY, M/D/YY, DD/MM/YYYY, or text month dates."""
+    text = (raw or "").strip()
+    if not text:
+        return None
+
+    m_iso = _ISO_DATE_RE.search(text)
+    if m_iso:
+        yr = int(m_iso.group(1))
+        mo, dy = _resolve_month_day(int(m_iso.group(2)), int(m_iso.group(3)))
+        if mo and dy:
+            try:
+                return date(yr, mo, dy)
+            except ValueError:
+                pass
+
+    m_mdy4 = _MDY4_DATE_RE.search(text)
+    if m_mdy4:
+        yr = int(m_mdy4.group(3))
+        mo, dy = _resolve_month_day(int(m_mdy4.group(1)), int(m_mdy4.group(2)))
+        if mo and dy:
+            try:
+                return date(yr, mo, dy)
+            except ValueError:
+                pass
+
+    m_mdy2 = _MDY2_DATE_RE.search(text)
+    if m_mdy2:
+        yr = 2000 + int(m_mdy2.group(3))
+        mo, dy = _resolve_month_day(int(m_mdy2.group(1)), int(m_mdy2.group(2)))
+        if mo and dy:
+            try:
+                return date(yr, mo, dy)
+            except ValueError:
+                pass
+
+    m_txt = _TEXT_MONTH_FULL_RE.search(text)
+    if m_txt:
+        mo = _MONTH_NAME_TO_NUM.get(m_txt.group(1).lower())
+        dy = int(m_txt.group(2)) if m_txt.group(2) else 1
+        raw_yr = m_txt.group(3)
+        yr = int(raw_yr) if len(raw_yr) == 4 else (2000 + int(raw_yr))
+        if mo:
+            try:
+                return date(yr, mo, dy)
+            except ValueError:
+                pass
     return None
 
 
 @functools.lru_cache(maxsize=4096)
 def parse_year_month(raw: str) -> tuple[str | None, int | None]:
     """Extracts (YYYY, MM) from ISO, M/D/YYYY, M/D/YY, DD/MM/YYYY, and text month dates."""
+    parsed_date = parse_full_date(raw)
+    if parsed_date is not None:
+        return f"{parsed_date.year:04d}", parsed_date.month
+
     text = (raw or "").strip()
     if not text:
         return None, None
-
-    m_iso = _ISO_DATE_RE.search(text)
-    if m_iso:
-        yr = m_iso.group(1)
-        mo = _resolve_month_from_pair(int(m_iso.group(2)), int(m_iso.group(3)))
-        return yr, mo
-
-    m_mdy4 = _MDY4_DATE_RE.search(text)
-    if m_mdy4:
-        mo = _resolve_month_from_pair(int(m_mdy4.group(1)), int(m_mdy4.group(2)))
-        return m_mdy4.group(3), mo
-
-    m_mdy2 = _MDY2_DATE_RE.search(text)
-    if m_mdy2:
-        mo = _resolve_month_from_pair(int(m_mdy2.group(1)), int(m_mdy2.group(2)))
-        return f"20{m_mdy2.group(3)}", mo
 
     m_yr = _YEAR_RE.search(text)
     if m_yr:
@@ -253,13 +315,6 @@ def parse_year_month(raw: str) -> tuple[str | None, int | None]:
             if pat.search(text):
                 return yr, m_num
         return yr, None
-
-    m_txt2 = _TEXT_MONTH_2YR_RE.search(text)
-    if m_txt2:
-        yr = f"20{m_txt2.group(1)}"
-        for pat, m_num in _MONTH_REGEXES:
-            if pat.search(text):
-                return yr, m_num
     return None, None
 
 
@@ -327,20 +382,29 @@ def _normalize_sex(raw: str) -> str:
     return raw.strip().title() if raw.strip() else "Unspecified"
 
 
-def extract_query_time_filter(query: str) -> TimeFilter:
-    """Extracts Year, Month, and Quarter constraints from a natural-language query."""
-    lowered = (query or "").lower()
-    years = sorted(set(_YEAR_RE.findall(lowered)))
-    target_year = years[0] if len(years) == 1 else None
-    target_month = next(
-        (m_num for pat, m_num in _QUERY_MONTH_REGEXES if pat.search(lowered)),
-        None,
-    )
-    target_quarter = next(
-        (q_num for pat, q_num in _QUARTER_REGEXES if pat.search(lowered)),
-        None,
-    )
-    return TimeFilter(year=target_year, month=target_month, quarter=target_quarter)
+def extract_query_time_filter(
+    query: str,
+    fallback_query: str = "",
+) -> TimeFilter:
+    """Extracts Year, Month, and Quarter constraints from query, falling back to recent history if needed."""
+    for candidate in (query, fallback_query):
+        lowered = (candidate or "").lower()
+        if not lowered:
+            continue
+        years = sorted(set(_YEAR_RE.findall(lowered)))
+        target_year = years[0] if len(years) == 1 else None
+        target_month = next(
+            (m_num for pat, m_num in _QUERY_MONTH_REGEXES if pat.search(lowered)),
+            None,
+        )
+        target_quarter = next(
+            (q_num for pat, q_num in _QUARTER_REGEXES if pat.search(lowered)),
+            None,
+        )
+        tf = TimeFilter(year=target_year, month=target_month, quarter=target_quarter)
+        if tf.is_active:
+            return tf
+    return TimeFilter()
 
 
 def row_matches_time_filter(
@@ -559,13 +623,22 @@ def _build_query_value_filter_lines(
     rows: list[dict[str, str]],
     schema: WorkbookSchema,
     query: str,
+    time_filter: TimeFilter | None = None,
 ) -> list[str]:
-    """Detects specific cell values mentioned in the user's query and profiles matching rows."""
+    """Detects exact cell values, partial phrases, and multi-column AND intersections from the user's query."""
     cleaned_q = _MENTION_RE.sub("", (query or "")).strip().lower()
     if len(cleaned_q) < 3 or not rows:
         return []
 
+    query_tokens = [
+        t
+        for t in _NON_ALNUM_RE.split(cleaned_q)
+        if len(t) >= 4 and t not in _IGNORE_QUERY_TERMS
+    ]
+
     matched_filters: list[tuple[str, str, list[dict[str, str]]]] = []
+    seen_col_filters: set[tuple[str, str]] = set()
+
     for col in schema.headers:
         if col == "_Tab" or col == schema.sex_col or col in schema.date_cols:
             continue
@@ -573,16 +646,16 @@ def _build_query_value_filter_lines(
         display_val: dict[str, str] = {}
         for r in rows:
             raw_v = str(r.get(col, "")).strip()
-            if not is_non_empty_entry(raw_v) or len(raw_v) < 3 or len(raw_v) > 64:
+            if not is_non_empty_entry(raw_v) or len(raw_v) < 2 or len(raw_v) > 120:
                 continue
             low_v = raw_v.lower()
             val_buckets[low_v].append(r)
             display_val.setdefault(low_v, raw_v)
 
         for low_v, bucket in val_buckets.items():
-            if low_v in _IGNORE_QUERY_TERMS:
+            if low_v in _IGNORE_QUERY_TERMS or len(low_v) < 3:
                 continue
-            matched = low_v in cleaned_q
+            matched = len(low_v) <= 64 and low_v in cleaned_q
             if not matched and col in schema.name_cols:
                 tokens = [
                     t
@@ -593,7 +666,23 @@ def _build_query_value_filter_lines(
                     re.search(rf"\b{re.escape(tok)}\b", cleaned_q) for tok in tokens
                 )
             if matched and 0 < len(bucket) < len(rows):
-                matched_filters.append((col, display_val[low_v], bucket))
+                seen_col_filters.add((col, low_v))
+                matched_filters.append((col, f"== '{display_val[low_v]}'", bucket))
+
+        # Substring / phrase match inside longer address/municipality/diagnosis/remarks values
+        for q_tok in query_tokens:
+            if any(col == c and q_tok in lv for c, lv in seen_col_filters):
+                continue
+            tok_re = re.compile(rf"\b{re.escape(q_tok)}\b", re.IGNORECASE)
+            sub_rows = [
+                r
+                for low_v, b_rows in val_buckets.items()
+                if tok_re.search(low_v)
+                for r in b_rows
+            ]
+            if 0 < len(sub_rows) < len(rows):
+                seen_col_filters.add((col, q_tok))
+                matched_filters.append((col, f"contains '{q_tok}'", sub_rows))
 
     if not matched_filters:
         return []
@@ -602,12 +691,58 @@ def _build_query_value_filter_lines(
     out: list[str] = [
         "\n  [Query-Matched Subset Analytics (100% of rows matching query terms)]:"
     ]
-    for col, disp_v, subset in matched_filters[:3]:
+    for col, pred_label, subset in matched_filters[:3]:
         short_col = compact_header_label(col, 32)
         out.append(
-            f"    * Filter `{short_col} == '{disp_v}'`: {len(subset)} matching rows (out of {len(rows)})"
+            f"    * Filter `{short_col} {pred_label}`: {len(subset)} matching rows (out of {len(rows)})"
         )
         out.extend(_profile_all_columns(subset, schema))
+
+    # Compound Multi-Column AND Intersection (when 2+ distinct columns or sex/time filter combine)
+    distinct_col_filters: list[tuple[str, str, list[dict[str, str]]]] = []
+    used_cols: set[str] = set()
+    for col, pred_label, subset in matched_filters:
+        if col not in used_cols:
+            used_cols.add(col)
+            distinct_col_filters.append((col, pred_label, subset))
+
+    if schema.sex_col:
+        has_male = bool(re.search(r"\b(male|men|boy)\b", cleaned_q))
+        has_female = bool(re.search(r"\b(female|women|girl)\b", cleaned_q))
+        if has_male ^ has_female:
+            target_sex = "Male" if has_male else "Female"
+            sex_subset = [
+                r
+                for r in rows
+                if _normalize_sex(str(r.get(schema.sex_col, ""))) == target_sex
+            ]
+            if 0 < len(sex_subset) < len(rows):
+                distinct_col_filters.append(
+                    (schema.sex_col, f"== '{target_sex}'", sex_subset)
+                )
+
+    if time_filter and time_filter.is_active and schema.date_cols:
+        t_rows, _ = _filter_rows_by_time(rows, schema.date_cols, time_filter)
+        if 0 < len(t_rows) < len(rows):
+            distinct_col_filters.append(
+                (schema.date_cols[0], f"in ({time_filter.format_label()})", t_rows)
+            )
+
+    if len(distinct_col_filters) >= 2:
+        allowed_ids = {id(r) for r in distinct_col_filters[0][2]}
+        for _col, _pred, sub in distinct_col_filters[1:]:
+            allowed_ids &= {id(r) for r in sub}
+        compound_rows = [r for r in rows if id(r) in allowed_ids]
+        compound_desc = " AND ".join(
+            f"{compact_header_label(c, 24)} {p}"
+            for c, p, _ in distinct_col_filters[:4]
+        )
+        out.append(
+            f"\n    * Compound AND Filter (`{compound_desc}`): {len(compound_rows)} matching rows (out of {len(rows)})"
+        )
+        if compound_rows:
+            out.extend(_profile_all_columns(compound_rows, schema))
+
     return out
 
 
@@ -655,6 +790,61 @@ def _profile_date_rollups(
     return lines
 
 
+def _profile_admission_cohorts(
+    rows: list[dict[str, str]],
+    schema: WorkbookSchema,
+) -> list[str]:
+    """Splits rows/clients into Newly Admitted vs Carry-Over when both Date Rendered and Date Admitted exist."""
+    if (
+        not schema.primary_date
+        or not schema.admitted_col
+        or schema.primary_date == schema.admitted_col
+    ):
+        return []
+
+    new_rows = 0
+    carry_rows = 0
+    new_clients: set[str] = set()
+    carry_clients: set[str] = set()
+
+    for r in rows:
+        r_yr, r_mo = parse_year_month(str(r.get(schema.primary_date, "")))
+        a_yr, a_mo = parse_year_month(str(r.get(schema.admitted_col, "")))
+        if not r_yr or not a_yr:
+            continue
+        c_name = (
+            _normalize_client_name(str(r.get(schema.primary_name, "")))
+            if schema.primary_name
+            and is_non_empty_entry(str(r.get(schema.primary_name, "")))
+            else ""
+        )
+        if (a_yr, a_mo or 0) == (r_yr, r_mo or 0):
+            new_rows += 1
+            if c_name:
+                new_clients.add(c_name)
+        elif (a_yr, a_mo or 0) < (r_yr, r_mo or 0):
+            carry_rows += 1
+            if c_name:
+                carry_clients.add(c_name)
+
+    if new_rows == 0 and carry_rows == 0:
+        return []
+
+    new_str = (
+        f"{new_rows} rows ({len(new_clients)} unique clients)"
+        if new_clients
+        else f"{new_rows} rows"
+    )
+    carry_str = (
+        f"{carry_rows} rows ({len(carry_clients)} unique clients)"
+        if carry_clients
+        else f"{carry_rows} rows"
+    )
+    return [
+        f"  Admission Cohort Split: New Admissions in Rendered Month={new_str} | Carry-Over from Prior Month/Year={carry_str}"
+    ]
+
+
 def _profile_client_attendance(
     rows: list[dict[str, str]],
     schema: WorkbookSchema,
@@ -681,6 +871,13 @@ def _profile_client_attendance(
             stay_num = _try_parse_float(str(r.get(schema.stay_col, "")))
             if stay_num is not None and (fp.max_stay is None or stay_num > fp.max_stay):
                 fp.max_stay = stay_num
+        if schema.primary_date:
+            d_obj = parse_full_date(str(r.get(schema.primary_date, "")))
+            if d_obj is not None:
+                if fp.min_date is None or d_obj < fp.min_date:
+                    fp.min_date = d_obj
+                if fp.max_date is None or d_obj > fp.max_date:
+                    fp.max_date = d_obj
 
     if not footprints:
         return 0, []
@@ -696,6 +893,9 @@ def _profile_client_attendance(
         detail = f"{fp.total_rows} row{'s' if fp.total_rows != 1 else ''}"
         if fp.max_stay is not None:
             detail += f", max_stay={fp.max_stay:.0f}d"
+        if fp.min_date and fp.max_date and fp.min_date != fp.max_date:
+            span_days = (fp.max_date - fp.min_date).days + 1
+            detail += f", span={fp.min_date.isoformat()}..{fp.max_date.isoformat()} ({span_days}d)"
         if fp.tabs and len(fp.tabs) <= 3:
             detail += f" in {'/'.join(sorted(fp.tabs))}"
         readout_parts.append(f"{fp.display_name} ({detail})")
@@ -784,10 +984,11 @@ def _profile_all_columns(
     rows: list[dict[str, str]],
     schema: WorkbookSchema,
 ) -> list[str]:
-    """Profiles 100% of active columns (dates/quarters, clients/stay, age brackets, categories, numerics, completeness)."""
+    """Profiles 100% of active columns (dates/quarters, cohorts, clients/stay/span, age brackets, categories, numerics, completeness)."""
     if not rows:
         return []
     lines = _profile_date_rollups(rows, schema.primary_date)
+    lines.extend(_profile_admission_cohorts(rows, schema))
     total_unique_clients, client_lines = _profile_client_attendance(rows, schema)
     lines.extend(client_lines)
 
@@ -863,22 +1064,94 @@ def _build_cross_workbook_client_summary(
     return lines
 
 
+def build_chart_candidates_context(
+    safe_workbooks: list[dict[str, Any]],
+    query: str,
+    fallback_query: str = "",
+) -> list[str]:
+    """Builds pre-verified JSON data and KPI arrays so ```chart blocks match Python totals 1:1."""
+    if not safe_workbooks:
+        return []
+    wb = safe_workbooks[0]
+    headers: list[str] = wb.get("headers", [])
+    schema = WorkbookSchema.from_headers(headers)
+    rows = [
+        r for r in wb.get("rows", []) if not is_summary_total_row(r, schema.headers)
+    ]
+    if not rows:
+        return []
+
+    tf = extract_query_time_filter(query, fallback_query=fallback_query)
+    if tf.is_active and schema.date_cols:
+        rows, scope_label = _filter_rows_by_time(rows, schema.date_cols, tf)
+    else:
+        scope_label = f"All Active Rows ({len(rows)})"
+    if not rows:
+        return []
+
+    kpis: list[dict[str, str]] = [
+        {"label": "Active Rows", "value": f"{len(rows):,}"},
+    ]
+    if schema.primary_name:
+        uniq = len(
+            {
+                _normalize_client_name(str(r.get(schema.primary_name, "")))
+                for r in rows
+                if is_non_empty_entry(str(r.get(schema.primary_name, "")))
+            }
+        )
+        kpis.append({"label": "Unique Clients", "value": f"{uniq:,}"})
+    if schema.sex_col:
+        sex_c = Counter(_normalize_sex(str(r.get(schema.sex_col, ""))) for r in rows)
+        for s_name in ("Male", "Female"):
+            if s_name in sex_c:
+                kpis.append({"label": s_name, "value": f"{sex_c[s_name]:,}"})
+
+    out = [
+        "\n[PYTHON PRE-VERIFIED CHART DATA CANDIDATES (USE THESE EXACT NUMBERS IN YOUR ```chart JSON)]:",
+        f"  Scope: {wb.get('workbookTitle', 'Sheet')} — {scope_label}",
+        f"  Verified KPIs JSON: {json.dumps(kpis[:4], ensure_ascii=False)}",
+    ]
+
+    if schema.primary_date:
+        ym_c = Counter(
+            f"{yr}-{mo:02d}"
+            for r in rows
+            for yr, mo in (parse_year_month(str(r.get(schema.primary_date, ""))),)
+            if yr and mo
+        )
+        if 1 < len(ym_c) <= 12:
+            ym_data = [
+                {"label": k, "value": v} for k, v in sorted(ym_c.items())
+            ]
+            out.append(
+                f"  Verified Monthly Series JSON: {json.dumps(ym_data, ensure_ascii=False)}"
+            )
+    return out
+
+
 def build_comprehensive_sheet_analytics(
     safe_workbooks: list[dict[str, Any]],
     query: str,
+    fallback_query: str = "",
 ) -> list[str]:
     """Computes complete, deterministic Python analytics across 100% of permitted rows and columns."""
     if not safe_workbooks:
         return []
 
-    query_time_filter = extract_query_time_filter(query)
+    query_time_filter = extract_query_time_filter(
+        query, fallback_query=fallback_query
+    )
+    combined_value_query = (
+        f"{query} {fallback_query}".strip() if fallback_query else query
+    )
     lines: list[str] = [
         "\n[DETERMINISTIC PYTHON FULL-SHEET ANALYTICS (COMPUTED ACROSS 100% OF PERMITTED ROWS & COLUMNS)]:",
         (
             "CRITICAL RULE: Python has already scanned 100% of rows and 100% of columns below. "
             "ALWAYS use these exact Python-computed numbers for any count, total, percentage, unique client list, "
-            "duration/dorm stay, provincial breakdown, service table, year/quarter/month filter, age bracket, or chart. "
-            "Pay attention to both Total Rows (daily attendance/entries) and Unique Clients (deduplicated people)."
+            "duration/dorm stay, date span, admission cohort, provincial breakdown, service table, year/quarter/month filter, "
+            "age bracket, or chart. Pay attention to both Total Rows (daily attendance/entries) and Unique Clients (deduplicated people)."
         ),
     ]
     lines.extend(_build_cross_workbook_client_summary(safe_workbooks))
@@ -924,7 +1197,14 @@ def build_comprehensive_sheet_analytics(
         # 2. Full Workbook Profile (100% of rows, 100% of columns)
         lines.append(f"\n  [Overall All-Rows Profile ({len(rows)} rows)]:")
         lines.extend(_profile_all_columns(rows, schema))
-        lines.extend(_build_query_value_filter_lines(rows, schema, query=query))
+        lines.extend(
+            _build_query_value_filter_lines(
+                rows,
+                schema,
+                query=combined_value_query,
+                time_filter=query_time_filter,
+            )
+        )
 
         # 3. Sex Cross-Tabulation on Overall All-Rows
         if schema.sex_col:

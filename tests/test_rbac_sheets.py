@@ -567,6 +567,82 @@ def test_python_patterns_accuracy_upgrades_summary_exclusion_stay_and_date_forma
     assert "Age Brackets:" in prompt
     assert "100% Row Coverage Columns (3): Age, Dorm Stay (DO NOT ENCODE HERE), (A) Medical" in prompt
     assert "Filtered (Year=2025, Month=05" in prompt
+    assert "span=2025-05-01..2025-05-02 (2d)" in prompt
+
+
+def test_multiturn_followup_compound_and_filter_cohorts_substring_and_chart_candidates() -> None:
+    """Verifies multi-turn @Sheet carry-over, compound AND filtering, admission cohorts, substring matching, and chart JSON candidates."""
+    service = SheetService()
+    workbooks = [
+        {
+            "mentionKey": "Form_4_Residential",
+            "workbookTitle": "Form 4 - Residential",
+            "tabsSummary": "Sheet1",
+            "tabNames": ["Sheet1"],
+            "rowCount": 3,
+            "headers": [
+                "Date Rendered",
+                "Date Admitted",
+                "Name",
+                "SEX",
+                "Address",
+                "Province",
+                "(A) Medical",
+            ],
+            "rows": [
+                {
+                    "Date Rendered": "05/01/25",
+                    "Date Admitted": "04/25/25",
+                    "Name": "Ambrocio, Geryme",
+                    "SEX": "Male",
+                    "Address": "Brgy. Sevilla, San Fernando City",
+                    "Province": "La Union",
+                    "(A) Medical": "1",
+                },
+                {
+                    "Date Rendered": "05/02/25",
+                    "Date Admitted": "05/02/25",
+                    "Name": "Macmac, Cynthia",
+                    "SEX": "Female",
+                    "Address": "Brgy. Poro, San Fernando City",
+                    "Province": "La Union",
+                    "(A) Medical": "1",
+                },
+                {
+                    "Date Rendered": "05/03/25",
+                    "Date Admitted": "05/01/25",
+                    "Name": "Reyes, Juan",
+                    "SEX": "Male",
+                    "Address": "Dagupan City",
+                    "Province": "Pangasinan",
+                    "(A) Medical": "1",
+                },
+            ],
+            "sharedUrl": "https://docs.google.com/spreadsheets/d/1testClinicalSheetId_0000000000000000000001/edit",
+            "spreadsheetId": "1testClinicalSheetId_0000000000000000000001",
+            "connectionState": "Connected",
+            "accessScope": "admin",
+            "lastSyncedAt": "16:05",
+        }
+    ]
+    service.set_cached_workbooks(workbooks)
+
+    # Turn 1 asked about San Fernando in @Form_4_Residential; Turn 2 is a follow-up asking for a chart of Male only in 2025
+    followup_prompt = service.build_system_instruction(
+        role="admin",
+        query="ok make it only for 2025 for male and turn that into a bar chart",
+        recent_history=(
+            ("user", "how many clients are from fernando in @Form_4_Residential"),
+            ("assistant", "There are 2 clients from San Fernando."),
+        ),
+    )
+    assert "Form 4 - Residential (@Form_4_Residential)" in followup_prompt
+    assert "Admission Cohort Split: New Admissions in Rendered Month=2 rows (2 unique clients) | Carry-Over from Prior Month/Year=1 rows (1 unique clients)" in followup_prompt
+    assert "Filter `Address contains 'fernando'`: 2 matching rows" in followup_prompt
+    assert "Compound AND Filter" in followup_prompt
+    assert "[PYTHON PRE-VERIFIED CHART DATA CANDIDATES" in followup_prompt
+    assert "Verified KPIs JSON:" in followup_prompt
+
 
 
 
