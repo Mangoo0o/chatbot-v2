@@ -857,9 +857,10 @@ class SheetService:
                 if non_empty == 0:
                     continue
 
+                short_col = SheetService._compact_header_label(col)
                 if is_name_col and len(unique_vals) >= 2:
                     lines.append(
-                        f"Column '{col}': {non_empty} non-empty rows, {len(unique_vals)} unique values"
+                        f"Column '{short_col}': {non_empty} non-empty rows, {len(unique_vals)} unique values"
                     )
                     aggregated_cols += 1
                     continue
@@ -870,53 +871,79 @@ class SheetService:
                         freq.items(), key=lambda kv: (-kv[1], kv[0])
                     )[:15]
                     lines.append(
-                        f"Column '{col}' exact counts ({non_empty} filled): "
+                        f"Column '{short_col}' exact counts ({non_empty} filled): "
                         + ", ".join(f"{k}={v}" for k, v in top_items)
                     )
                     aggregated_cols += 1
                 elif numeric_count >= max(3, int(non_empty * 0.7)):
                     avg_val = numeric_sum / numeric_count
                     lines.append(
-                        f"Column '{col}' numeric summary ({numeric_count} values): "
+                        f"Column '{short_col}' numeric summary ({numeric_count} values): "
                         f"sum={numeric_sum:,.2f}, avg={avg_val:,.2f}"
                     )
                     aggregated_cols += 1
         return lines
+
+    @staticmethod
+    def _compact_header_label(raw_header: str, max_len: int = 38) -> str:
+        """Collapses multi-line instruction headers into a short, readable column name."""
+        first_line = (raw_header or "").splitlines()[0].strip()
+        cleaned = re.sub(r"\s+", " ", first_line).strip()
+        cleaned = re.sub(r"^\*+|\*+$", "", cleaned).strip()
+        if len(cleaned) <= max_len:
+            return cleaned or "Col"
+        return f"{cleaned[: max_len - 1].rstrip()}…"
 
     def _format_workbooks_context(
         self,
         safe_workbooks: list[dict[str, Any]],
         query: str,
     ) -> list[str]:
-        """Formats permitted workbooks and query-ranked rows for the Gemini system instruction."""
+        """Formats permitted workbooks as compact header-once tables to stay well within token limits."""
         lines: list[str] = ["\n[LIVE GOOGLE SHEETS CONTEXT]:"]
+        single_wb = len(safe_workbooks) == 1
         for wb in safe_workbooks:
             title = wb.get("workbookTitle", "Untitled")
             mention = wb.get("mentionKey", "Sheet")
             tabs_summary = wb.get("tabsSummary", "Primary Tab")
             headers = wb.get("headers", [])
             rows = wb.get("rows", [])
-            # Show 100% of rows for small/medium sheets (<=50 rows); sample only for large sheets
+
+            # Keep 100% of rows for <=50-row sheets; compact sample for huge sheets
             if len(rows) <= 50:
                 selected = [(idx + 1, row) for idx, row in enumerate(rows)]
             else:
-                per_wb_row_limit = 12 if len(safe_workbooks) > 2 else 25
+                per_wb_row_limit = 20 if single_wb else 8
                 selected = self._select_relevant_rows(
                     rows, query=query, max_rows=per_wb_row_limit
                 )
+
+            # Drop columns that are completely empty in the selected rows
+            active_headers = [
+                h
+                for h in headers
+                if any(str(r.get(h, "")).strip() != "" for _, r in selected)
+            ]
+            if not active_headers:
+                active_headers = list(headers[:12])
+            if not single_wb and len(active_headers) > 14:
+                active_headers = active_headers[:14]
+
+            compact_headers = [
+                self._compact_header_label(h) for h in active_headers
+            ]
             header_banner = (
                 f"\n=== Workbook: {title} (@{mention}) | Tabs: {tabs_summary} "
                 f"| Total Rows: {len(rows)} | Shown Rows: {len(selected)} ==="
             )
             lines.append(header_banner)
-            lines.append(f"Columns: {', '.join(headers)}")
+            lines.append("Columns: " + " | ".join(compact_headers))
             for row_num, row in selected:
-                pairs = [
-                    f"{k}: {v}"
-                    for k, v in row.items()
-                    if str(v).strip() != ""
+                vals = [
+                    re.sub(r"\s+", " ", str(row.get(h, "")).strip())[:60]
+                    for h in active_headers
                 ]
-                lines.append(f"Row {row_num}: " + " | ".join(pairs))
+                lines.append(f"R{row_num}: " + " | ".join(vals))
         return lines
 
     def build_system_instruction(
