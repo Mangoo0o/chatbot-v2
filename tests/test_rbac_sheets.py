@@ -411,4 +411,84 @@ def test_data_references_corpus_retrieval_and_error_handling(
     assert hk._load_reference_corpus() == ()
 
 
+def test_comprehensive_sheet_analytics_year_sex_tab_and_value_filters() -> None:
+    """Verifies 100% deterministic Python analytics for Year x Sex x Service, Tab breakdown, and value filters."""
+    service = SheetService()
+    workbooks = [
+        {
+            "mentionKey": "Form_4_Residential",
+            "workbookTitle": "Form 4 - Residential",
+            "tabsSummary": "Sheet1",
+            "tabNames": ["Sheet1"],
+            "rowCount": 4,
+            "headers": [
+                "Description Date Rendered\nformat: M/DD/YYYY",
+                "Name",
+                "SEX",
+                "Province",
+                "(A) Medical",
+                "(D) Psychological",
+            ],
+            "rows": [
+                {
+                    "Description Date Rendered\nformat: M/DD/YYYY": "05/01/25",
+                    "Name": "Ambrocio, Geryme",
+                    "SEX": "Male",
+                    "Province": "La Union",
+                    "(A) Medical": "1",
+                    "(D) Psychological": "1",
+                },
+                {
+                    "Description Date Rendered\nformat: M/DD/YYYY": "05/02/2025",
+                    "Name": "Macmac, Cynthia",
+                    "SEX": "Female",
+                    "Province": "La Union",
+                    "(A) Medical": "1",
+                    "(D) Psychological": "",
+                },
+                {
+                    "Description Date Rendered\nformat: M/DD/YYYY": "05/03/25",
+                    "Name": "Macmac, Cynthia",
+                    "SEX": "Female",
+                    "Province": "Pangasinan",
+                    "(A) Medical": "1",
+                    "(D) Psychological": "1",
+                },
+                {
+                    "Description Date Rendered\nformat: M/DD/YYYY": "01/10/2026",
+                    "Name": "Ambrocio, Geryme",
+                    "SEX": "Male",
+                    "Province": "La Union",
+                    "(A) Medical": "1",
+                    "(D) Psychological": "",
+                },
+            ],
+            "sharedUrl": "https://docs.google.com/spreadsheets/d/1testClinicalSheetId_0000000000000000000001/edit",
+            "spreadsheetId": "1testClinicalSheetId_0000000000000000000001",
+            "connectionState": "Connected",
+            "accessScope": "admin",
+            "lastSyncedAt": "15:30",
+        }
+    ]
+    service.set_cached_workbooks(workbooks)
+
+    prompt = service.build_system_instruction(
+        role="admin",
+        query="make it only for 2025 and separate the male and female for all the services at @Form_4_Residential",
+    )
+    assert "[DETERMINISTIC PYTHON FULL-SHEET ANALYTICS" in prompt
+    assert "2 unique clients across 4 rows" in prompt
+    assert "Filtered (Year=2025" in prompt
+    assert "3 of 4 rows" in prompt
+    assert "- (A) Medical: Male=1 | Female=2 | Total=3" in prompt
+    assert "- (D) Psychological: Male=1 | Female=1 | Total=2" in prompt
+
+    la_union_prompt = service.build_system_instruction(
+        role="admin",
+        query="how many rows are from La Union in @Form_4_Residential",
+    )
+    assert "Filter `Province == 'La Union'`: 3 matching rows" in la_union_prompt
+
+
+
 

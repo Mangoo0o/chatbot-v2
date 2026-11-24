@@ -14,6 +14,10 @@ from google import genai
 from google.genai import types
 
 from app.config import settings
+from app.sheet_analytics import (
+    build_comprehensive_sheet_analytics,
+    compact_header_label,
+)
 from app.sheets_service import sheet_service
 
 logger = logging.getLogger(__name__)
@@ -175,14 +179,21 @@ def _build_local_sheet_answer(
 ) -> str:
     """Synthesizes a response directly from RBAC-filtered Google Sheet rows when offline."""
     workbooks = sheet_service.get_workbooks_for_role(role=role)
-    if context_tabs:
-        normalized_requested = {t.lower() for t in context_tabs}
-        workbooks = [
+    inline_mentions = [
+        m.lower() for m in re.findall(r"@([a-zA-Z0-9_-]+)", prompt or "")
+    ]
+    requested_targets = {t.lower() for t in (context_tabs or [])} | set(
+        inline_mentions
+    )
+    if requested_targets:
+        matched_wbs = [
             wb
             for wb in workbooks
-            if wb.get("mentionKey", "").lower() in normalized_requested
-            or wb.get("workbookTitle", "").lower() in normalized_requested
+            if wb.get("mentionKey", "").lower() in requested_targets
+            or wb.get("workbookTitle", "").lower() in requested_targets
         ]
+        if matched_wbs or context_tabs:
+            workbooks = matched_wbs
 
     if not workbooks:
         return (
@@ -222,7 +233,7 @@ def _build_local_sheet_answer(
             )
             if score > 0 and len(matched_entries) < 8:
                 pairs = [
-                    f"**{k}**: {v}"
+                    f"**{compact_header_label(k, 28)}**: {v}"
                     for k, v in list(row.items())[:8]
                     if str(v).strip()
                 ]
@@ -234,6 +245,7 @@ def _build_local_sheet_answer(
         f"### Live Google Sheet Analysis (`{role.upper()}` scope)",
         "Connected workbooks in scope:",
         *summary_lines,
+        *build_comprehensive_sheet_analytics(workbooks, prompt),
     ]
     if matched_entries:
         response_parts.append("\n**Matching Live Records:**")
