@@ -6,6 +6,7 @@ import {Text} from '@astryxdesign/core/Text';
 import {TextInput} from '@astryxdesign/core/TextInput';
 import {Button} from '@astryxdesign/core/Button';
 import {Banner} from '@astryxdesign/core/Banner';
+import {StatusDot} from '@astryxdesign/core/StatusDot';
 import {
   ToggleButton,
   ToggleButtonGroup,
@@ -23,6 +24,7 @@ export interface AuthSessionUser {
   id: string;
   email: string;
   role: UserRole;
+  approval_status?: 'approved' | 'pending';
 }
 
 export interface AuthDialogProps {
@@ -31,6 +33,16 @@ export interface AuthDialogProps {
   currentUser: AuthSessionUser | null;
   onAuthSuccess: (user: AuthSessionUser) => void;
   onLogout: () => Promise<void>;
+}
+
+function getRoleLevelLabel(role: UserRole): string {
+  if (role === 'admin') {
+    return 'Level 3 · Admin';
+  }
+  if (role === 'staff') {
+    return 'Level 2 · Staff';
+  }
+  return 'Level 1 · User';
 }
 
 export function AuthDialog({
@@ -47,6 +59,12 @@ export function AuthDialog({
   const [statusBanner, setStatusBanner] = useState<
     {type: 'error' | 'success'; message: string} | undefined
   >(undefined);
+
+  const isGuestSession =
+    currentUser != null &&
+    currentUser.email.startsWith('guest_') &&
+    currentUser.email.includes('@guest.');
+  const isSignedInAccount = currentUser != null && !isGuestSession;
 
   const handleGuestAccess = async () => {
     if (isSubmitting) return;
@@ -109,7 +127,9 @@ export function AuthDialog({
       if (!response.ok || !payload.user) {
         setStatusBanner({
           type: 'error',
-          message: payload.detail ?? `Authentication failed (HTTP ${response.status}).`,
+          message:
+            payload.detail ??
+            `Authentication failed (HTTP ${response.status}).`,
         });
         return;
       }
@@ -132,129 +152,176 @@ export function AuthDialog({
       isOpen={isOpen}
       onOpenChange={onOpenChange}
       width={460}
-      purpose="form">
-      <VStack gap={4}>
-        <DialogHeader
-          title="HAMAKA Workspace Access"
-          subtitle="Sign in to access role-filtered Google Sheets and consultation history"
-          onOpenChange={onOpenChange}
-          endContent={
-            <ToggleButtonGroup
-              label="Select authentication mode"
-              type="single"
-              size="sm"
-              value={mode}
-              onChange={nextMode => {
-                if (nextMode === 'login' || nextMode === 'signup') {
-                  setMode(nextMode);
-                  setStatusBanner(undefined);
-                }
-              }}>
-              <ToggleButton value="login" label="Sign In">
-                Sign In
-              </ToggleButton>
-              <ToggleButton value="signup" label="Sign Up">
-                Sign Up
-              </ToggleButton>
-            </ToggleButtonGroup>
-          }
-        />
+      purpose={isSignedInAccount ? 'info' : 'form'}>
+      {isSignedInAccount && currentUser ? (
+        <VStack gap={4}>
+          <DialogHeader
+            title="Account & Session"
+            subtitle="You are currently signed in to the HAMAKA workspace"
+            onOpenChange={onOpenChange}
+          />
 
-        {currentUser ? (
-          <Card variant="muted" padding={3}>
-            <HStack gap={2} hAlign="between" vAlign="center" width="100%">
-              <HStack gap={2} vAlign="center">
-                <Icon icon={ShieldCheckIcon} size="sm" color="accent" />
+          <Card variant="muted" padding={4}>
+            <VStack gap={3} width="100%">
+              <HStack gap={2} vAlign="center" width="100%">
+                <Icon icon={ShieldCheckIcon} size="md" color="accent" />
                 <VStack gap={0.5}>
                   <Text type="label" weight="semibold">
                     {currentUser.email}
                   </Text>
                   <Text type="supporting" color="secondary">
-                    {`Active Role: ${currentUser.role.toUpperCase()}`}
+                    {getRoleLevelLabel(currentUser.role)}
                   </Text>
                 </VStack>
               </HStack>
-              <Button
-                label="Sign Out"
-                variant="secondary"
-                size="sm"
-                icon={<Icon icon={ArrowRightOnRectangleIcon} size="sm" />}
-                onClick={() => {
-                  void onLogout();
-                }}
-              />
-            </HStack>
-          </Card>
-        ) : null}
 
-        <form
-          onSubmit={e => {
-            e.preventDefault();
-            void handleSubmit();
-          }}>
-          <VStack gap={3}>
-            <TextInput
-              type="email"
-              label="Work Email"
-              value={email}
-              onChange={setEmail}
-              placeholder="clinician@hamaka.local"
-              startIcon={EnvelopeIcon}
-              autoComplete="email"
-              isRequired
-              width="100%"
-            />
-            <TextInput
-              type="password"
-              label="Password"
-              value={password}
-              onChange={setPassword}
-              placeholder="At least 8 characters"
-              startIcon={KeyIcon}
-              autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
-              isRequired
-              width="100%"
-            />
-
-            {statusBanner ? (
-              <Banner
-                status={statusBanner.type}
-                title={statusBanner.message}
-                isDismissable
-                collapsible={false}
-                onDismiss={() => setStatusBanner(undefined)}
-              />
-            ) : null}
-
-            <HStack gap={2} hAlign="between" vAlign="center" width="100%">
-              <Button
-                label="Guest Clinician"
-                variant="secondary"
-                size="sm"
-                isDisabled={isSubmitting}
-                onClick={() => {
-                  void handleGuestAccess();
-                }}
-              />
-              <HStack gap={2} hAlign="end">
-                <Button
-                  label="Cancel"
-                  variant="ghost"
-                  size="md"
-                  onClick={() => onOpenChange(false)}
+              <HStack gap={1.5} vAlign="center">
+                <StatusDot
+                  variant={
+                    currentUser.approval_status === 'pending'
+                      ? 'warning'
+                      : 'success'
+                  }
+                  label={
+                    currentUser.approval_status === 'pending'
+                      ? 'Pending Admin Approval'
+                      : 'Active Session'
+                  }
                 />
-                <Button
-                  label={mode === 'login' ? 'Sign In' : 'Create User Account'}
-                  variant="primary"
-                  size="md"
-                  type="submit"
-                  isLoading={isSubmitting}
-                />
+                <Text type="supporting" color="secondary">
+                  {currentUser.approval_status === 'pending'
+                    ? 'Pending Admin Approval'
+                    : 'Active & Verified Session'}
+                </Text>
               </HStack>
-            </HStack>
-          </VStack>
-        </form>
-      </VStack>
+            </VStack>
+          </Card>
+
+          <HStack gap={2} hAlign="end" vAlign="center" width="100%">
+            <Button
+              label="Close"
+              variant="ghost"
+              size="md"
+              onClick={() => onOpenChange(false)}
+            />
+            <Button
+              label="Sign Out"
+              variant="secondary"
+              size="md"
+              icon={<Icon icon={ArrowRightOnRectangleIcon} size="sm" />}
+              onClick={() => {
+                void onLogout();
+              }}
+            />
+          </HStack>
+        </VStack>
+      ) : (
+        <VStack gap={4}>
+          <DialogHeader
+            title="HAMAKA Workspace Access"
+            subtitle="Sign in to access role-filtered Google Sheets and consultation history"
+            onOpenChange={onOpenChange}
+            endContent={
+              <ToggleButtonGroup
+                label="Select authentication mode"
+                type="single"
+                size="sm"
+                value={mode}
+                onChange={nextMode => {
+                  if (nextMode === 'login' || nextMode === 'signup') {
+                    setMode(nextMode);
+                    setStatusBanner(undefined);
+                  }
+                }}>
+                <ToggleButton value="login" label="Sign In">
+                  Sign In
+                </ToggleButton>
+                <ToggleButton value="signup" label="Sign Up">
+                  Sign Up
+                </ToggleButton>
+              </ToggleButtonGroup>
+            }
+          />
+
+          <form
+            onSubmit={e => {
+              e.preventDefault();
+              void handleSubmit();
+            }}>
+            <VStack gap={3}>
+              <TextInput
+                type="email"
+                label="Work Email"
+                value={email}
+                onChange={setEmail}
+                placeholder="clinician@hamaka.local"
+                startIcon={EnvelopeIcon}
+                autoComplete="email"
+                isRequired
+                width="100%"
+              />
+              <TextInput
+                type="password"
+                label="Password"
+                value={password}
+                onChange={setPassword}
+                placeholder="At least 8 characters"
+                startIcon={KeyIcon}
+                autoComplete={
+                  mode === 'login' ? 'current-password' : 'new-password'
+                }
+                isRequired
+                width="100%"
+              />
+
+              {statusBanner ? (
+                <Banner
+                  status={statusBanner.type}
+                  title={statusBanner.message}
+                  isDismissable
+                  collapsible={false}
+                  onDismiss={() => setStatusBanner(undefined)}
+                />
+              ) : null}
+
+              <HStack
+                gap={2}
+                hAlign={isGuestSession ? 'end' : 'between'}
+                vAlign="center"
+                width="100%">
+                {!isGuestSession ? (
+                  <Button
+                    label="Guest Clinician"
+                    variant="secondary"
+                    size="sm"
+                    isDisabled={isSubmitting}
+                    onClick={() => {
+                      void handleGuestAccess();
+                    }}
+                  />
+                ) : null}
+                <HStack gap={2} hAlign="end">
+                  <Button
+                    label="Cancel"
+                    variant="ghost"
+                    size="md"
+                    onClick={() => onOpenChange(false)}
+                  />
+                  <Button
+                    label={
+                      mode === 'login' ? 'Sign In' : 'Create User Account'
+                    }
+                    variant="primary"
+                    size="md"
+                    type="submit"
+                    isLoading={isSubmitting}
+                  />
+                </HStack>
+              </HStack>
+            </VStack>
+          </form>
+        </VStack>
+      )}
     </Dialog>
   );
 }
