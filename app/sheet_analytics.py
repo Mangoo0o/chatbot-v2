@@ -9,7 +9,7 @@ import functools
 import json
 import re
 from statistics import median
-from typing import Any
+from typing import Any, Sequence
 
 _MONTH_NAME_TO_NUM: dict[str, int] = {
     "january": 1,
@@ -86,10 +86,64 @@ _AGE_HEADER_RE = re.compile(r"\bage\b", re.IGNORECASE)
 _STAY_HEADER_RE = re.compile(
     r"\b(dorm\s+stay|duration|length\s+of\s+stay|days\s+stayed)\b", re.IGNORECASE
 )
+_STAY_MONTH_DAY_RE = re.compile(
+    r"^\s*(\d+)\s*m(?:onths?)?\s*(?:(\d+)\s*d(?:ays?)?)?\s*$",
+    re.IGNORECASE,
+)
+_SERVICE_CODE_LINE_RE = re.compile(r"\([A-Z]\)\s*[A-Za-z]")
 _ADMITTED_HEADER_RE = re.compile(
     r"\b(date\s+admitted|admission\s+date|admitted)\b", re.IGNORECASE
 )
+_PHASE_HEADER_RE = re.compile(r"\bphase\b", re.IGNORECASE)
+_SQD_CODE_RE = re.compile(r"\bsqd\s*([0-8])\b", re.IGNORECASE)
+_SQD_HEADER_RE = re.compile(
+    r"\b(sqd\s*[0-8]|responsiveness|reliability|access\s+and\s+facilities|communication|integrity|assurance|outcome|overall\s+satisfaction)\b",
+    re.IGNORECASE,
+)
+_SECTION_HEADER_RE = re.compile(
+    r"\b(section|office|unit|division|service\s+availed|department)\b",
+    re.IGNORECASE,
+)
 _MENTION_RE = re.compile(r"@[a-zA-Z0-9_-]+")
+
+SUBCART_SQD_TERMINOLOGIES: dict[str, tuple[str, str]] = {
+    "SQD0": (
+        "Overall Satisfaction",
+        "Overall satisfaction with the service availed.",
+    ),
+    "SQD1": (
+        "Responsiveness",
+        "the willingness to help, assist, and provide prompt service to citizens/ clients.",
+    ),
+    "SQD2": (
+        "Reliability",
+        "the provision of what is needed and what was promised, following the policy and standard, with zero to minimal error rate.",
+    ),
+    "SQD3": (
+        "Access and Facilities",
+        "the convenience of location, ample amenities for comfortable transactions, use of clear signages and modes of technology.",
+    ),
+    "SQD4": (
+        "Communication",
+        "the act of keeping citizens and clients informed in a language they can easily understand, as well as listening to their feedback.",
+    ),
+    "SQD5": (
+        "Cost",
+        "the satisfaction with timeliness of the billing, billing process/es, preferred methods of payments, reasonable payment period, value for money, the acceptable range of cost, and qualitative information on the cost of each service.",
+    ),
+    "SQD6": (
+        "Integrity",
+        "the assurance that there is honesty, justice, fairness, and trust in each service while dealing with the citizens/ clients.",
+    ),
+    "SQD7": (
+        "Assurance",
+        "the capability of frontline staff to perform their duties, products, and service knowledge, understand citizen/ client needs, helpfulness, and good work relationships.",
+    ),
+    "SQD8": (
+        "Outcome",
+        "the extent of achieving outcomes or realizing the intended benefits of government services.",
+    ),
+}
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 
 _EMPTY_SENTINELS = frozenset(
@@ -116,12 +170,30 @@ _SKIP_METRIC_HINTS = (
     "sex",
     "gender",
     "column_",
+    "expected graduation",
+    "created at",
+    "time rendered",
+    "remarks",
+)
+_EXACT_HELPER_COL_NAMES = frozenset(
+    {
+        "day",
+        "month",
+        "year",
+        "date rendered month",
+        "all services availed",
+        "remarks",
+        "done",
+    }
 )
 _CAT_COL_HINTS = (
     "province",
     "municipality",
     "city",
     "address",
+    "location",
+    "phase",
+    "time of duty",
     "category",
     "status",
     "disposition",
@@ -247,19 +319,370 @@ class ClientFootprint:
     workbooks: Counter[str] = field(default_factory=Counter)
     tabs: set[str] = field(default_factory=set)
     max_stay: float | None = None
+    max_stay_label: str | None = None
     min_date: date | None = None
     max_date: date | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class InstitutionalDatabaseSpec:
+    """Official DOH-TRCLU database specification from About Daily Census and Other Data Bases.docx."""
+
+    db_number: int
+    canonical_name: str
+    entity_terminology: str
+    pipeline_stage: str
+    description: str
+    data_scope: str
+    process: str
+    access: str
+    request_protocol: str
+    connections: str
+    title_patterns: tuple[str, ...]
+    header_signatures: tuple[str, ...]
+
+
+_INSTITUTIONAL_DATABASE_DIRECTORY: tuple[InstitutionalDatabaseSpec, ...] = (
+    InstitutionalDatabaseSpec(
+        db_number=1,
+        canonical_name="PWUDs Dashboard",
+        entity_terminology="Clients (DDE, OPD, ACP, ABIP) & Patients (Residential, MedDetox)",
+        pipeline_stage="Registrations of PWUDs (Master Database)",
+        description="Master database containing sensitive client and patient information tracking length of stay, current status, and DDE results.",
+        data_scope="All clients from DDE, OPD, ACP, and ABIP, as well as patients from Residential Program (Res) and Medical Detoxification (MedDetox).",
+        process="After verifying identity and requirements, HIMS collects and encodes information into the PWUDs Dashboard and issues a Registration Number and Client Casefile Folder (CCF) Number.",
+        access="HIMS personnel and Legal Officers only.",
+        request_protocol="Case Managers, Nurses, and Medical Doctors may request client or patient information upon approval of the HIMS Head.",
+        connections="Receives intake from Form 1 (ER, Admission, MedDetox); feeds Services (Form 3 OPD/ACP/ABIP & Form 4 Residential); updated upon Graduation and routes to Internal Monitoring Folders (CCF Monitoring).",
+        title_patterns=("pwuds dashboard", "pwud dashboard", "pwuds_dashboard"),
+        header_signatures=("registration number", "ccf number", "dde"),
+    ),
+    InstitutionalDatabaseSpec(
+        db_number=2,
+        canonical_name="SubCART Monitoring Tool",
+        entity_terminology="Clients & Patients",
+        pipeline_stage="Pre-TRC (Client Satisfaction Measurement / CSM — SQD0 to SQD8)",
+        description="Monitoring tool used by the Committee on Anti-Red Tape (CART) to evaluate service performance of the center, sections, and services through Client Satisfaction Measurement (CSM) across SQD0 (Overall Satisfaction) and SQD1–SQD8 (Responsiveness, Reliability, Access and Facilities, Communication, Cost, Integrity, Assurance, Outcome) on a 1–5 Likert scale (5 Strongly Agree, 4 Agree, 3 Neither Agree nor Disagree, 2 Disagree, 1 Strongly Disagree), where CSM Rating = (Total clients rated 5 + Total clients rated 4) / Total number of clients in the given period.",
+        data_scope="All clients and patients entering the facility, specific sections or services utilized, SQD0–SQD8 Likert ratings (1–5), and submitted client concerns.",
+        process="Upon entering the facility, clients/patients receive a CSM form and drop it at the PACD after service completion, where the PACD Officer encodes it into SubCART.",
+        access="PACD Officer, CART members, and the Statistician.",
+        request_protocol="All personnel may request their respective section's CSM rating; CART directly notifies the concerned section regarding any logged client concerns.",
+        connections="Pre-TRC entry stage alongside Form 5 (Patient Navigation), routing PWUDs to Registrations of PWUDs and Non-PWUDs to Services (Form 2 PCSU & Form 6 Laboratory).",
+        title_patterns=("subcart", "sub_cart", "subchart", "sub_chart", "sub-cart", "csm monitoring", "client satisfaction"),
+        header_signatures=("sqd0", "sqd1", "sqd2", "sqd3", "sqd4", "sqd5", "sqd6", "sqd7", "sqd8", "responsiveness", "pacd", "client concern"),
+    ),
+    InstitutionalDatabaseSpec(
+        db_number=3,
+        canonical_name="Form 1 – ER",
+        entity_terminology="Clients (DDE, OPD, ACP, ABIP, ER) & Patients (Res, MedDetox)",
+        pipeline_stage="Registrations of PWUDs (ER, Admission, MedDetox)",
+        description="Tracking tool used by nurses to monitor admissions, registrations, Emergency Room (ER) cases, and MedDetox patients.",
+        data_scope="All clients from DDE, OPD, ACP, ABIP, and ER cases; patients from Res and MedDetox; assessing Nurse-on-Duty (NOD) and Medical Doctor; and medical interventions administered in MedDetox.",
+        process="Following HIMS registration and enrollment, clients undergo intake, vital signs monitoring, and a brief ER interview; NOD and Medical Doctor determine whether to admit or defer.",
+        access="Nurses and the Statistician.",
+        request_protocol="Medical Doctors may request information as needed.",
+        connections="Feeds master PWUDs Dashboard and advances PWUDs to Services (Form 3 OPD/AP or Form 4 Residential); consolidated by the Statistician into Form 5 (Patient Navigation).",
+        title_patterns=("form 1", "form_1", "form1", "er admission"),
+        header_signatures=("nurse-on-duty", "meddetox", "vital signs"),
+    ),
+    InstitutionalDatabaseSpec(
+        db_number=4,
+        canonical_name="Form 2 – KONSULTA",
+        entity_terminology="Clients (PWUDs & Non-PWUDs in Primary Care)",
+        pipeline_stage="Services (Primary Care Services Unit / PCSU)",
+        description="Official census database used by the Primary Care Services Unit (PCSU).",
+        data_scope="All PCSU clients and availed services (PhilHealth Mental Health Package, Dental Package, First Patient Encounter / FPE checkups, follow-up checkups, and MedDetox for methamphetamine-related cases), classified by client type (PWUDs vs. Non-PWUDs), affiliation (Government, Private, Individual), and PhilHealth enlistment status (Enlisted in the Center, For Transfer, For Enrollment, No PhilHealth).",
+        process="Once a client is navigated to PCSU, PCSU administrative staff encode the client's information into Form 2.",
+        access="PCSU personnel and the Statistician.",
+        request_protocol="Medical Doctors may request information as needed.",
+        connections="Receives Non-PWUDs directly from Pre-TRC and cross-referrals from Form 3/Form 4; links when needed to Internal Monitoring (YAKAP Enlistment / PWUDs List & Pharmacy Dashboard) and Social Services (Social Classification).",
+        title_patterns=("form 2", "form_2", "form2", "konsulta", "pcsu"),
+        header_signatures=("first patient encounter", "fpe", "mental health package", "enlisted in the center"),
+    ),
+    InstitutionalDatabaseSpec(
+        db_number=5,
+        canonical_name="Form 3 – OPD/AP",
+        entity_terminology="Clients (OPD, ACP, ABIP)",
+        pipeline_stage="Services (Outpatient, Aftercare & Alcohol Brief Intervention)",
+        description="Weekly reporting and attendance log for OPD, ACP, and ABIP clients.",
+        data_scope="All services provided during OPD, ACP, or ABIP sessions, alongside client attendance records.",
+        process="Enrolled OPD, ACP, and ABIP clients attend scheduled sessions during which they receive multiple services as defined in the metadata.",
+        access="All Case Managers (CMs) assigned to OPD, ACP, and ABIP.",
+        request_protocol="Personnel involved in direct patient care may request information, subject to the approval of the respective Section Head and the Statistician.",
+        connections="Receives registered PWUDs from Form 1 / PWUDs Dashboard; cross-refers with Form 2 (PCSU), Form 6 (Laboratory), and Social Classification; consolidated into Form 5; graduates update PWUDs Dashboard and route to CCF Monitoring.",
+        title_patterns=("form 3", "form_3", "form3", "opd/ap", "opd_ap", "opd acp"),
+        header_signatures=("structured outpatient", "aftercare modalities", "abip"),
+    ),
+    InstitutionalDatabaseSpec(
+        db_number=6,
+        canonical_name="Form 4 v2 – Residential",
+        entity_terminology="Patients (Individuals in Residential Program & Medical Detoxification are strictly classified as Patients, whereas other TRC service users are Clients)",
+        pipeline_stage="Services (Residential Treatment & Rehabilitation Program)",
+        description="Daily service report for the Residential Program.",
+        data_scope="All daily services provided to residential patients from date of enrollment (Date Admitted) through discharge/graduation (Expected Graduation Day = Date Admitted + 365), including Dorm Stay, Location (Male/Female Dormitory), Phase (IPA / Senior Phase), Time of Duty shift windows (7:00 AM - 7:00 PM / 7:00 PM - 7:00 AM), and OPCR Inpatient Services (A) Medical through (P) Others.",
+        process="Residential Program Case Managers (CMs) encode all services rendered to each patient daily, from the date of enrollment through the date of discharge.",
+        access="All Residential Program Case Managers (CMs).",
+        request_protocol="Personnel involved in direct patient care may request information, subject to the approval of the respective Section Head and the Statistician.",
+        connections="Pre-TRC (SubCART, Form 5 Patient Navigation) -> Registrations of PWUDs (Form 1 ER, PWUDs Dashboard) -> Services (Form 4 v2 Residential; cross-referrals with Form 2 PCSU/KONSULTA, Form 6 Laboratory/DFW, and Social Classification when needed) -> Upon Graduation: status updated in PWUDs Dashboard and routed to Internal Monitoring Folders (CCF Monitoring).",
+        title_patterns=("form 4", "form_4", "form4", "residential"),
+        header_signatures=("dorm stay", "expected graduation day", "(i) residential & house care", "all services availed"),
+    ),
+    InstitutionalDatabaseSpec(
+        db_number=7,
+        canonical_name="Form 5 – Patient Navigation",
+        entity_terminology="Clients & Patients",
+        pipeline_stage="Pre-TRC (Patient Navigation)",
+        description="Daily log of patients and clients navigated to the center.",
+        data_scope="All actual patients and clients within the Treatment and Rehabilitation Division who were navigated via phone call, email, text message, or walk-in.",
+        process="At the end of each shift, the Nurse-on-Duty logs all phone inquiries into Form 5, while the Statistician consolidates data from Form 1 and Form 3 into Form 5.",
+        access="Patient Navigation personnel, Nurses, and the Statistician.",
+        request_protocol="Personnel involved in direct patient care may request information, subject to the approval of the Patient Navigation Head and the Statistician.",
+        connections="Pre-TRC entry point alongside SubCART; routes Non-PWUDs to Form 2 (PCSU) & Form 6 (Laboratory) and PWUDs to Registrations of PWUDs (Form 1 ER & PWUDs Dashboard); consolidates Form 1 and Form 3.",
+        title_patterns=("form 5", "form_5", "form5", "patient navigation", "patient navi"),
+        header_signatures=("walk-in", "phone call", "navigated"),
+    ),
+    InstitutionalDatabaseSpec(
+        db_number=8,
+        canonical_name="Form 6 – DFW v2",
+        entity_terminology="Clients & Patients (DFW vs. Non-DFW Drug Testing)",
+        pipeline_stage="Services (Laboratory Section & Drug-Free Workplace)",
+        description="Daily census report for the Laboratory Section and the Drug-Free Workplace (DFW) initiative.",
+        data_scope="All clients and patients undergoing drug testing, categorized as DFW (client's agency, association, or private affiliation) or Non-DFW (PWUD, employment applicant, or TRC On-the-Job Trainee / OJT).",
+        process="Laboratory Section staff accomplish Form 6 at the end of each workday.",
+        access="Laboratory Section staff and the Statistician.",
+        request_protocol="Personnel involved in direct patient care and the Billing Section may request information, subject to the approval of the Patient Navigation Head and the Statistician.",
+        connections="Receives Non-PWUDs directly from Pre-TRC and cross-referrals from Form 3 (OPD/ACP/ABIP) and Form 4 (Residential); links to Social Classification when needed.",
+        title_patterns=("form 6", "form_6", "form6", "dfw", "drug-free workplace", "laboratory"),
+        header_signatures=("non-dfw", "employment applicant", "ojt"),
+    ),
+    InstitutionalDatabaseSpec(
+        db_number=9,
+        canonical_name="PHU Activities",
+        entity_terminology="Clients & Community Participants",
+        pipeline_stage="Public Health (Independent Pipeline)",
+        description="Dashboard designed to monitor Public Health Unit (PHU) activities and outreach census.",
+        data_scope="All services and initiatives conducted or endorsed by the PHU, including drug prevention campaigns, health promotion advocacy, and technical assistance.",
+        process="PHU personnel update and encode data into the dashboard regularly.",
+        access="PHU personnel.",
+        request_protocol="Open to all center personnel upon request.",
+        connections="Operates independently alongside the clinical and administrative TRC pipeline.",
+        title_patterns=("phu activities", "phu_activities", "public health"),
+        header_signatures=("drug prevention", "health promotion", "advocacy"),
+    ),
+    InstitutionalDatabaseSpec(
+        db_number=10,
+        canonical_name="Social Classification",
+        entity_terminology="Clients & Patients",
+        pipeline_stage="Social Services (When Needed — MSWS & BCOS Reconciliation)",
+        description="Database established for data reconciliation between the Medical Social Welfare Section (MSWS) and the Billing and Cash Operations Section (BCOS).",
+        data_scope="All availed services, client/patient classifications by discount tier, and charges covered under MAIFIP funds.",
+        process="MSWS personnel update the database after a client or patient undergoes social classification. At the end of each month, MSWS and BCOS reconcile their records.",
+        access="MSWS and BCOS personnel.",
+        request_protocol="Accessible to MSWS, BCOS, and the Section Heads of Accounting, Budget, and Laboratory.",
+        connections="Triggered when needed from Services (Form 2, Form 3, Form 4, Form 6) for discounts, financial assistance, and MAIFIP coverage.",
+        title_patterns=("social classification", "social_classification", "msws", "maifip"),
+        header_signatures=("discount tier", "maifip", "bcos"),
+    ),
+    InstitutionalDatabaseSpec(
+        db_number=11,
+        canonical_name="PWUDs List – Full Name & Birthday (Yakap Checking)",
+        entity_terminology="Clients & Patients (Enrolled PWUDs)",
+        pipeline_stage="Internal Monitoring (When Needed — YAKAP Enlistment)",
+        description="Reference database of enrolled PWUDs used by the PCSU to verify which clients are officially enlisted in the center.",
+        data_scope="Full names, birthdates, and Yakap enlistment statuses of enrolled clients and patients.",
+        process="The Statistician maintains and updates the master list, while the PCSU verifies whether each PWUD is enlisted in the TRC.",
+        access="Statistician and PCSU personnel.",
+        request_protocol="PCSU, MSWS, BCOS, Accounting Section, and Budget Section.",
+        connections="Linked from Form 2 (PCSU / KONSULTA) under Internal Monitoring alongside the Pharmacy Dashboard.",
+        title_patterns=("yakap", "pwuds list", "pwuds_list", "full name & birthday"),
+        header_signatures=("yakap", "birthday", "birthdate", "enlistment status"),
+    ),
+    InstitutionalDatabaseSpec(
+        db_number=12,
+        canonical_name="CCF Monitoring",
+        entity_terminology="Program Graduates (Clients & Patients)",
+        pipeline_stage="Internal Monitoring Folders (Post-Graduation CCF Completeness)",
+        description="Tracking database for program graduates and the status of their Client Casefile Folders (CCFs).",
+        data_scope="List of program graduates, discharge dates, and dates of CCF submission, review, and certification of completeness.",
+        process="HIMS regularly updates the database as casefiles move through review and certification.",
+        access="HIMS personnel.",
+        request_protocol="Case Managers and HIMS personnel.",
+        connections="Receives program graduates after treatment completion in Services (Form 3 / Form 4) and status update in the master PWUDs Dashboard.",
+        title_patterns=("ccf monitoring", "ccf_monitoring", "casefile folder"),
+        header_signatures=("ccf submission", "certification of completeness", "discharge date"),
+    ),
+    InstitutionalDatabaseSpec(
+        db_number=13,
+        canonical_name="Pharmacy Dashboard",
+        entity_terminology="Medicine Inventory & Dispensing Logs",
+        pipeline_stage="Internal Monitoring (When Needed — Pharmacy Unit under PCSU)",
+        description="Inventory and dispensing database for the Pharmacy Unit under the PCSU.",
+        data_scope="Medicine inventory, drug categories, expiration dates, and dispensing logs.",
+        process="Managed and updated regularly by Pharmacy Unit and PCSU personnel.",
+        access="Pharmacy Unit and PCSU personnel.",
+        request_protocol="BCOS, Accounting Section, and Budget Section.",
+        connections="Linked from Form 2 (PCSU) under Internal Monitoring alongside YAKAP Enlistment (PWUDs List).",
+        title_patterns=("pharmacy dashboard", "pharmacy_dashboard", "pharmacy"),
+        header_signatures=("medicine inventory", "drug categories", "expiration date", "dispensing"),
+    ),
+    InstitutionalDatabaseSpec(
+        db_number=14,
+        canonical_name="Case Managers Decking",
+        entity_terminology="Clients & Patients",
+        pipeline_stage="Case Management Assignment",
+        description="Assignment database tracking clients and patients alongside their designated Case Managers.",
+        data_scope="Enrolled clients/patients and their assigned Case Manager.",
+        process="Following client enrollment, the Case Management team assigns a designated Case Manager and logs the assignment in the database.",
+        access="Case Managers.",
+        request_protocol="Personnel involved in direct patient care.",
+        connections="Links enrolled clients and patients from Registration / PWUDs Dashboard to their designated Case Manager in OPD, ACP, ABIP, or Residential programs.",
+        title_patterns=("case managers decking", "case_managers_decking", "decking"),
+        header_signatures=("assigned case manager", "designated case manager", "decking"),
+    ),
+)
+
+
+def match_institutional_database(
+    workbook_title: str,
+    mention_key: str,
+    headers: Sequence[str] | tuple[str, ...],
+    tab_names: Sequence[str] = (),
+) -> InstitutionalDatabaseSpec | None:
+    """Matches a connected Google Sheet to one of the 14 official TRC Institutional Databases by title, mention, or column headers."""
+    title_haystack = " ".join(
+        part.lower().replace("_", " ").replace("-", " ")
+        for part in (workbook_title, mention_key, *tab_names)
+        if part
+    )
+    headers_haystack = " ".join(str(h).lower() for h in headers if h)
+
+    best_spec: InstitutionalDatabaseSpec | None = None
+    best_score = 0
+    for spec in _INSTITUTIONAL_DATABASE_DIRECTORY:
+        score = 0
+        for pat in spec.title_patterns:
+            norm_pat = pat.lower().replace("_", " ").replace("-", " ")
+            if norm_pat in title_haystack:
+                score += 10
+        for sig in spec.header_signatures:
+            if sig.lower() in headers_haystack:
+                score += 4
+        if score > best_score:
+            best_score = score
+            best_spec = spec
+    return best_spec if best_score >= 4 else None
+
+
+def _build_institutional_database_match_lines(
+    wb: dict[str, Any],
+    schema: WorkbookSchema,
+) -> list[str]:
+    """Formats the matched official institutional database metadata from About Daily Census and Other Data Bases.docx."""
+    spec = match_institutional_database(
+        workbook_title=str(wb.get("workbookTitle", "")),
+        mention_key=str(wb.get("mentionKey", "")),
+        headers=schema.headers,
+        tab_names=wb.get("tabNames", ()),
+    )
+    if spec is None:
+        return []
+    lines = [
+        "  [Matched DOH-TRCLU Institutional Database Profile (About Daily Census and Other Data Bases.docx)]:",
+        f"    - Official Directory Match: Database #{spec.db_number} — {spec.canonical_name}",
+        f"    - Official Entity Terminology: {spec.entity_terminology}",
+        f"    - Pipeline Stage: {spec.pipeline_stage}",
+        f"    - Description: {spec.description}",
+        f"    - Data Scope: {spec.data_scope}",
+        f"    - Operational Process: {spec.process}",
+        f"    - Access Permissions: {spec.access}",
+        f"    - Data Request Protocol: {spec.request_protocol}",
+        f"    - Database Workflow Connections: {spec.connections}",
+    ]
+    if spec.db_number == 2:
+        lines.extend(
+            [
+                "  [SubCART Monitoring Sheet Reference Terminologies & CSM Rating Rule (Terminologies.docx)]:",
+                "    - Rating Scale: 5 = Strongly Agree | 4 = Agree | 3 = Neither Agree nor Disagree | 2 = Disagree | 1 = Strongly Disagree",
+                "    - CSM Rating Formula: CSM Rating is computed by adding all total number of clients rated 5 and 4 divided by the total number of clients in the given period.",
+                *(
+                    f"    - {code} {title}: {defn}"
+                    for code, (title, defn) in SUBCART_SQD_TERMINOLOGIES.items()
+                ),
+            ]
+        )
+    return lines
 
 
 @functools.lru_cache(maxsize=4096)
 def compact_header_label(raw_header: str, max_len: int = 42) -> str:
     """Collapses multi-line Google Sheet instruction headers into a concise column name."""
-    first_line = (raw_header or "").splitlines()[0].strip() if raw_header else ""
+    lines = [ln.strip() for ln in (raw_header or "").splitlines() if ln.strip()]
+    first_line = lines[0] if lines else ""
     cleaned = _WHITESPACE_RE.sub(" ", first_line).strip()
     cleaned = _ASTERISK_TRIM_RE.sub("", cleaned).strip()
+    if cleaned.lower() in {"services", "service"} and len(lines) > 1:
+        for extra_ln in lines[1:]:
+            m_code = _SERVICE_CODE_LINE_RE.search(extra_ln)
+            if m_code:
+                code_part = _WHITESPACE_RE.sub(" ", extra_ln[m_code.start() :]).strip()
+                cleaned = f"{cleaned} {code_part}"
+                break
     if len(cleaned) <= max_len:
         return cleaned or "Col"
     return f"{cleaned[: max_len - 1].rstrip()}…"
+
+
+def _is_non_service_helper_column(col: str) -> bool:
+    """Returns True if a column is a formula date-part or helper column rather than a clinical service or metric."""
+    low = _WHITESPACE_RE.sub(" ", (col or "").strip()).lower()
+    if low in _EXACT_HELPER_COL_NAMES:
+        return True
+    short_low = compact_header_label(col, 48).lower()
+    if short_low in _EXACT_HELPER_COL_NAMES:
+        return True
+    return any(hint in low for hint in _SKIP_METRIC_HINTS)
+
+
+def _parse_stay_days(raw: str) -> tuple[float | None, str | None]:
+    """Parses Dorm Stay values in plain days ('13') or Months+Days ('9M 1D'), ignoring 1899 epoch artifacts (>240M)."""
+    text = (raw or "").strip()
+    if not text:
+        return None, None
+    num = _try_parse_float(text)
+    if num is not None and 0 <= num <= 7300:
+        return num, f"{num:.0f}d"
+    m_md = _STAY_MONTH_DAY_RE.match(text)
+    if m_md:
+        months = int(m_md.group(1))
+        days = int(m_md.group(2) or 0)
+        if 0 <= months <= 240 and 0 <= days <= 365:
+            approx_days = float(months * 30 + days)
+            return approx_days, _WHITESPACE_RE.sub(" ", text.upper())
+    return None, None
+
+
+def is_unencoded_template_row(
+    row: dict[str, str],
+    schema: WorkbookSchema,
+) -> bool:
+    """Detects unencoded Google Sheets template rows containing only dragged-down 1899/1900 zero-date formulas and dropdown defaults."""
+    if schema.primary_name and is_non_empty_entry(str(row.get(schema.primary_name, ""))):
+        return False
+    if schema.primary_date and is_non_empty_entry(str(row.get(schema.primary_date, ""))):
+        return False
+    if schema.admitted_col and is_non_empty_entry(str(row.get(schema.admitted_col, ""))):
+        return False
+    if schema.sex_col and is_non_empty_entry(str(row.get(schema.sex_col, ""))):
+        return False
+
+    yr_val = str(row.get("year", "")).strip()
+    if yr_val in {"1899", "1900"}:
+        return True
+    for val in row.values():
+        s_val = str(val).strip()
+        if s_val in {"12/30/1900", "1899-12-30", "12/30/1899"} or s_val.startswith("1522M"):
+            return True
+    return False
 
 
 def is_non_empty_entry(raw: str) -> bool:
@@ -662,7 +1085,7 @@ def _build_sex_crosstab_lines(
         h
         for h in schema.headers
         if h != schema.sex_col
-        and not any(hint in h.lower() for hint in _SKIP_METRIC_HINTS)
+        and not _is_non_service_helper_column(h)
     ]
     table_rows: list[str] = []
     full_coverage_cols: list[str] = []
@@ -837,16 +1260,20 @@ def _build_client_dossiers(
         (
             h
             for h in schema.headers
-            if any(k in h.lower() for k in ("province", "municipality", "city", "address"))
+            if any(
+                k in h.lower()
+                for k in ("province", "municipality", "city", "address", "location")
+            )
         ),
         None,
     )
+    phase_col = next((h for h in schema.headers if _PHASE_HEADER_RE.search(h)), None)
     service_cols = [
         h
         for h in schema.headers
-        if h not in {"_Tab", name_col, schema.sex_col, age_col, loc_col, schema.stay_col}
+        if h not in {"_Tab", name_col, schema.sex_col, age_col, loc_col, phase_col, schema.stay_col}
         and h not in schema.date_cols
-        and not any(k in h.lower() for k in _SKIP_METRIC_HINTS)
+        and not _is_non_service_helper_column(h)
         and not any(k in h.lower() for k in _CAT_COL_HINTS)
     ]
     active_service_cols = [
@@ -869,17 +1296,30 @@ def _build_client_dossiers(
             meta_parts.append(f"age={str(first_r.get(age_col, '')).strip()}")
         if loc_col and is_non_empty_entry(str(first_r.get(loc_col, ""))):
             meta_parts.append(f"loc={str(first_r.get(loc_col, '')).strip()[:28]}")
+        if phase_col and is_non_empty_entry(str(first_r.get(phase_col, ""))):
+            phases = Counter(
+                str(r.get(phase_col, "")).strip()
+                for r in c_rows
+                if is_non_empty_entry(str(r.get(phase_col, "")))
+            )
+            if len(phases) == 1:
+                meta_parts.append(f"phase={next(iter(phases))}")
+            elif phases:
+                meta_parts.append(
+                    "phase=" + "/".join(f"{k}:{v}" for k, v in phases.most_common(3))
+                )
         if schema.admitted_col and is_non_empty_entry(str(first_r.get(schema.admitted_col, ""))):
             meta_parts.append(f"admitted={str(first_r.get(schema.admitted_col, '')).strip()}")
         if schema.stay_col:
-            stays = [
-                v
-                for r in c_rows
-                for v in (_try_parse_float(str(r.get(schema.stay_col, ""))),)
-                if v is not None
-            ]
-            if stays:
-                meta_parts.append(f"max_stay={max(stays):.0f}d")
+            best_stay_val: float | None = None
+            best_stay_lbl: str | None = None
+            for r in c_rows:
+                s_val, s_lbl = _parse_stay_days(str(r.get(schema.stay_col, "")))
+                if s_val is not None and (best_stay_val is None or s_val > best_stay_val):
+                    best_stay_val = s_val
+                    best_stay_lbl = s_lbl
+            if best_stay_lbl:
+                meta_parts.append(f"max_stay={best_stay_lbl}")
 
         svc_received: list[str] = []
         svc_missing: list[str] = []
@@ -918,7 +1358,7 @@ def _build_executive_rankings(
         if h not in {"_Tab", schema.primary_name, schema.sex_col, schema.stay_col}
         and h not in schema.date_cols
         and not _AGE_HEADER_RE.search(h)
-        and not any(k in h.lower() for k in _SKIP_METRIC_HINTS)
+        and not _is_non_service_helper_column(h)
         and not any(k in h.lower() for k in _CAT_COL_HINTS)
     ]
     svc_counts: list[tuple[str, int]] = []
@@ -1226,9 +1666,10 @@ def _profile_client_attendance(
         if tab_v:
             fp.tabs.add(tab_v)
         if schema.stay_col:
-            stay_num = _try_parse_float(str(r.get(schema.stay_col, "")))
+            stay_num, stay_lbl = _parse_stay_days(str(r.get(schema.stay_col, "")))
             if stay_num is not None and (fp.max_stay is None or stay_num > fp.max_stay):
                 fp.max_stay = stay_num
+                fp.max_stay_label = stay_lbl
         if schema.primary_date:
             d_obj = parse_full_date(str(r.get(schema.primary_date, "")))
             if d_obj is not None:
@@ -1249,7 +1690,9 @@ def _profile_client_attendance(
     readout_parts: list[str] = []
     for _key, fp in top_clients:
         detail = f"{fp.total_rows} row{'s' if fp.total_rows != 1 else ''}"
-        if fp.max_stay is not None:
+        if fp.max_stay_label is not None:
+            detail += f", max_stay={fp.max_stay_label}"
+        elif fp.max_stay is not None:
             detail += f", max_stay={fp.max_stay:.0f}d"
         if fp.min_date and fp.max_date and fp.min_date != fp.max_date:
             span_days = (fp.max_date - fp.min_date).days + 1
@@ -1340,11 +1783,158 @@ def _profile_single_column(
     )
 
 
+def _parse_csm_likert_score(raw: str) -> int | None:
+    """Parses a 1–5 SubCART CSM Likert rating from numeric ('5', '4') or label ('5 - Strongly Agree', 'Agree') values."""
+    text = (raw or "").strip().lower()
+    if not text or text in _EMPTY_SENTINELS:
+        return None
+    if text in {"5", "5.0"} or text.startswith("5 ") or text.startswith("5-") or "strongly agree" in text:
+        return 5
+    if text in {"4", "4.0"} or text.startswith("4 ") or text.startswith("4-"):
+        return 4
+    if text in {"3", "3.0"} or text.startswith("3 ") or text.startswith("3-") or "neither" in text:
+        return 3
+    if text in {"2", "2.0"} or text.startswith("2 ") or text.startswith("2-") or "strongly disagree" in text:
+        return 1 if "strongly disagree" in text else 2
+    if text in {"1", "1.0"} or text.startswith("1 ") or text.startswith("1-"):
+        return 1
+    if text == "agree":
+        return 4
+    if text == "disagree":
+        return 2
+    return None
+
+
+def _csm_adjectival_rating(score_pct: float) -> str:
+    if score_pct >= 95.0:
+        return "Outstanding"
+    if score_pct >= 90.0:
+        return "Very Satisfactory"
+    if score_pct >= 80.0:
+        return "Satisfactory"
+    if score_pct >= 60.0:
+        return "Fair"
+    return "Poor"
+
+
+def _format_sqd_column_label(col: str) -> str:
+    """Formats an SQD column header with its canonical SubCART dimension name from Terminologies.docx."""
+    short = compact_header_label(col, 36)
+    m_code = _SQD_CODE_RE.search(col)
+    if m_code:
+        code = f"SQD{m_code.group(1)}"
+        title, _ = SUBCART_SQD_TERMINOLOGIES.get(code, ("", ""))
+        if title and title.lower() not in short.lower():
+            return f"{code} {title}"
+    return short
+
+
+def _profile_csm_sqd_ratings(
+    rows: list[dict[str, str]],
+    schema: WorkbookSchema,
+) -> list[str]:
+    """Computes SubCART Monitoring Tool CSM Ratings ((Rated 5 + Rated 4) / Total Clients in given period) across SQD0–SQD8 and per Section."""
+    sqd_cols = [h for h in schema.headers if _SQD_HEADER_RE.search(h)]
+    if not sqd_cols or not rows:
+        return []
+
+    dim_lines: list[str] = []
+    overall_top2 = 0
+    overall_valid = 0
+
+    for col in sqd_cols:
+        counts: Counter[int] = Counter()
+        for r in rows:
+            score = _parse_csm_likert_score(str(r.get(col, "")))
+            if score is not None:
+                counts[score] += 1
+        total_valid = sum(counts.values())
+        if total_valid == 0:
+            continue
+        top2 = counts[5] + counts[4]
+        csm_pct = (top2 / total_valid) * 100.0
+        adj = _csm_adjectival_rating(csm_pct)
+        label = _format_sqd_column_label(col)
+        dim_lines.append(
+            f"    - {label}: CSM Rating={csm_pct:.1f}% ({adj}) [{top2}/{total_valid} clients rated 5 or 4] | "
+            f"(5 Strongly Agree={counts[5]}, 4 Agree={counts[4]}, 3 Neither={counts[3]}, "
+            f"2 Disagree={counts[2]}, 1 Strongly Disagree={counts[1]}; Total Clients={total_valid})"
+        )
+        if "sqd0" not in col.lower():
+            overall_top2 += top2
+            overall_valid += total_valid
+
+    if not dim_lines:
+        return []
+
+    out = [
+        "  [SubCART Monitoring Tool CSM Rating Summary (Terminologies.docx — (Rated 5 + Rated 4) / Total Clients in Given Period)]:"
+    ]
+    if overall_valid > 0:
+        overall_pct = (overall_top2 / overall_valid) * 100.0
+        out.append(
+            f"    * Overall Composite CSM Rating (SQD1–SQD8): {overall_pct:.1f}% ({_csm_adjectival_rating(overall_pct)}) "
+            f"[{overall_top2}/{overall_valid} responses rated 5 or 4]"
+        )
+    out.extend(dim_lines)
+
+    # Per-Section CSM Rating breakdown (supports SubCART Request Protocol: 'All personnel may request their respective section's CSM rating')
+    section_col = next(
+        (
+            h
+            for h in schema.headers
+            if h not in sqd_cols
+            and h not in schema.date_cols
+            and h != schema.primary_name
+            and _SECTION_HEADER_RE.search(h)
+        ),
+        None,
+    )
+    if section_col:
+        sec_rows: dict[str, list[dict[str, str]]] = defaultdict(list)
+        for r in rows:
+            s_val = str(r.get(section_col, "")).strip()
+            if is_non_empty_entry(s_val) and len(s_val) <= 48:
+                sec_rows[s_val].append(r)
+        if 1 <= len(sec_rows) <= 20:
+            active_sqd_cols = [
+                c for c in sqd_cols if "sqd0" not in c.lower()
+            ] or sqd_cols
+            scored_sections: list[tuple[float, int, str, str]] = []
+            for s_name, s_list in sec_rows.items():
+                s_top2 = 0
+                s_tot = 0
+                for r in s_list:
+                    for c in active_sqd_cols:
+                        sc = _parse_csm_likert_score(str(r.get(c, "")))
+                        if sc is not None:
+                            s_tot += 1
+                            if sc in (4, 5):
+                                s_top2 += 1
+                if s_tot > 0:
+                    s_pct = (s_top2 / s_tot) * 100.0
+                    scored_sections.append(
+                        (
+                            s_pct,
+                            len(s_list),
+                            s_name,
+                            f"{s_name}: {s_pct:.1f}% ({_csm_adjectival_rating(s_pct)}, {s_top2}/{s_tot} rated 5 or 4 across {len(s_list)} clients)",
+                        )
+                    )
+            if scored_sections:
+                scored_sections.sort(key=lambda item: (-item[0], -item[1], item[2]))
+                out.append(
+                    f"    * CSM Rating by {compact_header_label(section_col, 24)}: "
+                    + " | ".join(item[3] for item in scored_sections[:12])
+                )
+    return out
+
+
 def _profile_all_columns(
     rows: list[dict[str, str]],
     schema: WorkbookSchema,
 ) -> list[str]:
-    """Profiles 100% of active columns (dates/quarters/deltas, cohorts, clients/dossiers, rankings, age brackets, categories, numerics)."""
+    """Profiles 100% of active columns (dates/quarters/deltas, cohorts, clients/dossiers, rankings, SubCART CSM SQD0-SQD8, age brackets, categories, numerics)."""
     if not rows:
         return []
     lines = _profile_date_rollups(rows, schema.primary_date)
@@ -1353,6 +1943,7 @@ def _profile_all_columns(
     lines.extend(client_lines)
     lines.extend(_build_client_dossiers(rows, schema))
     lines.extend(_build_executive_rankings(rows, schema))
+    lines.extend(_profile_csm_sqd_ratings(rows, schema))
 
     empty_cols: list[str] = []
     for col in schema.headers:
@@ -1438,7 +2029,10 @@ def build_chart_candidates_context(
     headers: list[str] = wb.get("headers", [])
     schema = WorkbookSchema.from_headers(headers)
     rows = [
-        r for r in wb.get("rows", []) if not is_summary_total_row(r, schema.headers)
+        r
+        for r in wb.get("rows", [])
+        if not is_summary_total_row(r, schema.headers)
+        and not is_unencoded_template_row(r, schema)
     ]
     if not rows:
         return []
@@ -1474,7 +2068,7 @@ def build_chart_candidates_context(
             h
             for h in schema.headers
             if h != schema.sex_col
-            and not any(hint in h.lower() for hint in _SKIP_METRIC_HINTS)
+            and not _is_non_service_helper_column(h)
         ]
         sex_service_series: list[dict[str, Any]] = []
         for col in metric_cols:
@@ -1653,17 +2247,34 @@ def build_comprehensive_sheet_analytics(
         headers: list[str] = wb.get("headers", [])
         schema = WorkbookSchema.from_headers(headers)
 
-        rows = [r for r in raw_rows if not is_summary_total_row(r, schema.headers)]
-        excluded_summary_count = len(raw_rows) - len(rows)
+        non_summary_rows = [
+            r for r in raw_rows if not is_summary_total_row(r, schema.headers)
+        ]
+        excluded_summary_count = len(raw_rows) - len(non_summary_rows)
+        rows = [
+            r for r in non_summary_rows if not is_unencoded_template_row(r, schema)
+        ]
+        excluded_template_count = len(non_summary_rows) - len(rows)
+
+        exclusion_notes: list[str] = []
+        if excluded_summary_count:
+            exclusion_notes.append(
+                f"{excluded_summary_count} summary/total row(s) excluded from sums"
+            )
+        if excluded_template_count:
+            exclusion_notes.append(
+                f"{excluded_template_count} unencoded template/formula row(s) excluded from sums"
+            )
+        exclusion_suffix = (
+            f" ({'; '.join(exclusion_notes)})" if exclusion_notes else ""
+        )
+
         lines.append(
             f"\n=== PYTHON FULL-SHEET REPORT: {title} (@{mention}) — {len(rows)} Active Data Rows"
-            + (
-                f" ({excluded_summary_count} summary/total row(s) excluded from sums)"
-                if excluded_summary_count
-                else ""
-            )
+            + exclusion_suffix
             + f", {len(headers)} Columns ==="
         )
+        lines.extend(_build_institutional_database_match_lines(wb, schema))
         if not rows:
             continue
 

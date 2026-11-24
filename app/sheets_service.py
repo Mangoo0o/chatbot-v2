@@ -37,6 +37,7 @@ from app.sheet_analytics import (
     build_comprehensive_sheet_analytics,
     compact_header_label,
     extract_query_time_filter,
+    is_unencoded_template_row,
     row_matches_time_filter,
 )
 
@@ -853,7 +854,11 @@ class SheetService:
             mention = wb.get("mentionKey", "Sheet")
             tabs_summary = wb.get("tabsSummary", "Primary Tab")
             headers: list[str] = wb.get("headers", [])
-            rows: list[dict[str, str]] = wb.get("rows", [])
+            raw_rows: list[dict[str, str]] = wb.get("rows", [])
+            schema = WorkbookSchema.from_headers(headers)
+            rows = [
+                r for r in raw_rows if not is_unencoded_template_row(r, schema)
+            ] or raw_rows
 
             if len(rows) <= 50:
                 selected = [(idx + 1, row) for idx, row in enumerate(rows)]
@@ -961,8 +966,10 @@ class SheetService:
                         "services/requirements/timelines, the 2026 Updated Pricelist & fees, "
                         "CY 2026 OPCR Indicators Metadata, Data Analytics (DA) & Knowledge Management "
                         "Group (KMG) Guidelines, ARTA MC 2023-05 Client Satisfaction Measurement (CSM), "
-                        "or Operations Manual Book II procedures using the official reference data below "
-                        "(without announcing 'Based on...' or naming the file unless asked). "
+                        "Operations Manual Book II procedures, or the Daily Census and Institutional "
+                        "Databases Directory (14 TRC databases, workflow connections, access permissions, "
+                        "request protocols, and Clients vs. Patients terminology) using the official "
+                        "reference data below (without announcing 'Based on...' or naming the file unless asked). "
                         "Never invent patient records."
                     ),
                     f"Connected sheets (only mention if asked): {catalog}",
@@ -986,6 +993,9 @@ class SheetService:
                 "from the sheet data below; for questions about TRCLU programs, 2026 Pricelist fees, "
                 "Citizen's Charter 2026 services/requirements/timelines, CY 2026 OPCR indicators/targets/formulas, "
                 "Data Analytics & KMG Guidelines, ARTA MC 2023-05 CSM, Operations Manual Book II procedures, "
+                "the Daily Census and Institutional Databases Directory (14 TRC databases, workflow connections, "
+                "access permissions, request protocols, and Clients vs. Patients terminology where Residential "
+                "and Medical Detoxification individuals are Patients and all others are Clients), "
                 "or HAMAKA/DAP AI CAPB, answer from the official reference data below; for general "
                 "medical questions, use established clinical knowledge. Never fabricate records or values."
             ),

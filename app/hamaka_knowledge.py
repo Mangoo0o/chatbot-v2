@@ -170,7 +170,41 @@ VII. CITIZEN'S CHARTER 2026 SERVICE DIRECTORY (25 EXTERNAL & 12 INTERNAL SERVICE
 - Internal Services (12): (1) Approval of Purchase Request (PR), (2) Internal Medical Consultation, (3) Internal Telemedicine Consultation, (4) Conference Room Reservation, (5) Corrective Maintenance (GSS), (6) Corrective Maintenance (ICTS), (7) Internal Dispensing of Drugs & Medicines, (8) Issuance & Preparation of HR Related Documents, (9) Internal Medical Certificate, (10) Leave Administration [HRMS: 2 Working Days, 35 Minutes], (11) Transport Request Process [GSS: 20 Minutes], (12) Receiving of RIS & Releasing of Stocks [MMS: 1 Working Day, 7 Hours, 59 Minutes].
 - Operations Manual Book II (28 Procedures):
   - Finance and Administrative Division (FAD I–XVI): I. Accounting Control, II. Billing Control, III. Budget Control, IV. Collection & Remittance Control, V. Control of External Providers, VI. Customer Satisfaction, VII. Disbursement Control, VIII. Human Resource Management, IX. Learning & Development, X. Legal Control, XI. Records Management, XII. PACD Control, XIII. PhilHealth Claims Control, XIV. Procurement Control, XV. Warehouse Control, XVI. Maintenance Program.
-  - Treatment and Rehabilitation Division (TRD I–XII): I. Medical Services, II. Nursing Services, III. Clinical Laboratory Services, IV. Psychological Services, V. Social Welfare Services Control, VI. Dietary Control, VII. Dormitory Management, VIII. OPD Treatment & Rehabilitation Service, IX. Aftercare Program & Reintegration, X. Residential Treatment & Rehabilitation Program, XI. Treatment & Rehabilitation Modalities (Therapeutic Community / TC, Hazelden-Minnesota, Spiritual, Family, Livelihood), XII. Support Services (Optional)."""
+  - Treatment and Rehabilitation Division (TRD I–XII): I. Medical Services, II. Nursing Services, III. Clinical Laboratory Services, IV. Psychological Services, V. Social Welfare Services Control, VI. Dietary Control, VII. Dormitory Management, VIII. OPD Treatment & Rehabilitation Service, IX. Aftercare Program & Reintegration, X. Residential Treatment & Rehabilitation Program, XI. Treatment & Rehabilitation Modalities (Therapeutic Community / TC, Hazelden-Minnesota, Spiritual, Family, Livelihood), XII. Support Services (Optional).
+
+VIII. DAILY CENSUS AND INSTITUTIONAL DATABASES DIRECTORY (About Daily Census and Other Data Bases.docx):
+A. Official Terminology Distinction (CRITICAL):
+  - Clients: Refers to individuals availing services in TRC aside from medical detoxification and residential program (e.g., DDE, OPD, ACP, ABIP, PCSU/KONSULTA, Laboratory/DFW, Patient Navigation).
+  - Patients: Refers to individuals availing Medical Detoxification (MedDetox) and Residential Program (Res) (e.g., Form 4 v2 – Residential and Form 1 MedDetox admissions).
+B. System Workflow Overview & Database Connections Pipeline:
+  1. Pre-TRC Stage: Client entry, satisfaction tracking, and navigation are logged through SubCART Monitoring Tool (CSM rating & concerns at PACD) and Form 5 – Patient Navigation (phone, email, text, walk-in).
+  2. Classification Branching:
+     - Non-PWUDs: Routed directly from Pre-TRC to Services — specifically Form 2 – KONSULTA (PCSU) and Form 6 – DFW v2 (Laboratory).
+     - PWUDs: Proceed from Pre-TRC to Registrations of PWUDs.
+  3. Registrations of PWUDs Stage: Client intake, vital signs, admissions, and medical detoxification are documented in Form 1 – ER (ER, Admission, MedDetox) by the Nurse-on-Duty (NOD) and Medical Doctor, and encoded by HIMS into the master PWUDs Dashboard (issuing Registration Number and Client Casefile Folder / CCF Number) before advancing to Services.
+  4. Services Stage: PWUDs are tracked through Form 3 – OPD/AP (OPD, ACP, ABIP weekly session/attendance log) or Form 4 v2 – Residential (daily service report for residential patients from enrollment to discharge), with cross-referrals occurring as needed between treatment programs and Form 2 (PCSU/KONSULTA) or Form 6 (Laboratory/DFW).
+  5. Supplementary As-Needed Workflows:
+     - Internal Monitoring: Form 2 (PCSU) links to PWUDs List – Full Name & Birthday (Yakap Checking / YAKAP Enlistment) alongside the Pharmacy Dashboard.
+     - Social Services: Clients/patients availing discounts or financial assistance (including MAIFIP funds) are referred to Social Services (Social Classification database, reconciled monthly by MSWS and BCOS).
+  6. Graduation & CCF Monitoring: Once PWUDs complete treatment and graduate, their status is updated back in the PWUDs Dashboard and routed to Internal Monitoring Folders for CCF Monitoring (HIMS).
+  7. Case Management & Public Health: Case Managers Decking tracks assigned Case Managers per enrolled client/patient; Public Health (PHU Activities dashboard) operates independently alongside the clinical and administrative pipeline.
+C. Directory of the 14 Institutional Databases, Census Forms & Monitoring Tools:
+  1. PWUDs Dashboard: Master database of sensitive client/patient info tracking length of stay, current status, and DDE results. Scope: DDE, OPD, ACP, ABIP clients + Res, MedDetox patients. Process: HIMS verifies identity/requirements, encodes data, and issues Registration No. & CCF No. Access: HIMS personnel and Legal Officers only. Request Protocol: Case Managers, Nurses, and Medical Doctors upon approval of HIMS Head.
+  2. SubCART Monitoring Tool (Reference: Terminologies.docx & ARTA MC 2023-05): CART monitoring tool evaluating service performance of the center, sections, and services via Client Satisfaction Measurement (CSM) across SQD0 (Overall Satisfaction), SQD1 (Responsiveness), SQD2 (Reliability), SQD3 (Access and Facilities), SQD4 (Communication), SQD5 (Cost), SQD6 (Integrity), SQD7 (Assurance), and SQD8 (Outcome) on the 1–5 Likert scale (5 Strongly Agree, 4 Agree, 3 Neither Agree nor Disagree, 2 Disagree, 1 Strongly Disagree), where CSM Rating = (Total clients rated 5 + Total clients rated 4) / Total number of clients in the given period. Scope: All entering clients/patients, sections/services utilized, SQD0–SQD8 ratings, and client concerns. Process: Accomplished CSM form dropped at PACD; PACD Officer encodes into SubCART. Access: PACD Officer, CART members, and Statistician. Request Protocol: All personnel may request their section's CSM rating; CART directly notifies concerned section of logged concerns.
+  3. Form 1 – ER: Nursing tracking tool for admissions, registrations, ER cases, and MedDetox patients. Scope: DDE, OPD, ACP, ABIP, ER clients; Res & MedDetox patients; assessing NOD & Medical Doctor; MedDetox interventions. Process: Post-HIMS registration intake, vital signs, and brief ER interview by NOD & Medical Doctor to admit or defer. Access: Nurses and Statistician. Request Protocol: Medical Doctors as needed.
+  4. Form 2 – KONSULTA: Official PCSU census database. Scope: All PCSU clients and services (PhilHealth Mental Health Package, Dental Package, First Patient Encounter / FPE checkups, follow-up checkups, MedDetox for methamphetamine-related cases), classified by client type (PWUDs vs. Non-PWUDs), affiliation (Government, Private, Individual), and PhilHealth enlistment status (Enlisted in Center, For Transfer, For Enrollment, No PhilHealth). Process: Encoded by PCSU admin staff upon navigation to PCSU. Access: PCSU personnel and Statistician. Request Protocol: Medical Doctors as needed.
+  5. Form 3 – OPD/AP: Weekly reporting and attendance log for OPD, ACP, and ABIP clients. Scope: All services provided during OPD, ACP, or ABIP sessions + client attendance records. Process: Enrolled clients attend scheduled sessions and receive metadata-defined services logged by CMs. Access: All Case Managers (CMs) assigned to OPD, ACP, and ABIP. Request Protocol: Direct patient care personnel, subject to approval of respective Section Head and Statistician.
+  6. Form 4 v2 – Residential (Connected as Form 4 - Residential): Daily service report for the Residential Program. Scope: All daily services provided to residential patients (Location: Male/Female Dormitory; Phase: IPA/Senior Phase; Time of Duty shifts; Date Admitted; Dorm Stay; Expected Graduation Day = Date Admitted + 365; Services A–P). Process: Residential Program CMs encode all services rendered to each patient daily from enrollment through discharge. Access: All Residential Program CMs. Request Protocol: Direct patient care personnel, subject to approval of respective Section Head and Statistician.
+  7. Form 5 – Patient Navigation: Daily log of patients and clients navigated to the center. Scope: All actual TRD patients and clients navigated via phone call, email, text message, or walk-in. Process: At end of shift, NOD logs phone inquiries into Form 5; Statistician consolidates data from Form 1 and Form 3 into Form 5. Access: Patient Navigation personnel, Nurses, and Statistician. Request Protocol: Direct patient care personnel, subject to approval of Patient Navigation Head and Statistician.
+  8. Form 6 – DFW v2: Daily census report for Laboratory Section and Drug-Free Workplace (DFW) initiative. Scope: All clients/patients undergoing drug testing — DFW (agency, association, or private affiliation) vs. Non-DFW (PWUD, employment applicant, or TRC OJT). Process: Accomplished by Laboratory Section staff at end of each workday. Access: Laboratory Section staff and Statistician. Request Protocol: Direct patient care personnel and Billing Section, subject to approval of Patient Navigation Head and Statistician.
+  9. PHU Activities: Public Health Unit (PHU) activities and outreach census dashboard. Scope: Drug prevention campaigns, health promotion advocacy, and technical assistance conducted/endorsed by PHU. Process: Regularly updated by PHU personnel. Access: PHU personnel. Request Protocol: Open to all center personnel upon request.
+  10. Social Classification: Data reconciliation database between Medical Social Welfare Section (MSWS) and Billing and Cash Operations Section (BCOS). Scope: All availed services, client/patient discount tier classifications, and charges covered under MAIFIP funds. Process: Updated by MSWS after social classification; reconciled monthly by MSWS and BCOS. Access: MSWS and BCOS personnel. Request Protocol: MSWS, BCOS, and Section Heads of Accounting, Budget, and Laboratory.
+  11. PWUDs List – Full Name & Birthday (Yakap Checking): Reference database of enrolled PWUDs used by PCSU to verify official center enlistment. Scope: Full names, birthdates, and Yakap enlistment statuses of enrolled clients and patients. Process: Maintained by Statistician; verified by PCSU. Access: Statistician and PCSU personnel. Request Protocol: PCSU, MSWS, BCOS, Accounting Section, and Budget Section.
+  12. CCF Monitoring: Tracking database for program graduates and Client Casefile Folder (CCF) status. Scope: Program graduates, discharge dates, and dates of CCF submission, review, and certification of completeness. Process: Regularly updated by HIMS as casefiles move through review and certification. Access: HIMS personnel. Request Protocol: Case Managers and HIMS personnel.
+  13. Pharmacy Dashboard: Inventory and dispensing database for the Pharmacy Unit under PCSU. Scope: Medicine inventory, drug categories, expiration dates, and dispensing logs. Process: Managed and updated regularly by Pharmacy Unit and PCSU personnel. Access: Pharmacy Unit and PCSU personnel. Request Protocol: BCOS, Accounting Section, and Budget Section.
+  14. Case Managers Decking: Assignment database tracking enrolled clients/patients and their designated Case Managers. Scope: Enrolled clients/patients and assigned Case Manager. Process: Case Management team assigns a designated CM following enrollment and logs it. Access: Case Managers. Request Protocol: Personnel involved in direct patient care.
+D. Quick Reference Acronyms (24 Official Terms):
+  - ABIP = Alcohol Brief Intervention Program | ACP = Aftercare Program | BCOS = Billing and Cash Operations Section | CART = Committee on Anti-Red Tape | CCF = Client Casefile Folder | CM = Case Manager | CSM = Client Satisfaction Measurement | DDE = Drug Dependency Examination | DFW = Drug-Free Workplace | ER = Emergency Room | FPE = First Patient Encounter | HIMS = Health Information Management Section | MAIFIP = Medical Assistance to Indigent and Financially Incapacitated Patients | MedDetox = Medical Detoxification | MSWS = Medical Social Welfare Section | NOD = Nurse-on-Duty | OJT = On-the-Job Trainee | OPD = Outpatient Program | PACD = Public Assistance and Complaints Desk | PCSU = Primary Care Services Unit | PHU = Public Health Unit | PWUD = Person Who Uses Drugs | Res = Residential Program | TRC = Treatment and Rehabilitation Center."""
 
 _ABOUT_KEYWORDS: frozenset[str] = frozenset(
     {
@@ -375,6 +409,46 @@ _ABOUT_KEYWORDS: frozenset[str] = frozenset(
         "dormitory",
         "therapeutic community",
         "modalities",
+        "daily census",
+        "institutional databases",
+        "pwuds dashboard",
+        "subcart",
+        "subcart monitoring",
+        "subchart",
+        "subchart monitoring",
+        "form 1",
+        "form 2",
+        "form 3",
+        "form 4",
+        "form 5",
+        "form 6",
+        "konsulta",
+        "patient navigation",
+        "dfw",
+        "phu",
+        "phu activities",
+        "yakap",
+        "yakap checking",
+        "yakap enlistment",
+        "ccf",
+        "ccf monitoring",
+        "casefile",
+        "pharmacy dashboard",
+        "case managers decking",
+        "decking",
+        "bcos",
+        "msws",
+        "fpe",
+        "first patient encounter",
+        "nod",
+        "nurse-on-duty",
+        "ojt",
+        "pcsu",
+        "pwud",
+        "pwuds",
+        "meddetox",
+        "hims",
+        "request protocol",
     }
 )
 

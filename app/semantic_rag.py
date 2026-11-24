@@ -151,6 +151,20 @@ _CONCEPT_SYNONYM_GROUPS: tuple[tuple[frozenset[str], tuple[str, ...]], ...] = (
         ),
         ("aftercare", "livelihood", "vocational", "reintegration", "outpatient"),
     ),
+    (
+        frozenset(
+            {
+                "subcart", "subchart", "konsulta", "yakap", "ccf", "decking", "pcsu",
+                "bcos", "msws", "fpe", "nod", "ojt", "dfw", "phu", "meddetox",
+                "form1", "form2", "form3", "form4", "form5", "form6",
+                "database", "databases", "navigation", "pharmacy",
+            }
+        ),
+        (
+            "daily", "census", "institutional", "databases", "directory",
+            "workflow", "access", "request", "protocol",
+        ),
+    ),
 )
 
 _EMBED_LOCK = threading.Lock()

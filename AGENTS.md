@@ -50,6 +50,9 @@ All **48 skills** (including `astryx`, `design-taste-frontend`, and the ECC suit
    - Enable reasoning (`thinking_level="medium"` or `"high"`), but filter out all `thought` / `thought_summary` chunks on the backend so only final answer text tokens reach the browser.
 4. **No Hardcoded Secrets**:
    - Load `GEMINI_API_KEY`, `GOOGLE_SHEET_ID`, `GOOGLE_SERVICE_ACCOUNT_JSON`, `JWT_SECRET_KEY`, `ADMIN_EMAIL`, and `ADMIN_PASSWORD` strictly from environment variables.
+5. **Daily Census & 14 Institutional Databases Directory (`data_references/About Daily Census and Other Data Bases.docx`)**:
+   - Always consider the official **Terminology Distinction**: **Patients** strictly refers to individuals availing **Medical Detoxification (MedDetox)** and **Residential Program (Res)** (e.g., `Form 4 v2 – Residential` / `Form 4 - Residential` and `Form 1 – ER` MedDetox cases), whereas **Clients** refers to individuals availing all other TRC services (DDE, OPD, ACP, ABIP, PCSU/KONSULTA, Laboratory/DFW, Patient Navigation).
+   - Always match connected Google Sheets in `app/sheet_analytics.py` (`match_institutional_database`) against the 14 TRC Institutional Databases (`1. PWUDs Dashboard`, `2. SubCART Monitoring Tool`, `3. Form 1 – ER`, `4. Form 2 – KONSULTA`, `5. Form 3 – OPD/AP`, `6. Form 4 v2 – Residential`, `7. Form 5 – Patient Navigation`, `8. Form 6 – DFW v2`, `9. PHU Activities`, `10. Social Classification`, `11. PWUDs List – Full Name & Birthday (Yakap Checking)`, `12. CCF Monitoring`, `13. Pharmacy Dashboard`, `14. Case Managers Decking`), including their workflow connections, data scope, encoding process, access permissions, and request protocols, and exclude unencoded `1899-12-30` / `12/30/1900` template formula drag-down rows from active patient/client counts.
 
 <!-- ASTRYX:START -->
 Astryx v0.7.16 · 174 components

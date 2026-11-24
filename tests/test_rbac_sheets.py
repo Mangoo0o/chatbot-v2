@@ -863,6 +863,203 @@ def test_semantic_vector_rag_manuals_and_sheet_rows(monkeypatch) -> None:
     assert "SecretAdminVIP" not in user_prompt
 
 
+def test_daily_census_directory_knowledge_and_sheet_matching() -> None:
+    """Verifies About Daily Census and Other Data Bases.docx corpus retrieval, 14-database matching, 1899 template row exclusion, and 9M 1D stay parsing."""
+    from app.sheet_analytics import match_institutional_database
+
+    service = SheetService()
+
+    # 1. Knowledge & Corpus Retrieval for About Daily Census and Other Data Bases.docx
+    dir_prompt = service.build_system_instruction(
+        role="admin",
+        query="What is the difference between Clients and Patients in the Daily Census and Institutional Databases Directory, and who has access to PWUDs Dashboard and Form 4 v2 Residential?",
+    )
+    assert "About Daily Census and Other Data Bases.docx" in dir_prompt
+    assert "HIMS personnel and Legal Officers only" in dir_prompt
+    assert "All Residential Program Case Managers (CMs)" in dir_prompt
+    assert "medical detoxification and residential program" in dir_prompt.lower()
+
+    # 2. Direct matcher across multiple TRC databases
+    m_form4 = match_institutional_database(
+        "Form 4 - Residential",
+        "Form_4_Residential",
+        ("Description Date Rendered", "Tracked link - Link to share Name", "Dorm Stay", "Expected Graduation Day"),
+    )
+    assert m_form4 is not None
+    assert m_form4.db_number == 6
+    assert m_form4.canonical_name == "Form 4 v2 – Residential"
+
+    m_konsulta = match_institutional_database(
+        "Form 2 - KONSULTA",
+        "Form_2_KONSULTA",
+        ("Date", "Client Name", "First Patient Encounter"),
+    )
+    assert m_konsulta is not None
+    assert m_konsulta.db_number == 4
+
+    # 3. Sheet analytics with 9M 1D Dorm Stay, multi-line Services (A) Medical header, and unencoded 1899 formula template rows
+    service.set_cached_workbooks(
+        [
+            {
+                "mentionKey": "Form_4_Residential",
+                "workbookTitle": "Form 4 - Residential",
+                "tabsSummary": "Sheet1",
+                "tabNames": ["Sheet1"],
+                "rowCount": 3,
+                "headers": [
+                    "Description Date Rendered (for daily census)",
+                    "Your link Time of Duty",
+                    "Tracked link - Link to share Name",
+                    "Number of click SEX",
+                    "Date Admitted",
+                    "Dorm Stay\n(DO NOT ENCODE HERE)",
+                    "Expected Graduation Day",
+                    "Location",
+                    "Phase",
+                    "Services\n(Input the number) (A) Medical",
+                    "Date Rendered month",
+                    "day",
+                    "year",
+                ],
+                "rows": [
+                    {
+                        "Description Date Rendered (for daily census)": "02/24/2026",
+                        "Your link Time of Duty": "7:00 AM - 7:00 PM",
+                        "Tracked link - Link to share Name": "Subala, Lucky Joseph Hernandez",
+                        "Number of click SEX": "Male",
+                        "Date Admitted": "02/23/2026",
+                        "Dorm Stay\n(DO NOT ENCODE HERE)": "9M 1D",
+                        "Expected Graduation Day": "2/23/2027",
+                        "Location": "Male Dormitory",
+                        "Phase": "IPA",
+                        "Services\n(Input the number) (A) Medical": "1",
+                        "Date Rendered month": "2",
+                        "day": "24",
+                        "year": "2026",
+                    },
+                    {
+                        "Description Date Rendered (for daily census)": "05/01/25",
+                        "Your link Time of Duty": "7:00 PM - 7:00 AM",
+                        "Tracked link - Link to share Name": "Macmac, Cynthia Sharp",
+                        "Number of click SEX": "Female",
+                        "Date Admitted": "04/28/2025",
+                        "Dorm Stay\n(DO NOT ENCODE HERE)": "13",
+                        "Expected Graduation Day": "4/28/2026",
+                        "Location": "Female Dormitory",
+                        "Phase": "Senior Phase",
+                        "Services\n(Input the number) (A) Medical": "1",
+                        "Date Rendered month": "5",
+                        "day": "1",
+                        "year": "2025",
+                    },
+                    {
+                        "Description Date Rendered (for daily census)": "",
+                        "Your link Time of Duty": "",
+                        "Tracked link - Link to share Name": "",
+                        "Number of click SEX": "",
+                        "Date Admitted": "",
+                        "Dorm Stay\n(DO NOT ENCODE HERE)": "1522M 25D",
+                        "Expected Graduation Day": "12/30/1900",
+                        "Location": "Male Dormitory",
+                        "Phase": "Senior Phase",
+                        "Services\n(Input the number) (A) Medical": "",
+                        "Date Rendered month": "12",
+                        "day": "30",
+                        "year": "1899",
+                    },
+                ],
+                "sharedUrl": "https://docs.google.com/spreadsheets/d/1nxTtHFN-HQNPKfoyRwV18DCrYolecgj8J4whbLnPIvk/edit",
+                "spreadsheetId": "1nxTtHFN-HQNPKfoyRwV18DCrYolecgj8J4whbLnPIvk",
+                "connectionState": "Connected",
+                "accessScope": "admin",
+                "lastSyncedAt": "20:30",
+            }
+        ]
+    )
+    sheet_prompt = service.build_system_instruction(
+        role="admin",
+        query="Summarize @Form_4_Residential patients and services",
+    )
+    assert "2 Active Data Rows (1 unencoded template/formula row(s) excluded from sums)" in sheet_prompt
+    assert "Official Directory Match: Database #6 — Form 4 v2 – Residential" in sheet_prompt
+    assert "max_stay=9M 1D" in sheet_prompt
+    assert "Services (A) Medical" in sheet_prompt
+    assert "Location by Sex:" in sheet_prompt
+    assert "Phase by Sex:" in sheet_prompt
+
+    # 4. SubCART Monitoring Tool & Terminologies.docx (SQD0-SQD8 Definitions, 1-5 Likert Scale, CSM Rating Formula & Per-Section CSM Rating)
+    service.set_cached_workbooks(
+        [
+            {
+                "mentionKey": "SubCART_Monitoring",
+                "workbookTitle": "SubCART Monitoring Tool",
+                "tabsSummary": "CSM_2026",
+                "tabNames": ["CSM_2026"],
+                "rowCount": 4,
+                "headers": [
+                    "Date",
+                    "Client Name",
+                    "Section",
+                    "SQD0",
+                    "SQD1 Responsiveness",
+                    "SQD2 Reliability",
+                ],
+                "rows": [
+                    {
+                        "Date": "03/01/2026",
+                        "Client Name": "Client A",
+                        "Section": "PCSU",
+                        "SQD0": "5 - Strongly Agree",
+                        "SQD1 Responsiveness": "5",
+                        "SQD2 Reliability": "4",
+                    },
+                    {
+                        "Date": "03/02/2026",
+                        "Client Name": "Client B",
+                        "Section": "PCSU",
+                        "SQD0": "4 - Agree",
+                        "SQD1 Responsiveness": "4",
+                        "SQD2 Reliability": "4",
+                    },
+                    {
+                        "Date": "03/03/2026",
+                        "Client Name": "Client C",
+                        "Section": "Laboratory",
+                        "SQD0": "5",
+                        "SQD1 Responsiveness": "5",
+                        "SQD2 Reliability": "3 - Neither Agree nor Disagree",
+                    },
+                    {
+                        "Date": "03/04/2026",
+                        "Client Name": "Client D",
+                        "Section": "Laboratory",
+                        "SQD0": "2 - Disagree",
+                        "SQD1 Responsiveness": "4",
+                        "SQD2 Reliability": "1 - Strongly Disagree",
+                    },
+                ],
+                "sharedUrl": "https://docs.google.com/spreadsheets/d/1subCartSheetId000000000000000001/edit",
+                "spreadsheetId": "1subCartSheetId000000000000000001",
+                "connectionState": "Connected",
+                "accessScope": "admin",
+                "lastSyncedAt": "20:50",
+            }
+        ]
+    )
+    subcart_prompt = service.build_system_instruction(
+        role="admin",
+        query="Compute the CSM Rating and section ratings from @SubCART_Monitoring",
+    )
+    assert "Official Directory Match: Database #2 — SubCART Monitoring Tool" in subcart_prompt
+    assert "[SubCART Monitoring Sheet Reference Terminologies & CSM Rating Rule (Terminologies.docx)]:" in subcart_prompt
+    assert "SQD1 Responsiveness: the willingness to help, assist, and provide prompt service to citizens/ clients." in subcart_prompt
+    assert "SQD0 Overall Satisfaction: CSM Rating=75.0% (Fair) [3/4 clients rated 5 or 4]" in subcart_prompt
+    assert "SQD1 Responsiveness: CSM Rating=100.0% (Outstanding) [4/4 clients rated 5 or 4]" in subcart_prompt
+    assert "SQD2 Reliability: CSM Rating=50.0% (Poor) [2/4 clients rated 5 or 4]" in subcart_prompt
+    assert "Overall Composite CSM Rating (SQD1–SQD8): 75.0% (Fair) [6/8 responses rated 5 or 4]" in subcart_prompt
+    assert "CSM Rating by Section: PCSU: 100.0% (Outstanding, 4/4 rated 5 or 4 across 2 clients) | Laboratory: 50.0% (Poor, 2/4 rated 5 or 4 across 2 clients)" in subcart_prompt
+
+
 
 
 
