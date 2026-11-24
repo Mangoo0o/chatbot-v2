@@ -15,8 +15,10 @@ from google.genai import types
 
 from app.config import settings
 from app.sheet_analytics import (
-    build_comprehensive_sheet_analytics,
+    WorkbookSchema,
     compact_header_label,
+    is_summary_total_row,
+    is_unencoded_template_row,
 )
 from app.sheets_service import sheet_service
 
@@ -28,6 +30,8 @@ ALLOWED_GEMINI_MODELS = frozenset(
         "gemini-4-neon",
         "gemini-3.8-flash",
         "gemini-3.8-pro",
+        "gemini-3.6-flash",
+        "gemini-3.5-flash",
         "gemini-3.5-flash-lite",
         "gemini-4-argon",
     }
@@ -36,6 +40,8 @@ ALLOWED_THINKING_LEVELS = frozenset({"low", "medium", "high"})
 FALLBACK_OVERLOAD_MODEL = "gemini-3.5-flash-lite"
 FAILOVER_MODEL_CHAIN = (
     "gemini-3.5-flash-lite",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash",
     "gemini-3.8-flash",
     "gemini-4-hydrogen",
 )
@@ -176,12 +182,23 @@ def _build_local_sheet_answer(
     prompt: str,
     role: str,
     context_tabs: list[str] | None = None,
+    recent_history: tuple[tuple[str, str], ...] = (),
 ) -> str:
-    """Synthesizes a response directly from RBAC-filtered Google Sheet rows when offline."""
+    """Synthesizes a concise, clean response from RBAC-filtered Google Sheet rows when offline (never dumping raw prompt analytics)."""
     workbooks = sheet_service.get_workbooks_for_role(role=role)
+    prior_user_turns = [
+        text for sender, text in recent_history if sender == "user" and text.strip()
+    ]
+    history_text = " ".join(prior_user_turns[-2:]) if prior_user_turns else ""
+
     inline_mentions = [
         m.lower() for m in re.findall(r"@([a-zA-Z0-9_-]+)", prompt or "")
     ]
+    if not inline_mentions and not context_tabs and history_text:
+        inline_mentions = [
+            m.lower() for m in re.findall(r"@([a-zA-Z0-9_-]+)", history_text)
+        ]
+
     requested_targets = {t.lower() for t in (context_tabs or [])} | set(
         inline_mentions
     )
@@ -201,10 +218,16 @@ def _build_local_sheet_answer(
             "Open **Connect Google Sheets** to paste a shared Google Sheet link (`https://docs.google.com/spreadsheets/d/...`)."
         )
 
-    cleaned_query = re.sub(r"@[a-zA-Z0-9_-]+", "", prompt).strip().lower()
+    effective_query = (
+        f"{prompt} {history_text}".strip()
+        if len((prompt or "").split()) <= 4 and history_text
+        else (prompt or "")
+    )
+    cleaned_query = re.sub(r"@[a-zA-Z0-9_-]+", "", effective_query).strip().lower()
     stopwords = {
         "the", "and", "for", "from", "with", "what", "who", "how", "many",
-        "show", "list", "all", "are", "in", "of", "to", "is", "on", "sheet", "tab",
+        "show", "list", "all", "are", "in", "of", "to", "is", "on", "sheet",
+        "tab", "explain", "continue", "more", "about", "please", "give",
     }
     terms = [
         t for t in re.split(r"[^a-z0-9]+", cleaned_query)
@@ -217,11 +240,16 @@ def _build_local_sheet_answer(
     for wb in workbooks:
         wb_title = wb.get("workbookTitle", "Workbook")
         mention = wb.get("mentionKey", "Sheet")
-        rows = wb.get("rows", [])
         headers = wb.get("headers", [])
-        summary_lines.append(
-            f"- **{wb_title}** (`@{mention}`) — {len(rows)} row(s), {len(headers)} column(s) (`{wb.get('tabsSummary', 'Primary Tab')}`)"
-        )
+        schema = WorkbookSchema.from_headers(headers)
+        raw_rows = wb.get("rows", [])
+        rows = [
+            r
+            for r in raw_rows
+            if not is_summary_total_row(r, schema.headers)
+            and not is_unencoded_template_row(r, schema)
+        ]
+        wb_matches = 0
         for idx, row in enumerate(rows):
             haystack = " ".join(
                 f"{k} {v}".lower() for k, v in row.items() if str(v).strip()
@@ -231,28 +259,35 @@ def _build_local_sheet_answer(
                 if terms
                 else (1 if idx < 5 else 0)
             )
-            if score > 0 and len(matched_entries) < 8:
-                pairs = [
-                    f"**{compact_header_label(k, 28)}**: {v}"
-                    for k, v in list(row.items())[:8]
-                    if str(v).strip()
-                ]
-                matched_entries.append(
-                    f"1. `{wb_title}` (Row {idx + 1}): " + " · ".join(pairs)
-                )
+            if score > 0:
+                wb_matches += 1
+                if len(matched_entries) < 8:
+                    pairs = [
+                        f"**{compact_header_label(k, 28)}**: {v}"
+                        for k, v in list(row.items())[:8]
+                        if str(v).strip()
+                    ]
+                    matched_entries.append(
+                        f"- **{wb_title}** (Row {idx + 1}): " + " · ".join(pairs)
+                    )
+        if not terms or wb_matches > 0 or len(workbooks) == 1:
+            summary_lines.append(
+                f"- **{wb_title}** (`@{mention}`) — {len(rows)} active row(s), {len(headers)} column(s) (`{wb.get('tabsSummary', 'Primary Tab')}`)"
+            )
 
-    response_parts = [
-        f"### Live Google Sheet Analysis (`{role.upper()}` scope)",
-        "Connected workbooks in scope:",
-        *summary_lines,
-        *build_comprehensive_sheet_analytics(workbooks, prompt),
-    ]
+    response_parts: list[str] = []
     if matched_entries:
-        response_parts.append("\n**Matching Live Records:**")
+        response_parts.append("**Matching Records:**")
         response_parts.extend(matched_entries)
+    elif summary_lines:
+        response_parts.append("**Workbook Summary:**")
+        response_parts.extend(summary_lines[:5])
+        response_parts.append(
+            "\nNo exact row match found for those terms. Try specifying a name, column value, or `@Workbook` mention."
+        )
     else:
         response_parts.append(
-            "\nNo exact keyword match found for your query terms. Try referencing a specific column value or `@Workbook` token."
+            "No matching records found in the connected sheets. Try referencing a specific name or `@Workbook` token."
         )
     return "\n".join(response_parts)
 
@@ -500,9 +535,11 @@ def _run_gemini_with_failover(
         if fallback_candidate not in raw_chain:
             raw_chain.append(fallback_candidate)
 
-    # Prefer models not currently in cooldown, but always keep at least the chain available
+    # Prefer models not currently in cooldown, but always keep FALLBACK_OVERLOAD_MODEL available
     active_chain = [m for m in raw_chain if not _is_model_in_cooldown(m)]
-    candidates = active_chain if active_chain else raw_chain[:2]
+    candidates = list(active_chain if active_chain else raw_chain[:2])
+    if FALLBACK_OVERLOAD_MODEL not in candidates:
+        candidates.insert(0, FALLBACK_OVERLOAD_MODEL)
 
     last_exc: Exception | None = None
     for idx, candidate_model in enumerate(candidates):
@@ -612,6 +649,7 @@ def generate_chat_sse_stream(
                     prompt=resolved.prompt,
                     role=resolved.role,
                     context_tabs=resolved.context_tabs,
+                    recent_history=resolved.recent_history,
                 )
                 accumulated_text.append(fallback_text)
                 yield format_sse_event(
@@ -626,6 +664,7 @@ def generate_chat_sse_stream(
             prompt=resolved.prompt,
             role=resolved.role,
             context_tabs=resolved.context_tabs,
+            recent_history=resolved.recent_history,
         )
         accumulated_text.append(fallback_text)
         yield format_sse_event({"type": "text", "content": fallback_text})

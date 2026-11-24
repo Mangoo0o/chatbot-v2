@@ -1059,6 +1059,20 @@ def test_daily_census_directory_knowledge_and_sheet_matching() -> None:
     assert "Overall Composite CSM Rating (SQD1–SQD8): 75.0% (Fair) [6/8 responses rated 5 or 4]" in subcart_prompt
     assert "CSM Rating by Section: PCSU: 100.0% (Outstanding, 4/4 rated 5 or 4 across 2 clients) | Laboratory: 50.0% (Poor, 2/4 rated 5 or 4 across 2 clients)" in subcart_prompt
 
+    # 5. Local fallback answer never leaks raw [DETERMINISTIC PYTHON FULL-SHEET ANALYTICS] prompt block and carries over @Workbook on 'continue'
+    from app.gemini_service import _build_local_sheet_answer
+    from app.sheets_service import sheet_service as global_sheet_service
+
+    global_sheet_service.set_cached_workbooks(service.get_cached_workbooks())
+    local_ans = _build_local_sheet_answer(
+        prompt="continue",
+        role="admin",
+        recent_history=(("user", "explain Client A in @SubCART_Monitoring"),),
+    )
+    assert "[DETERMINISTIC PYTHON FULL-SHEET ANALYTICS" not in local_ans
+    assert "CRITICAL RULE:" not in local_ans
+    assert "Client A" in local_ans
+
 
 
 

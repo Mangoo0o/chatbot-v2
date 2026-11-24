@@ -133,6 +133,7 @@ _FOLLOWUP_INTENT_RE = re.compile(
     + "|".join(
         re.escape(kw)
         for kw in (
+            "continue", "go on", "more", "elaborate", "next", "details",
             "make it", "only for", "what about", "how about", "break it down",
             "break that down", "separate", "turn that", "turn it", "same",
             "those", "them", "2024", "2025", "2026", "q1", "q2", "q3", "q4",
@@ -933,6 +934,42 @@ class SheetService:
             ]
             if matched_workbooks or context_tabs:
                 safe_workbooks = matched_workbooks
+        elif len(safe_workbooks) > 1 and query:
+            # When multiple sheets are connected and no @mention was used, scope to workbooks matching the query terms
+            q_low = query.lower()
+            title_matched = [
+                wb
+                for wb in safe_workbooks
+                if (
+                    wb.get("workbookTitle", "")
+                    and wb.get("workbookTitle", "").lower() in q_low
+                )
+                or (
+                    wb.get("mentionKey", "")
+                    and wb.get("mentionKey", "").lower().replace("_", " ") in q_low
+                )
+            ]
+            if title_matched:
+                safe_workbooks = title_matched
+            else:
+                q_terms = [t for t in self._extract_query_terms(query) if len(t) >= 4]
+                if q_terms:
+                    content_matched = [
+                        wb
+                        for wb in safe_workbooks
+                        if any(
+                            term
+                            in " ".join(
+                                str(v).lower()
+                                for r in wb.get("rows", [])
+                                for v in r.values()
+                                if v
+                            )
+                            for term in q_terms
+                        )
+                    ]
+                    if 1 <= len(content_matched) < len(safe_workbooks):
+                        safe_workbooks = content_matched
 
         sheet_related = self._is_sheet_related_query(
             query=query,
