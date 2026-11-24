@@ -26,6 +26,11 @@ from app.hamaka_knowledge import (
     is_about_hamaka_query,
     retrieve_reference_context,
 )
+from app.semantic_rag import (
+    char_trigram_vector,
+    score_sheet_row_semantically,
+    tokenize_with_concepts,
+)
 from app.sheet_analytics import (
     WorkbookSchema,
     build_chart_candidates_context,
@@ -803,14 +808,25 @@ class SheetService:
         if not terms and not (time_filter.is_active and date_cols):
             return [(idx + 1, row) for idx, row in enumerate(rows[:5])]
 
-        scored: list[tuple[int, int, dict[str, str]]] = []
+        expanded_concepts = frozenset(
+            t
+            for t in tokenize_with_concepts(query)
+            if not t.startswith("concept:") and "_" not in t and t not in terms
+        )
+        term_trigrams: tuple[tuple[str, dict[str, float]], ...] = tuple(
+            (t, char_trigram_vector(t)) for t in terms if len(t) >= 4
+        )
+
+        scored: list[tuple[float, int, dict[str, str]]] = []
         for idx, row in enumerate(rows):
-            haystack = " ".join(
-                str(v).lower() for v in row.values() if str(v).strip()
+            score = score_sheet_row_semantically(
+                row=row,
+                query_terms=terms,
+                expanded_query_tokens=expanded_concepts,
+                query_term_trigrams=term_trigrams,
             )
-            score = sum(1 for term in terms if term in haystack)
             if date_cols and row_matches_time_filter(row, date_cols, time_filter):
-                score += 3
+                score += 3.0
             if score > 0:
                 scored.append((score, idx, row))
 

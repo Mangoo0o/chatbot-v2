@@ -9,6 +9,11 @@ from pathlib import Path
 import re
 import threading
 
+from app.semantic_rag import (
+    has_semantic_domain_intent,
+    rank_corpus_sections_semantically,
+)
+
 logger = logging.getLogger(__name__)
 
 
@@ -432,6 +437,21 @@ _STOPWORDS: frozenset[str] = frozenset(
         "where",
         "which",
         "why",
+        "ang",
+        "mga",
+        "para",
+        "sa",
+        "ng",
+        "na",
+        "ni",
+        "kay",
+        "po",
+        "ba",
+        "pa",
+        "ko",
+        "mo",
+        "ito",
+        "mula",
     }
 )
 
@@ -480,7 +500,7 @@ def is_about_hamaka_query(query: str) -> bool:
     cleaned = query.strip()
     if not cleaned:
         return False
-    return bool(_ABOUT_PATTERN.search(cleaned))
+    return bool(_ABOUT_PATTERN.search(cleaned)) or has_semantic_domain_intent(cleaned)
 
 
 def _score_corpus_section(sec: CorpusSection, tokens: list[str]) -> int:
@@ -510,7 +530,7 @@ def retrieve_reference_context(
     max_sections: int = 3,
     max_chars_per_section: int = 5500,
 ) -> str:
-    """Retrieves highest-scoring full-text sections from reference_corpus.json."""
+    """Retrieves highest-scoring full-text sections from reference_corpus.json using Hybrid Semantic Vector RAG."""
     tokens = [
         t
         for t in re.split(r"[^a-z0-9_-]+", query.strip().lower())
@@ -519,14 +539,15 @@ def retrieve_reference_context(
     if not tokens:
         return ""
     corpus = _load_reference_corpus()
-    scored = [
-        (score, idx, sec)
-        for idx, sec in enumerate(corpus)
-        if (score := _score_corpus_section(sec, tokens)) >= 8
-    ]
+    lexical_scores = [_score_corpus_section(sec, tokens) for sec in corpus]
+    scored = rank_corpus_sections_semantically(
+        query=query,
+        corpus=corpus,
+        lexical_scores=lexical_scores,
+        min_combined_score=8.0,
+    )
     if not scored:
         return ""
-    scored.sort(key=lambda item: (-item[0], item[1]))
     blocks = [
         "[DETAILED EXCERPTS FROM OFFICIAL DOH-TRCLU REFERENCE DOCUMENTS (data_references/)]:"
     ]

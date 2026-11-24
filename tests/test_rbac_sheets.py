@@ -771,6 +771,98 @@ def test_category_sex_crosstab_month_range_and_exact_date_filters() -> None:
     assert "Filtered (Year=2025, Months=04,05 via 'Date Rendered'): 2 of 3 rows" in prompt
 
 
+def test_semantic_vector_rag_manuals_and_sheet_rows(monkeypatch) -> None:
+    """Verifies Hybrid Semantic Vector RAG across DOH-TRCLU manuals and RBAC-filtered Google Sheet rows."""
+    from types import SimpleNamespace
+    import app.hamaka_knowledge as hk
+    import app.semantic_rag as srag
+
+    # 1. Conceptual / paraphrased & Tagalog queries retrieve the right DOH-TRCLU manual sections
+    dorm_ctx = hk.retrieve_reference_context(
+        "what happens when a resident breaks house rules in the sleeping quarters?"
+    )
+    assert "Dormitory Management Procedure" in dorm_ctx
+    assert "Manual Book II version1-Final.pdf" in dorm_ctx
+
+    proc_ctx = hk.retrieve_reference_context(
+        "paano bumili ng equipment o mag-bid mula sa supplier?"
+    )
+    assert "Procurement Control Procedure" in proc_ctx
+
+    amb_ctx = hk.retrieve_reference_context(
+        "magkano bayad magpa-hatid sa ambulansya"
+    )
+    assert "UPDATED-PRICELIST-2026-2-NEW.pdf" in amb_ctx
+    assert "800.00" in amb_ctx
+
+    # 2. Optional dense Gemini embedding fusion (gemini-embedding-001) with cosine similarity
+    assert srag.cosine_similarity((1.0, 0.0), (1.0, 0.0)) == 1.0
+    assert srag.cosine_similarity((0.0, 0.0), (1.0, 0.0)) == 0.0
+    assert srag.cosine_similarity((), ()) == 0.0
+    assert srag.sparse_cosine_similarity({}, {"a": 1.0}) == 0.0
+    assert srag.char_trigram_similarity("Ambrocio", "Ambroscio") > 0.5
+    assert srag.char_trigram_similarity("", "") == 0.0
+    assert srag.get_query_dense_embedding("") == ()
+
+    fake_emb = SimpleNamespace(values=[0.5, 0.5, 0.5, 0.5])
+    fake_resp = SimpleNamespace(embeddings=[fake_emb])
+    fake_client = SimpleNamespace(
+        models=SimpleNamespace(embed_content=lambda **_kw: fake_resp)
+    )
+    srag.clear_semantic_caches()
+    monkeypatch.setattr(srag, "_get_genai_client", lambda: fake_client)
+    dense_vec = srag.get_query_dense_embedding("dormitory rules")
+    assert len(dense_vec) == 4
+    # Second call hits the in-memory dense embedding cache
+    assert srag.get_query_dense_embedding("dormitory rules") == dense_vec
+
+    # 3. Typo-tolerant & semantic vector row retrieval in Google Sheets with strict RBAC zero-leakage
+    rows = [
+        {
+            "No.": str(i),
+            "Client": "Ambrocio, Geryme" if i == 420 else f"Resident_{i}",
+            "Intervention": "Moral & Spiritual Counseling" if i == 420 else "Routine Check",
+            "Access Role": "user",
+        }
+        for i in range(1, 501)
+    ]
+    rows.append(
+        {
+            "No.": "501",
+            "Client": "Ambrocio, SecretAdminVIP",
+            "Intervention": "CONFIDENTIAL_EXECUTIVE_DOSSIER",
+            "Access Role": "admin",
+        }
+    )
+    service = SheetService()
+    service.set_cached_workbooks(
+        [
+            {
+                "mentionKey": "Registry",
+                "workbookTitle": "Registry",
+                "tabsSummary": "Sheet1",
+                "tabNames": ["Sheet1"],
+                "rowCount": len(rows),
+                "headers": ["No.", "Client", "Intervention", "Access Role"],
+                "rows": rows,
+                "sharedUrl": "https://docs.google.com/spreadsheets/d/1testClinicalSheetId_0000000000000000000001/edit",
+                "spreadsheetId": "1testClinicalSheetId_0000000000000000000001",
+                "connectionState": "Connected",
+                "accessScope": "user",
+                "lastSyncedAt": "20:00",
+            }
+        ]
+    )
+    # Misspelled name "Ambroscio Gerym" + conceptual term "religious pastoral guidance"
+    user_prompt = service.build_system_instruction(
+        role="user",
+        query="Show record for Ambroscio Gerym receiving religious pastoral guidance in @Registry",
+    )
+    assert "Ambrocio, Geryme" in user_prompt
+    assert "CONFIDENTIAL_EXECUTIVE_DOSSIER" not in user_prompt
+    assert "SecretAdminVIP" not in user_prompt
+
+
 
 
 
