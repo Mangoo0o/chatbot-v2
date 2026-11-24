@@ -13,10 +13,11 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from app.auth import seed_initial_admin
+from app.auth import get_effective_role, seed_initial_admin
 from app.config import settings
-from app.database import Base, get_db
+from app.database import Base, ensure_schema_migrations, get_db
 from app.main import app
+from app.models import Conversation, Message, User
 from app.sheets_service import sheet_service
 
 TEST_ENGINE = create_engine(
@@ -44,6 +45,7 @@ def _make_client() -> Iterator[TestClient]:
     reset_auth_rate_limits()
     Base.metadata.drop_all(bind=TEST_ENGINE)
     Base.metadata.create_all(bind=TEST_ENGINE)
+    ensure_schema_migrations(TEST_ENGINE)
     sheet_service.set_cached_workbooks([])
     app.dependency_overrides[get_db] = _override_get_db
     try:
@@ -137,8 +139,29 @@ def test_signup_login_and_admin_role_management() -> None:
         admin_headers = _login_admin(client)
         users_res = client.get("/api/admin/users", headers=admin_headers)
         assert users_res.status_code == 200
-        assert len(users_res.json()["users"]) >= 2
+        users_list = users_res.json()["users"]
+        assert len(users_list) >= 2
+        # Ephemeral guest accounts are excluded by default
+        assert all("@guest." not in u["email"] for u in users_list)
+        # Newly signed-up user starts as pending approval at Level 1
+        clinician_entry = next(
+            u for u in users_list if u["id"] == user_Id
+        )
+        assert clinician_entry["approval_status"] == "pending"
+        assert clinician_entry["user_level"] == 1
 
+        # Accept user and assign Level 2 (staff)
+        staff_res = client.patch(
+            f"/api/admin/users/{user_Id}/role",
+            json={"role": "staff", "approval_status": "approved"},
+            headers=admin_headers,
+        )
+        assert staff_res.status_code == 200
+        assert staff_res.json()["role"] == "staff"
+        assert staff_res.json()["user_level"] == 2
+        assert staff_res.json()["approval_status"] == "approved"
+
+        # Promote to Level 3 (admin)
         promote_res = client.patch(
             f"/api/admin/users/{user_Id}/role",
             json={"role": "admin"},
@@ -146,6 +169,91 @@ def test_signup_login_and_admin_role_management() -> None:
         )
         assert promote_res.status_code == 200
         assert promote_res.json()["role"] == "admin"
+        assert promote_res.json()["user_level"] == 3
+
+        # Unapproving an admin immediately revokes admin privileges (get_effective_role -> 'user')
+        unapprove_res = client.patch(
+            f"/api/admin/users/{user_Id}/role",
+            json={"approval_status": "pending"},
+            headers=admin_headers,
+        )
+        assert unapprove_res.status_code == 200
+        assert unapprove_res.json()["approval_status"] == "pending"
+        unapproved_admin_access = client.get(
+            "/api/admin/users", headers=user_headers
+        )
+        assert unapproved_admin_access.status_code == 403
+        me_unapproved = client.get("/api/auth/me", headers=user_headers)
+        assert me_unapproved.status_code == 200
+        assert me_unapproved.json()["role"] == "user"
+        assert me_unapproved.json()["approval_status"] == "pending"
+
+        # Guest sessions cannot be modified or promoted
+        guest_id = guest_data1["user"]["id"]
+        guest_promote = client.patch(
+            f"/api/admin/users/{guest_id}/role",
+            json={"role": "admin"},
+            headers=admin_headers,
+        )
+        assert guest_promote.status_code == 400
+
+        # Primary system admin cannot be deleted or demoted even by another approved admin
+        reapprove_res = client.patch(
+            f"/api/admin/users/{user_Id}/role",
+            json={"role": "admin", "approval_status": "approved"},
+            headers=admin_headers,
+        )
+        assert reapprove_res.status_code == 200
+        primary_admin_id = next(
+            u["id"]
+            for u in users_list
+            if u["email"].lower() == settings.admin_email.lower()
+        )
+        demote_primary = client.patch(
+            f"/api/admin/users/{primary_admin_id}/role",
+            json={"role": "user"},
+            headers=user_headers,
+        )
+        assert demote_primary.status_code == 400
+        delete_primary = client.delete(
+            f"/api/admin/users/{primary_admin_id}",
+            headers=user_headers,
+        )
+        assert delete_primary.status_code == 400
+
+        # Seed a conversation + message owned by clinician to verify FK-safe cascade delete
+        with TestingSessionLocal() as db:
+            conv = Conversation(
+                id="conv-fk-test-1",
+                user_id=user_Id,
+                title="FK Cascade Test",
+            )
+            db.add(conv)
+            db.flush()
+            db.add(
+                Message(
+                    conversation_id=conv.id,
+                    sender="user",
+                    text="Hello HAMAKA",
+                    role_at_turn="user",
+                )
+            )
+            db.commit()
+
+        # Delete user account (cascades owned conversations & messages cleanly)
+        delete_res = client.delete(
+            f"/api/admin/users/{user_Id}",
+            headers=admin_headers,
+        )
+        assert delete_res.status_code == 200
+        assert delete_res.json()["deleted_id"] == user_Id
+        with TestingSessionLocal() as db:
+            assert (
+                db.query(Conversation)
+                .filter(Conversation.user_id == user_Id)
+                .count()
+                == 0
+            )
 
         logout_res = client.post("/api/auth/logout")
         assert logout_res.status_code == 200

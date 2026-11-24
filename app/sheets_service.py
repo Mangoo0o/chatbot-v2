@@ -149,6 +149,14 @@ def _extract_row_access_role(row: dict[str, Any]) -> str:
     return ""
 
 
+_LEVEL_1_ALLOWED_ROW_ROLES = frozenset(
+    {"", "user", "public", "all", "standard", "level_1", "lvl_1"}
+)
+_LEVEL_2_ALLOWED_ROW_ROLES = _LEVEL_1_ALLOWED_ROW_ROLES | frozenset(
+    {"staff", "clinician", "clinical", "level_2", "lvl_2"}
+)
+
+
 def filter_records_for_role(
     workbooks: list[dict[str, Any]],
     role: str,
@@ -158,10 +166,16 @@ def filter_records_for_role(
     if normalized_role == "admin":
         return copy.deepcopy(workbooks)
 
+    allowed_row_roles = (
+        _LEVEL_2_ALLOWED_ROW_ROLES
+        if normalized_role == "staff"
+        else _LEVEL_1_ALLOWED_ROW_ROLES
+    )
+
     filtered_workbooks: list[dict[str, Any]] = []
     for wb in workbooks:
         scope = _normalize_col_key(str(wb.get("accessScope", "user") or "user"))
-        if scope != "user":
+        if normalized_role != "staff" and scope != "user":
             continue
 
         wb_title = str(wb.get("workbookTitle", ""))
@@ -180,7 +194,7 @@ def filter_records_for_role(
                 continue
 
             row_role = _extract_row_access_role(row)
-            if row_role not in {"", "user", "public", "all", "standard"}:
+            if row_role not in allowed_row_roles:
                 continue
 
             clean_row: dict[str, str] = {}

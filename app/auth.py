@@ -109,11 +109,22 @@ def get_current_user(
     return user
 
 
+def get_effective_role(user: User) -> str:
+    """Returns the user's effective RBAC role, downgrading unapproved accounts to 'user'."""
+    approval = (
+        getattr(user, "approval_status", "approved") or "approved"
+    ).strip().lower()
+    if approval != "approved":
+        return "user"
+    raw_role = (user.role or "user").strip().lower()
+    return raw_role if raw_role in {"admin", "staff", "user"} else "user"
+
+
 def require_admin(
     current_user: User = Depends(get_current_user),
 ) -> User:
-    """Requires an authenticated User with role == 'admin'."""
-    if current_user.role != "admin":
+    """Requires an authenticated, approved User with effective role == 'admin'."""
+    if get_effective_role(current_user) != "admin":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Admin privileges required.",
@@ -135,6 +146,9 @@ def seed_initial_admin(db: Session) -> User | None:
         if existing.role != "admin":
             existing.role = "admin"
             updated = True
+        if getattr(existing, "approval_status", "approved") != "approved":
+            existing.approval_status = "approved"
+            updated = True
         if not verify_password(settings.admin_password, existing.password_hash):
             existing.password_hash = hash_password(settings.admin_password)
             updated = True
@@ -147,6 +161,7 @@ def seed_initial_admin(db: Session) -> User | None:
         email=settings.admin_email.lower(),
         password_hash=hash_password(settings.admin_password),
         role="admin",
+        approval_status="approved",
     )
     db.add(admin_user)
     db.commit()

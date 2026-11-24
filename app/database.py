@@ -3,29 +3,95 @@
 from __future__ import annotations
 
 from collections.abc import Generator
+import logging
+from typing import Any
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event, inspect, text
+from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from app.config import settings
 
-connect_args = (
-    {"check_same_thread": False}
-    if settings.database_url.startswith("sqlite")
-    else {}
+logger = logging.getLogger(__name__)
+
+_IS_SQLITE = settings.database_url.startswith("sqlite")
+
+connect_args: dict[str, Any] = (
+    {"check_same_thread": False, "timeout": 30} if _IS_SQLITE else {}
 )
 
-engine = create_engine(
-    settings.database_url,
-    connect_args=connect_args,
-    pool_pre_ping=True,
-)
+engine_kwargs: dict[str, Any] = {
+    "connect_args": connect_args,
+    "pool_pre_ping": True,
+}
+if not _IS_SQLITE:
+    engine_kwargs.update(
+        {
+            "pool_size": 10,
+            "max_overflow": 20,
+            "pool_timeout": 30,
+            "pool_recycle": 1800,
+        }
+    )
+
+engine = create_engine(settings.database_url, **engine_kwargs)
+
+
+@event.listens_for(engine, "connect")
+def _configure_sqlite_connection(dbapi_connection: Any, _connection_record: Any) -> None:
+    """Enables foreign keys, WAL mode, and busy timeout on SQLite connections."""
+    if not _IS_SQLITE:
+        return
+    cursor = dbapi_connection.cursor()
+    try:
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.execute("PRAGMA busy_timeout=30000")
+        if ":memory:" not in settings.database_url:
+            cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute("PRAGMA synchronous=NORMAL")
+    finally:
+        cursor.close()
+
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 
 class Base(DeclarativeBase):
     """Base declarative class for SQLAlchemy models."""
+
+
+def ensure_schema_migrations(target_engine: Engine) -> None:
+    """Safely adds newly introduced columns and indexes to existing SQLite/PostgreSQL tables."""
+    inspector = inspect(target_engine)
+    if not inspector.has_table("users"):
+        return
+    existing_cols = {col["name"] for col in inspector.get_columns("users")}
+    with target_engine.begin() as conn:
+        if "approval_status" not in existing_cols:
+            logger.info("Migrating users table: adding approval_status column.")
+            conn.execute(
+                text(
+                    "ALTER TABLE users ADD COLUMN approval_status VARCHAR(32) NOT NULL DEFAULT 'approved'"
+                )
+            )
+        conn.execute(
+            text(
+                "UPDATE users SET approval_status = 'approved' "
+                "WHERE approval_status IS NULL OR approval_status NOT IN ('approved', 'pending')"
+            )
+        )
+        conn.execute(
+            text(
+                "UPDATE users SET role = 'user' "
+                "WHERE role IS NULL OR role NOT IN ('user', 'staff', 'admin')"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_users_approval_status_role "
+                "ON users (approval_status, role)"
+            )
+        )
 
 
 def get_db() -> Generator[Session, None, None]:

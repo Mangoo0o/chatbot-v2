@@ -36,7 +36,12 @@ class User(Base):
         String(255), unique=True, index=True, nullable=False
     )
     password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
-    role: Mapped[str] = mapped_column(String(32), default="user", nullable=False)
+    role: Mapped[str] = mapped_column(
+        String(32), default="user", index=True, nullable=False
+    )
+    approval_status: Mapped[str] = mapped_column(
+        String(32), default="approved", index=True, nullable=False
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utc_now, nullable=False
     )
@@ -89,7 +94,10 @@ class Conversation(Base):
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True, default=_uuid_str)
     user_id: Mapped[str | None] = mapped_column(
-        String(36), ForeignKey("users.id"), nullable=True, index=True
+        String(36),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
     )
     title: Mapped[str] = mapped_column(String(255), nullable=False)
     previous_interaction_id: Mapped[str | None] = mapped_column(

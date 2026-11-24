@@ -12,7 +12,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.auth import seed_initial_admin
-from app.database import Base, SessionLocal, engine
+from app.database import Base, SessionLocal, engine, ensure_schema_migrations
 from app.routes.admin_routes import router as admin_router
 from app.routes.admin_routes import sync_memory_cache_from_db
 from app.routes.auth_routes import router as auth_router
@@ -34,6 +34,7 @@ def _refresh_sheet_cache_from_db() -> list[dict[str, Any]]:
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     """Initializes database schema, seeds initial Admin user, and hydrates Google Sheet cache."""
     Base.metadata.create_all(bind=engine)
+    ensure_schema_migrations(engine)
     sheet_service.register_refresh_callback(_refresh_sheet_cache_from_db)
     with SessionLocal() as db:
         seed_initial_admin(db)

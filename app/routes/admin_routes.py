@@ -9,11 +9,13 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.auth import require_admin
+from app.config import settings
 from app.database import get_db
-from app.models import SheetLink, User
+from app.models import Conversation, SheetLink, User
 from app.sheets_service import (
     extract_google_spreadsheet_id,
     is_placeholder_workbook_title,
@@ -38,13 +40,14 @@ class AddSheetLinkRequest(BaseModel):
     shared_url: str = Field(..., min_length=10, max_length=2048)
     spreadsheet_id: str = Field(default="")
     tabs: list[str] = Field(default_factory=list)
-    access_scope: Literal["admin", "user"] = Field(default="admin")
+    access_scope: Literal["admin", "staff", "user"] = Field(default="admin")
 
 
 class UpdateUserRoleRequest(BaseModel):
-    """Request payload for updating a user's RBAC role."""
+    """Request payload for updating a user's RBAC role and approval status."""
 
-    role: Literal["admin", "user"]
+    role: Literal["admin", "staff", "user"] | None = None
+    approval_status: Literal["approved", "pending"] | None = None
 
 
 class SheetLinkOut(BaseModel):
@@ -85,7 +88,16 @@ class UserAccountOut(BaseModel):
     id: str
     email: str
     role: str
+    user_level: int = 1
+    approval_status: str = "approved"
     created_at: str
+
+
+class DeleteUserResponse(BaseModel):
+    """Envelope returned after rejecting or removing a user account."""
+
+    ok: bool
+    deleted_id: str
 
 
 class UserListResponse(BaseModel):
@@ -349,20 +361,63 @@ def delete_sheet_link(
     return DeleteLinkResponse(ok=True, deleted_id=link_id, workbooks=workbooks)
 
 
+def _role_to_level(role: str) -> int:
+    normalized = (role or "user").strip().lower()
+    if normalized == "admin":
+        return 3
+    if normalized == "staff":
+        return 2
+    return 1
+
+
+def _serialize_user_account(u: User) -> UserAccountOut:
+    status_val = getattr(u, "approval_status", "approved") or "approved"
+    return UserAccountOut(
+        id=u.id,
+        email=u.email,
+        role=u.role,
+        user_level=_role_to_level(u.role),
+        approval_status=status_val,
+        created_at=u.created_at.isoformat(),
+    )
+
+
 @router.get("/users", response_model=UserListResponse)
-def list_users(db: Session = Depends(get_db)) -> UserListResponse:
-    """Lists all user accounts and their roles."""
-    users = db.query(User).order_by(User.created_at.asc()).all()
-    return UserListResponse(
-        users=[
-            UserAccountOut(
-                id=u.id,
-                email=u.email,
-                role=u.role,
-                created_at=u.created_at.isoformat(),
-            )
-            for u in users
-        ]
+def list_users(
+    include_guests: bool = False,
+    db: Session = Depends(get_db),
+) -> UserListResponse:
+    """Lists registered user accounts, their approval status, and their RBAC user levels."""
+    query = db.query(User)
+    if not include_guests:
+        query = query.filter(
+            ~User.email.like("guest_%@guest.hamaka.local"),
+            ~User.email.like("guest_%@guest.medaxis.local"),
+        )
+    users = query.order_by(User.created_at.desc()).all()
+    serialized = [_serialize_user_account(u) for u in users]
+    serialized.sort(
+        key=lambda item: (0 if item.approval_status == "pending" else 1)
+    )
+    return UserListResponse(users=serialized)
+
+
+def _is_guest_email(email: str) -> bool:
+    normalized = (email or "").strip().lower()
+    return normalized.startswith("guest_") and (
+        normalized.endswith("@guest.hamaka.local")
+        or normalized.endswith("@guest.medaxis.local")
+    )
+
+
+def _count_approved_admins(db: Session) -> int:
+    return (
+        db.query(User)
+        .filter(
+            User.role == "admin",
+            User.approval_status == "approved",
+        )
+        .count()
     )
 
 
@@ -373,24 +428,127 @@ def update_user_role(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_admin),
 ) -> UserAccountOut:
-    """Promotes or demotes a user account between 'user' and 'admin'."""
+    """Approves a user account and/or updates their RBAC level ('user', 'staff', or 'admin')."""
+    if payload.role is None and payload.approval_status is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Must specify role and/or approval_status to update.",
+        )
     user = db.query(User).filter(User.id == user_id).first()
     if not user:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="User not found.",
         )
-    if user.id == current_user.id and payload.role != "admin":
+    if _is_guest_email(user.email):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Cannot demote your own active admin account.",
+            detail="Ephemeral guest sessions cannot be modified or promoted.",
         )
-    user.role = payload.role
-    db.commit()
-    db.refresh(user)
-    return UserAccountOut(
-        id=user.id,
-        email=user.email,
-        role=user.role,
-        created_at=user.created_at.isoformat(),
+    if user.id == current_user.id:
+        if (payload.role is not None and payload.role != "admin") or (
+            payload.approval_status == "pending"
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cannot demote or unapprove your own active admin account.",
+            )
+    is_target_approved_admin = (
+        user.role == "admin"
+        and getattr(user, "approval_status", "approved") == "approved"
     )
+    will_lose_admin = (payload.role is not None and payload.role != "admin") or (
+        payload.approval_status == "pending"
+    )
+    if is_target_approved_admin and will_lose_admin:
+        if (
+            settings.admin_email
+            and user.email.lower() == settings.admin_email.lower()
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cannot demote or unapprove the primary system admin account.",
+            )
+        if _count_approved_admins(db) <= 1:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cannot demote the last remaining approved admin account.",
+            )
+
+    if payload.role is not None:
+        user.role = payload.role
+    if payload.approval_status is not None:
+        user.approval_status = payload.approval_status
+    elif (
+        payload.role is not None
+        and getattr(user, "approval_status", "approved") == "pending"
+    ):
+        user.approval_status = "approved"
+
+    try:
+        db.commit()
+        db.refresh(user)
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.error("Database error updating user %s: %s", user_id, exc)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Database error while updating user account.",
+        ) from exc
+    return _serialize_user_account(user)
+
+
+@router.delete("/users/{user_id}", response_model=DeleteUserResponse)
+def delete_user_account(
+    user_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_admin),
+) -> DeleteUserResponse:
+    """Rejects or deletes a user account and cascades owned conversations safely."""
+    user = db.query(User).filter(User.id == user_id).first()
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="User not found.",
+        )
+    if user.id == current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot delete your own active admin account.",
+        )
+    if (
+        settings.admin_email
+        and user.email.lower() == settings.admin_email.lower()
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot delete the primary system admin account.",
+        )
+    if (
+        user.role == "admin"
+        and getattr(user, "approval_status", "approved") == "approved"
+        and _count_approved_admins(db) <= 1
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot delete the last remaining approved admin account.",
+        )
+
+    try:
+        owned_conversations = (
+            db.query(Conversation)
+            .filter(Conversation.user_id == user.id)
+            .all()
+        )
+        for conv in owned_conversations:
+            db.delete(conv)
+        db.delete(user)
+        db.commit()
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.error("Database error deleting user %s: %s", user_id, exc)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Database error while deleting user account.",
+        ) from exc
+    return DeleteUserResponse(ok=True, deleted_id=user_id)

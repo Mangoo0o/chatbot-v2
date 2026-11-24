@@ -1,6 +1,6 @@
 import type {StatusDotVariant} from '@astryxdesign/core/StatusDot';
 
-export type UserRole = 'user' | 'admin';
+export type UserRole = 'user' | 'staff' | 'admin';
 export type ClinicalMode = 'consult' | 'protocol' | 'sheet';
 export type ModelTier = 'instant' | 'flash' | 'pro';
 

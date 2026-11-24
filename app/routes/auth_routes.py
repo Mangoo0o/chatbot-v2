@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 from app.auth import (
     create_access_token,
     get_current_user,
+    get_effective_role,
     hash_password,
     verify_password,
 )
@@ -80,6 +81,7 @@ class UserProfileResponse(BaseModel):
     id: str
     email: str
     role: str
+    approval_status: str = "approved"
 
 
 class AuthTokenResponse(BaseModel):
@@ -132,6 +134,7 @@ def signup(
         email=normalized_email,
         password_hash=hash_password(payload.password),
         role="user",
+        approval_status="pending",
     )
     db.add(user)
     try:
@@ -148,7 +151,12 @@ def signup(
     _set_auth_cookie(request, response, token)
     return AuthTokenResponse(
         access_token=token,
-        user=UserProfileResponse(id=user.id, email=user.email, role=user.role),
+        user=UserProfileResponse(
+            id=user.id,
+            email=user.email,
+            role=user.role,
+            approval_status=getattr(user, "approval_status", "pending"),
+        ),
     )
 
 
@@ -175,11 +183,17 @@ def login(
             detail="Invalid email or password.",
         )
 
-    token = create_access_token(user.id, user.email, user.role)
+    effective_role = get_effective_role(user)
+    token = create_access_token(user.id, user.email, effective_role)
     _set_auth_cookie(request, response, token)
     return AuthTokenResponse(
         access_token=token,
-        user=UserProfileResponse(id=user.id, email=user.email, role=user.role),
+        user=UserProfileResponse(
+            id=user.id,
+            email=user.email,
+            role=effective_role,
+            approval_status=getattr(user, "approval_status", "approved"),
+        ),
     )
 
 
@@ -194,11 +208,17 @@ def resolve_session(
         user = get_current_user(request, db)
     except HTTPException:
         return login_as_guest(request, response, db)
-    token = create_access_token(user.id, user.email, user.role)
+    effective_role = get_effective_role(user)
+    token = create_access_token(user.id, user.email, effective_role)
     _set_auth_cookie(request, response, token)
     return AuthTokenResponse(
         access_token=token,
-        user=UserProfileResponse(id=user.id, email=user.email, role=user.role),
+        user=UserProfileResponse(
+            id=user.id,
+            email=user.email,
+            role=effective_role,
+            approval_status=getattr(user, "approval_status", "approved"),
+        ),
     )
 
 
@@ -270,5 +290,6 @@ def get_me(current_user: User = Depends(get_current_user)) -> UserProfileRespons
     return UserProfileResponse(
         id=current_user.id,
         email=current_user.email,
-        role=current_user.role,
+        role=get_effective_role(current_user),
+        approval_status=getattr(current_user, "approval_status", "approved"),
     )

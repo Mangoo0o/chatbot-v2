@@ -10,11 +10,9 @@ import {StatusDot} from '@astryxdesign/core/StatusDot';
 import {Divider} from '@astryxdesign/core/Divider';
 import {
   PencilSquareIcon,
-  TableCellsIcon,
-  BookOpenIcon,
-  ShieldCheckIcon,
   Cog6ToothIcon,
   UserCircleIcon,
+  UsersIcon,
   DocumentTextIcon,
 } from '@heroicons/react/24/outline';
 import type {
@@ -32,10 +30,13 @@ export interface MedAxisSidebarProps {
   activeThreadId: string | null;
   isZeroStateLanding: boolean;
   clinicalMode: ClinicalMode;
+  isUserManagementActive?: boolean;
+  pendingUserCount?: number;
   onStartNewChat: () => void;
   onOpenSettings: () => void;
   onOpenAuth: () => void;
   onSelectProtocols: () => void;
+  onOpenUserManagement?: () => void;
   onSelectThread: (threadId: string) => void;
   onTogglePinThread: (threadId: string) => void;
   onDeleteThread: (threadId: string) => void;
@@ -44,15 +45,16 @@ export interface MedAxisSidebarProps {
 export function MedAxisSidebar({
   role,
   currentUser,
-  connectedSheetCount,
   threads,
   activeThreadId,
   isZeroStateLanding,
   clinicalMode,
+  isUserManagementActive = false,
+  pendingUserCount = 0,
   onStartNewChat,
   onOpenSettings,
   onOpenAuth,
-  onSelectProtocols,
+  onOpenUserManagement,
   onSelectThread,
   onTogglePinThread,
   onDeleteThread,
@@ -119,29 +121,33 @@ export function MedAxisSidebar({
         <SideNavItem
           label="New chat"
           icon={PencilSquareIcon}
-          isSelected={isZeroStateLanding && clinicalMode === 'consult'}
+          isSelected={
+            !isUserManagementActive &&
+            isZeroStateLanding &&
+            clinicalMode === 'consult'
+          }
           onClick={onStartNewChat}
         />
-        <SideNavItem
-          label={`Sheet Link Registry (${connectedSheetCount})`}
-          icon={TableCellsIcon}
-          onClick={onOpenSettings}
-        />
-        <SideNavItem
-          label="Sheet Audit & Protocols"
-          icon={BookOpenIcon}
-          isSelected={isZeroStateLanding && clinicalMode === 'protocol'}
-          onClick={onSelectProtocols}
-        />
-        <SideNavItem
-          label={
-            currentUser
-              ? `Access: ${role === 'admin' ? 'Admin' : 'User'}`
-              : 'Access: Sign In'
-          }
-          icon={ShieldCheckIcon}
-          onClick={onOpenAuth}
-        />
+        {role === 'admin' ? (
+          <SideNavItem
+            label={
+              pendingUserCount > 0
+                ? `User Management (${pendingUserCount})`
+                : 'User Management'
+            }
+            icon={UsersIcon}
+            isSelected={isUserManagementActive}
+            onClick={onOpenUserManagement}
+            endContent={
+              pendingUserCount > 0 ? (
+                <StatusDot
+                  variant="warning"
+                  label={`${pendingUserCount} pending user approval(s)`}
+                />
+              ) : undefined
+            }
+          />
+        ) : null}
       </SideNavSection>
 
       {pinnedThreads.length > 0 ? (

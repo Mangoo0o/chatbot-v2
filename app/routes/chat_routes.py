@@ -11,7 +11,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session, selectinload
 
-from app.auth import get_current_user
+from app.auth import get_current_user, get_effective_role
 from app.database import get_db
 from app.gemini_service import ChatStreamRequestContext, generate_chat_sse_stream
 from app.models import Conversation, Message, User
@@ -74,8 +74,9 @@ def list_permitted_sheets(
     """Lists RBAC-filtered Google Sheet metadata permitted for the authenticated user."""
     if not sheet_service.get_cached_workbooks():
         sync_memory_cache_from_db(db)
-    workbooks = sheet_service.get_workbooks_for_role(role=current_user.role)
-    if current_user.role != "admin":
+    effective_role = get_effective_role(current_user)
+    workbooks = sheet_service.get_workbooks_for_role(role=effective_role)
+    if effective_role != "admin":
         workbooks = [
             {
                 **wb,
@@ -217,7 +218,7 @@ def stream_chat(
     if not sheet_service.get_cached_workbooks():
         sync_memory_cache_from_db(db)
 
-    effective_role = current_user.role
+    effective_role = get_effective_role(current_user)
     thread_id = payload.thread_id.strip() or f"thread-{uuid.uuid4()}"
     conv = _resolve_or_create_conversation(
         db=db,

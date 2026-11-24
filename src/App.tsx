@@ -65,6 +65,10 @@ import {MedAxisSidebar} from './components/MedAxisSidebar';
 import {GovernanceDialog} from './components/GovernanceDialog';
 import {AuthDialog, type AuthSessionUser} from './components/AuthDialog';
 import {ChatThreadView} from './components/ChatThreadView';
+import {
+  UserManagementView,
+  type ManagedUserAccount,
+} from './components/UserManagementView';
 
 const slashCommandTrigger: ChatComposerTrigger = {
   character: '/',
@@ -97,6 +101,9 @@ export default function App() {
   const [thinkingLabel, setThinkingLabel] = useState<string | null>(null);
   const [isSyncingSheet, setIsSyncingSheet] = useState<boolean>(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState<boolean>(false);
+  const [isUserManagementOpen, setIsUserManagementOpen] =
+    useState<boolean>(false);
+  const [pendingUserCount, setPendingUserCount] = useState<number>(0);
   const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth < 768 : false,
   );
@@ -179,6 +186,7 @@ export default function App() {
       if (hadPreviousUser || nextUserId === null) {
         setActiveThreadId(null);
         setActiveMonograph(null);
+        setIsUserManagementOpen(false);
         cancelInFlightOperations();
       }
     }
@@ -188,7 +196,14 @@ export default function App() {
       setWorkbooks([]);
       setActiveThreadId(null);
       setActiveMonograph(null);
+      setIsUserManagementOpen(false);
+      setPendingUserCount(0);
       return;
+    }
+
+    if (currentUser.role !== 'admin') {
+      setIsUserManagementOpen(false);
+      setPendingUserCount(0);
     }
 
     const controller = new AbortController();
@@ -210,6 +225,29 @@ export default function App() {
         ]);
         if (controller.signal.aborted) {
           return;
+        }
+        if (currentUser.role === 'admin') {
+          void fetch('/api/admin/users', {
+            credentials: 'include',
+            signal: controller.signal,
+          })
+            .then(async res => {
+              if (!res.ok) {
+                return;
+              }
+              const data = (await res.json()) as {
+                users?: ManagedUserAccount[];
+              };
+              if (Array.isArray(data.users)) {
+                setPendingUserCount(
+                  data.users.filter(u => u.approval_status === 'pending')
+                    .length,
+                );
+              }
+            })
+            .catch(() => {
+              // Ignore transient errors
+            });
         }
         if (threadsRes.ok) {
           const threadsData = (await threadsRes.json()) as {
@@ -508,6 +546,7 @@ export default function App() {
     setThinkingLabel(null);
     setActiveThreadId(null);
     setActiveMonograph(null);
+    setIsUserManagementOpen(false);
     setDraftValue('');
   };
 
@@ -908,62 +947,7 @@ export default function App() {
           />
         </DropdownMenu>
       }
-      sendActions={
-        <>
-          <DropdownMenu
-            button={{
-              label: modelSelectorLabel,
-              variant: 'ghost',
-              size: 'sm',
-            }}
-            menuWidth={300}
-            items={[
-              {
-                type: 'section',
-                title: 'Gemini Model',
-                items: [
-                  {
-                    label: MODEL_TIER_CONFIG.instant.fullLabel,
-                    icon: SparklesIcon,
-                    onClick: () => setModelTier('instant'),
-                  },
-                  {
-                    label: MODEL_TIER_CONFIG.flash.fullLabel,
-                    icon: SparklesIcon,
-                    onClick: () => setModelTier('flash'),
-                  },
-                  {
-                    label: MODEL_TIER_CONFIG.pro.fullLabel,
-                    icon: BeakerIcon,
-                    onClick: () => setModelTier('pro'),
-                  },
-                ],
-              },
-              {type: 'divider'},
-              {
-                label: currentUser
-                  ? `Switch Account (${currentUser.email})`
-                  : 'Sign In / Create Account…',
-                icon: UserCircleIcon,
-                onClick: () => setIsAuthOpen(true),
-              },
-              {
-                label: 'Manage Google Sheet Links…',
-                icon: LinkIcon,
-                onClick: () => setIsSettingsOpen(true),
-              },
-              {
-                label: 'Sync Connected Google Sheets',
-                icon: ArrowPathIcon,
-                onClick: () => {
-                  void handleSyncSheets();
-                },
-              },
-            ]}
-          />
-          <ChatDictationButton dictation={dictation} />
-        </>
-      }
+      sendActions={<ChatDictationButton dictation={dictation} />}
     />
   );
 
@@ -978,11 +962,17 @@ export default function App() {
             connectedSheetCount={workbooks.length}
             threads={threads}
             activeThreadId={activeThreadId}
-            isZeroStateLanding={isZeroStateLanding}
+            isZeroStateLanding={isZeroStateLanding && !isUserManagementOpen}
+            isUserManagementActive={isUserManagementOpen && role === 'admin'}
+            pendingUserCount={pendingUserCount}
             clinicalMode={clinicalMode}
             onStartNewChat={() => {
               setClinicalMode('consult');
               handleStartNewChat();
+            }}
+            onOpenUserManagement={() => {
+              setIsUserManagementOpen(true);
+              setActiveMonograph(null);
             }}
             onOpenSettings={() => setIsSettingsOpen(true)}
             onOpenAuth={() => setIsAuthOpen(true)}
@@ -990,7 +980,10 @@ export default function App() {
               setClinicalMode('protocol');
               handleStartNewChat();
             }}
-            onSelectThread={threadId => setActiveThreadId(threadId)}
+            onSelectThread={threadId => {
+              setIsUserManagementOpen(false);
+              setActiveThreadId(threadId);
+            }}
             onTogglePinThread={threadId =>
               setThreads(prev =>
                 prev.map(item =>
@@ -1024,7 +1017,9 @@ export default function App() {
                     variant={workbooks.length > 0 ? 'success' : 'neutral'}
                     label={permittedRowSummary}
                   />
-                  {isZeroStateLanding ? (
+                  {isUserManagementOpen && role === 'admin' ? (
+                    <Heading level={1}>User Management & Access Levels</Heading>
+                  ) : isZeroStateLanding ? (
                     <Text type="supporting" color="secondary">
                       {`${activeModelConfig.fullLabel} · ${permittedRowSummary}`}
                     </Text>
@@ -1039,14 +1034,6 @@ export default function App() {
                     size="sm"
                     icon={<Icon icon={UserCircleIcon} size="sm" />}
                     onClick={() => setIsAuthOpen(true)}
-                  />
-                  <Button
-                    label={lastSyncText}
-                    variant="secondary"
-                    size="sm"
-                    isLoading={isSyncingSheet}
-                    icon={<Icon icon={LinkIcon} size="sm" />}
-                    onClick={() => setIsSettingsOpen(true)}
                   />
                   <IconButton
                     label="New consultation"
@@ -1095,22 +1082,29 @@ export default function App() {
             ) : undefined
           }
           content={
-            <ChatThreadView
-              isZeroStateLanding={isZeroStateLanding}
-              clinicalMode={clinicalMode}
-              onChangeClinicalMode={setClinicalMode}
-              activeSuggestions={activeSuggestions}
-              activeThread={activeThread}
-              isStreaming={isStreaming}
-              connectedSheetCount={workbooks.length}
-              totalLiveRows={totalLiveRows}
-              thinkingLabel={thinkingLabel}
-              composer={renderComposer()}
-              onSubmitPrompt={promptText => {
-                void submitClinicalPrompt(promptText);
-              }}
-              onSelectCitation={setActiveMonograph}
-            />
+            isUserManagementOpen && role === 'admin' ? (
+              <UserManagementView
+                currentUserId={currentUser?.id ?? null}
+                onPendingCountChange={setPendingUserCount}
+              />
+            ) : (
+              <ChatThreadView
+                isZeroStateLanding={isZeroStateLanding}
+                clinicalMode={clinicalMode}
+                onChangeClinicalMode={setClinicalMode}
+                activeSuggestions={activeSuggestions}
+                activeThread={activeThread}
+                isStreaming={isStreaming}
+                connectedSheetCount={workbooks.length}
+                totalLiveRows={totalLiveRows}
+                thinkingLabel={thinkingLabel}
+                composer={renderComposer()}
+                onSubmitPrompt={promptText => {
+                  void submitClinicalPrompt(promptText);
+                }}
+                onSelectCitation={setActiveMonograph}
+              />
+            )
           }
         />
       </AppShell>
