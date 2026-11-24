@@ -473,13 +473,7 @@ def _run_gemini_with_failover(
         else settings.gemini_model
     )
     has_models_api = hasattr(client, "models")
-    if has_models_api and (
-        primary_model == FALLBACK_OVERLOAD_MODEL
-        or (
-            (resolved.thinking_level or "").strip().lower() == "low"
-            and primary_model in {"gemini-4-hydrogen", "gemini-4-neon"}
-        )
-    ):
+    if primary_model == FALLBACK_OVERLOAD_MODEL and has_models_api:
         yield from _stream_fast_generate_content(
             client, resolved, system_instruction, model_name=primary_model
         )
@@ -498,11 +492,24 @@ def _run_gemini_with_failover(
         )
         return
 
+    use_fast_low_thinking = (
+        has_models_api
+        and (resolved.thinking_level or "").strip().lower() == "low"
+        and primary_model in {"gemini-4-hydrogen", "gemini-4-neon"}
+    )
+
     emitted_any = False
     try:
-        for visible_text, maybe_id in _stream_gemini_interaction(
-            client, resolved, system_instruction, model_override=primary_model
-        ):
+        primary_iter = (
+            _stream_fast_generate_content(
+                client, resolved, system_instruction, model_name=primary_model
+            )
+            if use_fast_low_thinking
+            else _stream_gemini_interaction(
+                client, resolved, system_instruction, model_override=primary_model
+            )
+        )
+        for visible_text, maybe_id in primary_iter:
             if visible_text:
                 emitted_any = True
             yield visible_text, maybe_id
