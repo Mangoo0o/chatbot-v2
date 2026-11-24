@@ -1073,6 +1073,16 @@ def test_daily_census_directory_knowledge_and_sheet_matching() -> None:
     assert "CRITICAL RULE:" not in local_ans
     assert "Client A" in local_ans
 
+    # 6. Chart request ('MAKE IT INTO A GRAPH') synthesizes a valid ```chart JSON block
+    chart_ans = _build_local_sheet_answer(
+        prompt="MAKE IT INTO A GRAPH",
+        role="admin",
+        recent_history=(("user", "how many clients in Section PCSU on @SubCART_Monitoring"),),
+    )
+    assert "```chart" in chart_ans
+    assert '"chartType": "bar"' in chart_ans
+    assert '"PCSU"' in chart_ans
+
 
 
 

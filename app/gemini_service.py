@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, field
 import json
 import logging
@@ -17,6 +18,7 @@ from app.config import settings
 from app.sheet_analytics import (
     WorkbookSchema,
     compact_header_label,
+    is_non_empty_entry,
     is_summary_total_row,
     is_unencoded_template_row,
 )
@@ -178,6 +180,119 @@ def _extract_visible_text_from_event(
     return None, interaction_id, in_thought_step
 
 
+def _build_local_chart_answer(
+    workbooks: list[dict[str, Any]],
+    prompt: str,
+    history_text: str,
+) -> str:
+    """Synthesizes a deterministic, valid ```chart JSON block directly from Python sheet counts when Gemini is overloaded."""
+    wb = workbooks[0]
+    wb_title = wb.get("workbookTitle", "Workbook")
+    headers: list[str] = wb.get("headers", [])
+    schema = WorkbookSchema.from_headers(headers)
+    rows = [
+        r
+        for r in wb.get("rows", [])
+        if not is_summary_total_row(r, schema.headers)
+        and not is_unencoded_template_row(r, schema)
+    ]
+    if not rows:
+        return f"No active rows available to chart in **{wb_title}**."
+
+    combined_q = f"{prompt} {history_text}".lower()
+    chart_type = "bar"
+    if "pie" in combined_q:
+        chart_type = "pie"
+    elif "line" in combined_q:
+        chart_type = "line"
+    elif "area" in combined_q:
+        chart_type = "area"
+
+    q_terms = [
+        t
+        for t in re.split(r"[^a-z0-9]+", re.sub(r"@[a-zA-Z0-9_-]+", "", combined_q))
+        if len(t) >= 3
+        and t
+        not in {
+            "make", "into", "graph", "chart", "plot", "bar", "pie", "line",
+            "show", "how", "many", "availed", "the", "and", "for", "from",
+            "with", "what", "who", "turn", "that", "this", "only",
+        }
+    ]
+
+    best_col: str | None = None
+    best_freq: Counter[str] = Counter()
+    best_score = -1
+
+    for col in headers:
+        if col in {"_Tab", schema.primary_name} or col in schema.date_cols:
+            continue
+        freq: Counter[str] = Counter(
+            str(r.get(col, "")).strip()
+            for r in rows
+            if is_non_empty_entry(str(r.get(col, "")))
+            and len(str(r.get(col, "")).strip()) <= 48
+        )
+        if not (1 <= len(freq) <= 20):
+            continue
+        col_low = col.lower()
+        val_low = " ".join(k.lower() for k in freq)
+        score = sum(3 for t in q_terms if t in val_low) + sum(
+            2 for t in q_terms if t in col_low
+        )
+        if score > best_score or (score == best_score and len(freq) > 1 and not best_freq):
+            best_score = score
+            best_col = col
+            best_freq = freq
+
+    data_points: list[dict[str, Any]] = []
+    chart_title = f"{wb_title} Overview"
+
+    if best_col and best_freq and (best_score > 0 or len(best_freq) >= 2):
+        short_col = compact_header_label(best_col, 32)
+        chart_title = f"{wb_title} — {short_col}"
+        for label, count in sorted(best_freq.items(), key=lambda kv: (-kv[1], kv[0]))[:10]:
+            data_points.append({"label": label, "value": count})
+    else:
+        for col in headers:
+            if col in {"_Tab", schema.primary_name, schema.sex_col} or col in schema.date_cols:
+                continue
+            cnt = sum(1 for r in rows if is_non_empty_entry(str(r.get(col, ""))))
+            if cnt > 0:
+                data_points.append({"label": compact_header_label(col, 28), "value": cnt})
+        data_points.sort(key=lambda item: (-int(item["value"]), str(item["label"])))
+        data_points = data_points[:10]
+
+    if not data_points:
+        data_points = [{"label": wb_title, "value": len(rows)}]
+
+    kpis: list[dict[str, str]] = [
+        {"label": "Total Records", "value": f"{len(rows):,}"},
+    ]
+    top_item = data_points[0]
+    kpis.append({"label": str(top_item["label"])[:22], "value": f"{int(top_item['value']):,}"})
+
+    chart_payload = {
+        "title": chart_title,
+        "subtitle": f"{wb_title} ({len(rows):,} active records)",
+        "chartType": chart_type,
+        "valueFormat": "number",
+        "xKey": "label",
+        "series": [{"key": "value", "label": "Records"}],
+        "kpis": kpis[:4],
+        "data": data_points,
+    }
+    chart_json = json.dumps(chart_payload, indent=2, ensure_ascii=False)
+    top_summary = ", ".join(
+        f"**{d['label']}** ({d['value']:,})" for d in data_points[:4]
+    )
+    return (
+        f"```chart\n{chart_json}\n```\n"
+        f"- **Top Breakdown ({wb_title}):** {top_summary}.\n"
+        f"- **Total Active Records:** {len(rows):,}."
+    )
+
+
 def _build_local_sheet_answer(
     prompt: str,
     role: str,
@@ -217,6 +332,9 @@ def _build_local_sheet_answer(
             "No accessible Google Sheets are connected for your current role. "
             "Open **Connect Google Sheets** to paste a shared Google Sheet link (`https://docs.google.com/spreadsheets/d/...`)."
         )
+
+    if sheet_service._is_chart_request(prompt or ""):
+        return _build_local_chart_answer(workbooks, prompt or "", history_text)
 
     effective_query = (
         f"{prompt} {history_text}".strip()
@@ -541,6 +659,7 @@ def _run_gemini_with_failover(
     if FALLBACK_OVERLOAD_MODEL not in candidates:
         candidates.insert(0, FALLBACK_OVERLOAD_MODEL)
 
+    is_chart_req = sheet_service._is_chart_request(resolved.prompt)
     last_exc: Exception | None = None
     for idx, candidate_model in enumerate(candidates):
         is_primary = candidate_model == primary_model
@@ -567,10 +686,37 @@ def _run_gemini_with_failover(
                     include_previous_id=is_primary,
                 )
             )
-            for visible_text, maybe_id in stream_iter:
-                if visible_text:
+            if is_chart_req:
+                # Buffer chart responses so a mid-JSON 503 ServerError cleanly fails over to the next model instead of emitting broken JSON
+                buffered_events: list[tuple[str | None, str | None]] = list(stream_iter)
+                for visible_text, maybe_id in buffered_events:
+                    if visible_text:
+                        emitted_any = True
+                    yield visible_text, maybe_id
+            else:
+                fence_buffer: list[str] = []
+                in_open_fence = False
+                for visible_text, maybe_id in stream_iter:
+                    if maybe_id:
+                        yield None, maybe_id
+                    if not visible_text:
+                        continue
+                    if in_open_fence or "```" in visible_text:
+                        fence_buffer.append(visible_text)
+                        joined_fence = "".join(fence_buffer)
+                        if joined_fence.count("```") % 2 == 1:
+                            in_open_fence = True
+                            continue
+                        in_open_fence = False
+                        fence_buffer.clear()
+                        emitted_any = True
+                        yield joined_fence, None
+                    else:
+                        emitted_any = True
+                        yield visible_text, None
+                if fence_buffer:
                     emitted_any = True
-                yield visible_text, maybe_id
+                    yield "".join(fence_buffer), None
             return
         except Exception as exc:
             last_exc = exc
@@ -645,11 +791,17 @@ def generate_chat_sse_stream(
                 type(exc).__name__,
             )
             if not accumulated_text:
-                fallback_text = _sanitized_api_notice(exc) + _build_local_sheet_answer(
+                is_chart = sheet_service._is_chart_request(resolved.prompt)
+                local_ans = _build_local_sheet_answer(
                     prompt=resolved.prompt,
                     role=resolved.role,
                     context_tabs=resolved.context_tabs,
                     recent_history=resolved.recent_history,
+                )
+                fallback_text = (
+                    local_ans
+                    if is_chart and "```chart" in local_ans
+                    else (_sanitized_api_notice(exc) + local_ans)
                 )
                 accumulated_text.append(fallback_text)
                 yield format_sse_event(
