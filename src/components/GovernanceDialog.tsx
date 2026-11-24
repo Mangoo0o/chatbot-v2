@@ -1,5 +1,11 @@
 import {useState} from 'react';
-import {VStack, HStack, StackItem} from '@astryxdesign/core/Layout';
+import {
+  Layout,
+  LayoutContent,
+  VStack,
+  HStack,
+  StackItem,
+} from '@astryxdesign/core/Layout';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {Dialog, DialogHeader} from '@astryxdesign/core/Dialog';
 import {Card} from '@astryxdesign/core/Card';
@@ -199,142 +205,150 @@ export function GovernanceDialog({
       isOpen={isOpen}
       onOpenChange={onOpenChange}
       width={760}
+      maxHeight="85dvh"
       purpose="info">
-      <VStack gap={4}>
-        <DialogHeader
-          title="Google Sheet Link Registry"
-          subtitle="Connect live Google Sheets shared with 'Anyone with the link can view'"
-          onOpenChange={onOpenChange}
-          endContent={
-            <HStack gap={2} vAlign="center">
-              <Text type="supporting" color="secondary">
-                {isAuthenticated ? `Role: ${role.toUpperCase()}` : 'Signed Out'}
-              </Text>
-              <Button
-                label={isAuthenticated ? 'Switch Account' : 'Sign In'}
-                variant="secondary"
-                size="sm"
-                onClick={() => {
-                  onOpenChange(false);
-                  onOpenAuth();
-                }}
-              />
-            </HStack>
-          }
-        />
-
-        {!canManageSheets ? (
-          <Banner
-            status="warning"
-            title={
-              isAuthenticated
-                ? 'Signed in as User — switch to an Admin account to add, sync, or delete Google Sheet links.'
-                : 'Sign in with your Admin account to save and sync Google Sheet links in the database.'
-            }
-            collapsible={false}
-          />
-        ) : null}
-
-        <Card variant="muted" padding={4}>
-          <VStack gap={3}>
-            <HStack gap={2} vAlign="end" width="100%">
-              <StackItem size="fill">
-                <TextInput
-                  type="url"
-                  label="Shared Google Sheet URL"
-                  value={urlDraft}
-                  onChange={nextVal => {
-                    setUrlDraft(nextVal);
-                    if (urlStatus) {
-                      setUrlStatus(undefined);
-                    }
+      <Layout
+        header={
+          <DialogHeader
+            title="Google Sheet Link Registry"
+            subtitle="Connect live Google Sheets shared with 'Anyone with the link can view'"
+            onOpenChange={onOpenChange}
+            endContent={
+              <HStack gap={2} vAlign="center">
+                <Text type="supporting" color="secondary">
+                  {isAuthenticated ? `Role: ${role.toUpperCase()}` : 'Signed Out'}
+                </Text>
+                <Button
+                  label={isAuthenticated ? 'Switch Account' : 'Sign In'}
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => {
+                    onOpenChange(false);
+                    onOpenAuth();
                   }}
-                  onEnter={() => {
-                    void handleSaveSheetLink();
-                  }}
-                  placeholder="https://docs.google.com/spreadsheets/d/.../edit?usp=sharing"
-                  startIcon={LinkIcon}
-                  hasClear
-                  width="100%"
                 />
-              </StackItem>
+              </HStack>
+            }
+          />
+        }
+        content={
+          <LayoutContent>
+            <VStack gap={4}>
+              {!canManageSheets ? (
+                <Banner
+                  status="warning"
+                  title={
+                    isAuthenticated
+                      ? 'Signed in as User — switch to an Admin account to add, sync, or delete Google Sheet links.'
+                      : 'Sign in with your Admin account to save and sync Google Sheet links in the database.'
+                  }
+                  collapsible={false}
+                />
+              ) : null}
 
-              <Button
-                label="Connect Sheet"
-                variant="primary"
-                size="md"
-                isDisabled={!canManageSheets}
-                isLoading={isConnecting}
-                icon={<Icon icon={LinkIcon} size="sm" />}
-                onClick={() => {
-                  void handleSaveSheetLink();
-                }}
-              />
-            </HStack>
+              <Card variant="muted" padding={4}>
+                <VStack gap={3}>
+                  <HStack gap={2} vAlign="end" width="100%">
+                    <StackItem size="fill">
+                      <TextInput
+                        type="url"
+                        label="Shared Google Sheet URL"
+                        value={urlDraft}
+                        onChange={nextVal => {
+                          setUrlDraft(nextVal);
+                          if (urlStatus) {
+                            setUrlStatus(undefined);
+                          }
+                        }}
+                        onEnter={() => {
+                          void handleSaveSheetLink();
+                        }}
+                        placeholder="https://docs.google.com/spreadsheets/d/.../edit?usp=sharing"
+                        startIcon={LinkIcon}
+                        hasClear
+                        width="100%"
+                      />
+                    </StackItem>
 
-            <TextInput
-              type="text"
-              label="Worksheet Tabs"
-              isOptional
-              value={tabsDraft}
-              onChange={setTabsDraft}
-              placeholder="Blank for all tabs, or OPD_RFM, Res_RFM"
-              hasClear
-              width="100%"
-            />
+                    <Button
+                      label="Connect Sheet"
+                      variant="primary"
+                      size="md"
+                      isDisabled={!canManageSheets}
+                      isLoading={isConnecting}
+                      icon={<Icon icon={LinkIcon} size="sm" />}
+                      onClick={() => {
+                        void handleSaveSheetLink();
+                      }}
+                    />
+                  </HStack>
 
-            {urlStatus ? (
-              <Banner
-                status={urlStatus.type}
-                title={urlStatus.message}
-                isDismissable
-                collapsible={false}
-                onDismiss={() => setUrlStatus(undefined)}
-              />
-            ) : null}
-          </VStack>
-        </Card>
+                  <TextInput
+                    type="text"
+                    label="Worksheet Tabs"
+                    isOptional
+                    value={tabsDraft}
+                    onChange={setTabsDraft}
+                    placeholder="Blank for all tabs, or OPD_RFM, Res_RFM"
+                    hasClear
+                    width="100%"
+                  />
 
-        <VStack gap={2}>
-          <HStack
-            gap={2}
-            vAlign="center"
-            hAlign="between"
-            wrap="wrap"
-            width="100%">
-            <HStack gap={2} vAlign="center">
-              <Heading level={3}>
-                Connected Sheets ({workbooks.length})
-              </Heading>
-              <Text type="supporting" color="secondary">
-                {lastSyncText}
-              </Text>
-            </HStack>
+                  {urlStatus ? (
+                    <Banner
+                      status={urlStatus.type}
+                      title={urlStatus.message}
+                      isDismissable
+                      collapsible={false}
+                      onDismiss={() => setUrlStatus(undefined)}
+                    />
+                  ) : null}
+                </VStack>
+              </Card>
 
-            <Button
-              label="Sync All"
-              variant="secondary"
-              size="sm"
-              isDisabled={!canManageSheets || workbooks.length === 0}
-              isLoading={isSyncingSheet}
-              icon={<Icon icon={ArrowPathIcon} size="sm" />}
-              onClick={onSyncSheets}
-            />
-          </HStack>
+              <VStack gap={2}>
+                <HStack
+                  gap={2}
+                  vAlign="center"
+                  hAlign="between"
+                  wrap="wrap"
+                  width="100%">
+                  <HStack gap={2} vAlign="center">
+                    <Heading level={3}>
+                      Connected Sheets ({workbooks.length})
+                    </Heading>
+                    <Text type="supporting" color="secondary">
+                      {lastSyncText}
+                    </Text>
+                  </HStack>
 
-          {workbooks.length === 0 ? (
-            <Card variant="muted" padding={4}>
-              <Text type="supporting" color="secondary">
-                No Google Sheets connected yet. Paste a shared Google Sheet URL
-                above and click Connect Sheet to index its live rows and
-                columns.
-              </Text>
-            </Card>
-          ) : (
-            <Table data={workbooks} columns={columns} />
-          )}
-        </VStack>
-      </VStack>
+                  <Button
+                    label="Sync All"
+                    variant="secondary"
+                    size="sm"
+                    isDisabled={!canManageSheets || workbooks.length === 0}
+                    isLoading={isSyncingSheet}
+                    icon={<Icon icon={ArrowPathIcon} size="sm" />}
+                    onClick={onSyncSheets}
+                  />
+                </HStack>
+
+                {workbooks.length === 0 ? (
+                  <Card variant="muted" padding={4}>
+                    <Text type="supporting" color="secondary">
+                      No Google Sheets connected yet. Paste a shared Google
+                      Sheet URL above and click Connect Sheet to index its live
+                      rows and columns.
+                    </Text>
+                  </Card>
+                ) : (
+                  <Table data={workbooks} columns={columns} />
+                )}
+              </VStack>
+            </VStack>
+          </LayoutContent>
+        }
+      />
     </Dialog>
   );
 }

@@ -2,6 +2,7 @@ import {useEffect, useMemo, useRef, useState} from 'react';
 import {AppShell} from '@astryxdesign/core/AppShell';
 import {
   Layout,
+  LayoutContent,
   LayoutHeader,
   LayoutPanel,
   VStack,
@@ -1148,22 +1149,28 @@ export default function App() {
         width={520}
         purpose="info">
         {activeMonograph != null ? (
-          <VStack gap={3}>
-            <DialogHeader
-              title={activeMonograph.title}
-              subtitle={`${activeMonograph.tabName} · ${activeMonograph.rowsCited}`}
-              onOpenChange={open => {
-                if (!open) {
-                  setActiveMonograph(null);
-                }
-              }}
-            />
-            <Section variant="transparent">
-              <Markdown headingLevelStart={3}>
-                {activeMonograph.monographMarkdown}
-              </Markdown>
-            </Section>
-          </VStack>
+          <Layout
+            header={
+              <DialogHeader
+                title={activeMonograph.title}
+                subtitle={`${activeMonograph.tabName} · ${activeMonograph.rowsCited}`}
+                onOpenChange={open => {
+                  if (!open) {
+                    setActiveMonograph(null);
+                  }
+                }}
+              />
+            }
+            content={
+              <LayoutContent>
+                <Section variant="transparent">
+                  <Markdown headingLevelStart={3}>
+                    {activeMonograph.monographMarkdown}
+                  </Markdown>
+                </Section>
+              </LayoutContent>
+            }
+          />
         ) : null}
       </Dialog>
     </>
