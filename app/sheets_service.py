@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import copy
 import csv
 from datetime import datetime, timezone
+import functools
 import html as html_lib
 import io
 import json
@@ -25,8 +27,11 @@ from app.hamaka_knowledge import (
     retrieve_reference_context,
 )
 from app.sheet_analytics import (
+    WorkbookSchema,
     build_comprehensive_sheet_analytics,
     compact_header_label,
+    extract_query_time_filter,
+    row_matches_time_filter,
 )
 
 logger = logging.getLogger(__name__)
@@ -56,18 +61,74 @@ RESTRICTED_TAB_KEYWORDS = (
     "confidential",
 )
 
-ROLE_COLUMN_CANDIDATES = (
-    "access_level",
-    "access_role",
-    "role",
-    "visibility",
-    "permission",
-    "tier",
+ROLE_COLUMN_CANDIDATES = frozenset(
+    {
+        "access_level",
+        "access_role",
+        "role",
+        "visibility",
+        "permission",
+        "tier",
+    }
 )
 
 _SPREADSHEET_ID_RE = re.compile(r"^[a-zA-Z0-9-_]{15,64}$")
 _SPREADSHEET_URL_RE = re.compile(r"/spreadsheets/d/([a-zA-Z0-9-_]+)")
 _GID_RE = re.compile(r"[?#&]gid=(\d+)")
+_PLACEHOLDER_TITLE_RE = re.compile(r"^Sheet_[a-zA-Z0-9_-]{6,}$")
+_GOOGLE_TITLE_SUFFIX_RE = re.compile(
+    r"\s*[-–—]\s*Google\s+(?:Drive|Sheets| Docs)\s*$",
+    re.IGNORECASE,
+)
+_COL_NORM_RE = re.compile(r"[\s\-]+")
+_MENTION_CLEAN_RE = re.compile(r"[^a-zA-Z0-9_-]+")
+_MENTION_COLLAPSE_RE = re.compile(r"_(?:[-_])+")
+_MENTION_TRIM_RE = re.compile(r"^_+|_+$")
+_INLINE_MENTION_RE = re.compile(r"@([a-zA-Z0-9_-]+)")
+_WHITESPACE_RE = re.compile(r"\s+")
+_QUERY_SPLIT_RE = re.compile(r"[^a-z0-9_]+")
+
+_SHEET_INTENT_RE = re.compile(
+    r"\b(?:"
+    + "|".join(
+        re.escape(kw)
+        for kw in (
+            "sheet", "sheets", "spreadsheet", "workbook", "workbooks",
+            "tab", "tabs", "row", "rows", "column", "columns", "header",
+            "headers", "record", "records", "entry", "entries", "patient",
+            "patients", "client", "clients", "data", "table", "list",
+            "count", "total", "how many", "summarize", "summary", "lookup",
+            "search", "find", "audit", "filter", "registry", "sync",
+            "chart", "graph", "plot", "dashboard", "visualize", "visualization",
+            "breakdown", "distribution", "statistics", "stats", "metrics",
+        )
+    )
+    + r")\b",
+    re.IGNORECASE,
+)
+
+_CHART_INTENT_RE = re.compile(
+    r"\b(?:"
+    + "|".join(
+        re.escape(kw)
+        for kw in (
+            "chart", "graph", "plot", "dashboard", "visualize",
+            "visualization", "bar chart", "pie chart", "line chart",
+            "histogram", "diagram", "visual breakdown",
+        )
+    )
+    + r")\b",
+    re.IGNORECASE,
+)
+
+_QUERY_STOPWORDS = frozenset(
+    {
+        "the", "and", "for", "from", "with", "what", "who", "how", "many",
+        "show", "list", "all", "are", "in", "of", "to", "is", "on", "my",
+        "can", "you", "this", "that", "have", "does", "there", "please",
+        "give", "tell", "about", "what's", "whats", "explain", "define",
+    }
+)
 
 
 def extract_google_spreadsheet_id(raw_url: str) -> str | None:
@@ -92,9 +153,9 @@ def extract_google_sheet_gid(raw_url: str) -> str | None:
 
 def sanitize_mention_key(raw: str) -> str:
     """Normalizes a workbook title into an @Mention token."""
-    cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "_", raw.strip())
-    cleaned = re.sub(r"_(?:[-_])+", "_", cleaned)
-    cleaned = re.sub(r"^_+|_+$", "", cleaned)
+    cleaned = _MENTION_CLEAN_RE.sub("_", raw.strip())
+    cleaned = _MENTION_COLLAPSE_RE.sub("_", cleaned)
+    cleaned = _MENTION_TRIM_RE.sub("", cleaned)
     return cleaned or "Sheet_Source"
 
 
@@ -105,28 +166,25 @@ def is_placeholder_workbook_title(title: str, spreadsheet_id: str = "") -> bool:
         return True
     if spreadsheet_id and trimmed == f"Sheet_{spreadsheet_id[:6]}":
         return True
-    return bool(re.match(r"^Sheet_[a-zA-Z0-9_-]{6,}$", trimmed))
+    return bool(_PLACEHOLDER_TITLE_RE.match(trimmed))
 
 
 def _clean_google_workbook_title(raw_title: str) -> str:
     """Strips Google Sheets / Google Drive suffixes from an HTML <title> tag."""
     unescaped = html_lib.unescape(raw_title or "").strip()
-    cleaned = re.sub(
-        r"\s*[-–—]\s*Google\s+(?:Drive|Sheets| Docs)\s*$",
-        "",
-        unescaped,
-        flags=re.IGNORECASE,
-    ).strip()
+    cleaned = _GOOGLE_TITLE_SUFFIX_RE.sub("", unescaped).strip()
     if cleaned.lower() in {"", "google sheets", "google drive", "sign in - google accounts"}:
         return ""
     return cleaned
 
 
+@functools.lru_cache(maxsize=2048)
 def _normalize_col_key(raw_key: str) -> str:
     """Normalizes a column header into lowercase snake_case for RBAC checks."""
-    return re.sub(r"[\s\-]+", "_", raw_key.strip().lower()).strip("_")
+    return _COL_NORM_RE.sub("_", (raw_key or "").strip().lower()).strip("_")
 
 
+@functools.lru_cache(maxsize=2048)
 def _is_restricted_column(col_name: str) -> bool:
     norm = _normalize_col_key(col_name)
     if norm in RESTRICTED_COLUMN_NAMES:
@@ -134,15 +192,16 @@ def _is_restricted_column(col_name: str) -> bool:
     return norm.startswith(("admin_", "private_", "restricted_", "phi_"))
 
 
+@functools.lru_cache(maxsize=2048)
 def _is_restricted_tab_name(tab_name: str) -> bool:
     norm_tab = _normalize_col_key(tab_name)
     if not norm_tab:
         return False
     segments = set(norm_tab.split("_"))
-    for kw in RESTRICTED_TAB_KEYWORDS:
-        if kw in segments or norm_tab.startswith(f"{kw}_"):
-            return True
-    return False
+    return any(
+        kw in segments or norm_tab.startswith(f"{kw}_")
+        for kw in RESTRICTED_TAB_KEYWORDS
+    )
 
 
 def _extract_row_access_role(row: dict[str, Any]) -> str:
@@ -181,61 +240,51 @@ def filter_records_for_role(
         scope = _normalize_col_key(str(wb.get("accessScope", "user") or "user"))
         if normalized_role != "staff" and scope != "user":
             continue
-
-        wb_title = str(wb.get("workbookTitle", ""))
-        if _is_restricted_tab_name(wb_title):
+        if _is_restricted_tab_name(str(wb.get("workbookTitle", ""))):
             continue
 
         raw_headers: list[str] = list(wb.get("headers", []))
-        allowed_headers = [
-            h for h in raw_headers if not _is_restricted_column(h)
-        ]
+        allowed_headers = [h for h in raw_headers if not _is_restricted_column(h)]
 
         safe_rows: list[dict[str, str]] = []
         for row in wb.get("rows", []):
             row_tab = str(row.get("_Tab", ""))
             if row_tab and _is_restricted_tab_name(row_tab):
                 continue
-
-            row_role = _extract_row_access_role(row)
-            if row_role not in allowed_row_roles:
+            if _extract_row_access_role(row) not in allowed_row_roles:
                 continue
-
-            clean_row: dict[str, str] = {}
-            for key, val in row.items():
-                if _is_restricted_column(key):
-                    continue
-                clean_row[key] = str(val)
-            safe_rows.append(clean_row)
+            safe_rows.append(
+                {
+                    key: str(val)
+                    for key, val in row.items()
+                    if not _is_restricted_column(key)
+                }
+            )
 
         raw_tabs: list[str] = [str(t) for t in wb.get("tabNames", [])]
         allowed_tabs = [t for t in raw_tabs if not _is_restricted_tab_name(t)]
-        allowed_summary = (
-            ", ".join(allowed_tabs) if allowed_tabs else "Primary Tab"
+        filtered_workbooks.append(
+            {
+                **wb,
+                "tabNames": allowed_tabs,
+                "tabsSummary": ", ".join(allowed_tabs) if allowed_tabs else "Primary Tab",
+                "tabCount": max(1, len(allowed_tabs)),
+                "headers": allowed_headers,
+                "rows": safe_rows,
+                "rowCount": len(safe_rows),
+            }
         )
-
-        filtered_wb = {
-            **wb,
-            "tabNames": allowed_tabs,
-            "tabsSummary": allowed_summary,
-            "tabCount": max(1, len(allowed_tabs)),
-            "headers": allowed_headers,
-            "rows": safe_rows,
-            "rowCount": len(safe_rows),
-        }
-        filtered_workbooks.append(filtered_wb)
 
     return filtered_workbooks
 
 
 def _parse_csv_text(csv_text: str) -> list[list[str]]:
     reader = csv.reader(io.StringIO(csv_text))
-    rows: list[list[str]] = []
-    for row in reader:
-        cleaned = [cell.strip() for cell in row]
-        if any(cell != "" for cell in cleaned):
-            rows.append(cleaned)
-    return rows
+    return [
+        cleaned
+        for row in reader
+        if any(cleaned := [c.strip() for c in row])
+    ]
 
 
 def _extract_headers_and_records(
@@ -246,14 +295,11 @@ def _extract_headers_and_records(
     if not grid:
         return [], []
 
-    header_idx = 0
-    best_non_empty = 0
     scan_limit = min(len(grid), 10)
-    for idx in range(scan_limit):
-        non_empty = sum(1 for cell in grid[idx] if cell != "")
-        if non_empty > best_non_empty:
-            best_non_empty = non_empty
-            header_idx = idx
+    header_idx = max(
+        range(scan_limit),
+        key=lambda idx: sum(1 for cell in grid[idx] if cell != ""),
+    )
 
     raw_headers = grid[header_idx]
     headers = [
@@ -265,12 +311,9 @@ def _extract_headers_and_records(
 
     records: list[dict[str, str]] = []
     for row in grid[header_idx + 1 :]:
-        non_empty = sum(1 for cell in row if cell != "")
-        if non_empty == 0:
+        if not any(cell != "" for cell in row):
             continue
-        record: dict[str, str] = {}
-        if tab_label:
-            record["_Tab"] = tab_label
+        record: dict[str, str] = {"_Tab": tab_label} if tab_label else {}
         for idx, col_name in enumerate(raw_headers):
             key = col_name if col_name != "" else f"Column_{idx + 1}"
             record[key] = row[idx] if idx < len(row) else ""
@@ -287,10 +330,10 @@ def discover_public_sheet_metadata(
     if not _SPREADSHEET_ID_RE.match(spreadsheet_id):
         return "", []
     safe_id = quote(spreadsheet_id, safe="")
-    urls = [
+    urls = (
         f"https://docs.google.com/spreadsheets/d/{safe_id}/htmlview",
         f"https://docs.google.com/spreadsheets/d/{safe_id}/edit",
-    ]
+    )
     discovered_title = ""
     discovered: list[dict[str, str]] = []
     seen_names: set[str] = set()
@@ -310,35 +353,28 @@ def discover_public_sheet_metadata(
                 if resp.status_code != 200:
                     continue
                 html = resp.text
-                if not discovered_title:
-                    title_match = pattern_title.search(html)
-                    if title_match:
-                        discovered_title = _clean_google_workbook_title(
-                            title_match.group(1)
-                        )
+                if not discovered_title and (m_title := pattern_title.search(html)):
+                    discovered_title = _clean_google_workbook_title(m_title.group(1))
 
                 for m in pattern_items.finditer(html):
                     raw_name = bytes(m.group(1), "utf-8").decode(
                         "unicode_escape", errors="replace"
                     )
-                    gid = m.group(2)
                     if raw_name not in seen_names:
                         seen_names.add(raw_name)
-                        discovered.append({"name": raw_name, "gid": gid})
+                        discovered.append({"name": raw_name, "gid": m.group(2)})
 
                 if not discovered:
                     for m in pattern_json.finditer(html):
-                        gid = m.group(2)
                         raw_name = m.group(3)
                         if raw_name not in seen_names:
                             seen_names.add(raw_name)
-                            discovered.append({"name": raw_name, "gid": gid})
+                            discovered.append({"name": raw_name, "gid": m.group(2)})
 
                 if discovered or discovered_title:
                     break
             except httpx.HTTPError as exc:
                 logger.debug("Tab discovery skipped for %s: %s", url, exc)
-                continue
 
     return discovered_title, discovered
 
@@ -434,8 +470,8 @@ class SheetService:
                 with self._lock:
                     self._bg_refresh_active = False
 
-    def get_cached_workbooks(self) -> list[dict[str, Any]]:
-        """Returns a thread-safe copy of cached workbooks, refreshing live sheets when TTL expires."""
+    def _get_cache_snapshot(self) -> list[dict[str, Any]]:
+        """Refreshes cache if needed and returns an internal list reference without redundant deep-copying."""
         if self.is_expired() and self._refresh_callback is not None:
             with self._lock:
                 has_warm_cache = bool(self._cached_workbooks)
@@ -459,7 +495,11 @@ class SheetService:
                         except Exception as exc:
                             logger.warning("TTL cache refresh callback failed: %s", exc)
         with self._lock:
-            return copy.deepcopy(self._cached_workbooks)
+            return list(self._cached_workbooks)
+
+    def get_cached_workbooks(self) -> list[dict[str, Any]]:
+        """Returns a thread-safe deep copy of cached workbooks, refreshing live sheets when TTL expires."""
+        return copy.deepcopy(self._get_cache_snapshot())
 
     def sync_now(self) -> list[dict[str, Any]]:
         """Forces an immediate cache refresh via the registered callback."""
@@ -472,9 +512,8 @@ class SheetService:
         return self.get_cached_workbooks()
 
     def get_workbooks_for_role(self, role: str) -> list[dict[str, Any]]:
-        """Returns RBAC-filtered workbooks for the requested user role ('user' or 'admin')."""
-        workbooks = self.get_cached_workbooks()
-        return filter_records_for_role(workbooks, role=role)
+        """Returns RBAC-filtered workbooks for the requested user role ('user', 'staff', or 'admin')."""
+        return filter_records_for_role(self._get_cache_snapshot(), role=role)
 
     def _fetch_via_gspread(
         self,
@@ -495,22 +534,20 @@ class SheetService:
                 "https://www.googleapis.com/auth/drive.readonly",
             ]
             if sa_raw.strip().startswith("{"):
-                info = json.loads(sa_raw)
-                creds = Credentials.from_service_account_info(info, scopes=scopes)
+                creds = Credentials.from_service_account_info(
+                    json.loads(sa_raw), scopes=scopes
+                )
             else:
                 creds = Credentials.from_service_account_file(sa_raw, scopes=scopes)
 
             gc = gspread.authorize(creds)
             sh = gc.open_by_key(spreadsheet_id)
             worksheets = sh.worksheets()
-
             target_ws = (
                 [w for w in worksheets if w.title in requested_tabs]
                 if requested_tabs
                 else worksheets
-            )
-            if not target_ws:
-                target_ws = worksheets
+            ) or worksheets
 
             all_headers: list[str] = []
             all_rows: list[dict[str, str]] = []
@@ -522,8 +559,7 @@ class SheetService:
                     continue
                 tab_names.append(ws.title)
                 headers, records = _extract_headers_and_records(
-                    grid,
-                    tab_label=ws.title if len(target_ws) > 1 else None,
+                    grid, tab_label=ws.title if len(target_ws) > 1 else None
                 )
                 for h in headers:
                     if h not in all_headers:
@@ -541,9 +577,7 @@ class SheetService:
         shared_url: str,
         requested_tabs: list[str],
     ) -> tuple[str, list[dict[str, str]]]:
-        discovered_title, discovered = discover_public_sheet_metadata(
-            spreadsheet_id
-        )
+        discovered_title, discovered = discover_public_sheet_metadata(spreadsheet_id)
         if requested_tabs:
             return discovered_title, [{"name": t, "gid": ""} for t in requested_tabs]
         if discovered:
@@ -562,19 +596,16 @@ class SheetService:
         if tab_gid:
             safe_gid = quote(tab_gid, safe="")
             urls_to_try.append(
-                f"https://docs.google.com/spreadsheets/d/{safe_id}"
-                f"/gviz/tq?tqx=out:csv&gid={safe_gid}"
+                f"https://docs.google.com/spreadsheets/d/{safe_id}/gviz/tq?tqx=out:csv&gid={safe_gid}"
             )
         if tab_name and tab_name != "Primary Tab":
             encoded_sheet = quote(tab_name, safe="")
             urls_to_try.append(
-                f"https://docs.google.com/spreadsheets/d/{safe_id}"
-                f"/gviz/tq?tqx=out:csv&sheet={encoded_sheet}"
+                f"https://docs.google.com/spreadsheets/d/{safe_id}/gviz/tq?tqx=out:csv&sheet={encoded_sheet}"
             )
         if not urls_to_try:
             urls_to_try.append(
-                f"https://docs.google.com/spreadsheets/d/{safe_id}"
-                f"/gviz/tq?tqx=out:csv"
+                f"https://docs.google.com/spreadsheets/d/{safe_id}/gviz/tq?tqx=out:csv"
             )
         for csv_url in urls_to_try:
             resp = client.get(csv_url)
@@ -595,13 +626,10 @@ class SheetService:
             raise ValueError("Invalid Google Spreadsheet ID format.")
 
         clean_tabs = [t.strip() for t in (requested_tabs or []) if t.strip()]
-        gspread_result = self._fetch_via_gspread(spreadsheet_id, clean_tabs)
-        if gspread_result is not None:
-            discovered_title, tab_names, all_headers, all_rows = gspread_result
-        else:
-            discovered_title, tab_names, all_headers, all_rows = self._fetch_public_tabs(
-                spreadsheet_id, shared_url, clean_tabs
-            )
+        result = self._fetch_via_gspread(spreadsheet_id, clean_tabs)
+        if result is None:
+            result = self._fetch_public_tabs(spreadsheet_id, shared_url, clean_tabs)
+        discovered_title, tab_names, all_headers, all_rows = result
 
         if is_placeholder_workbook_title(workbook_title, spreadsheet_id):
             final_title = (
@@ -612,7 +640,6 @@ class SheetService:
         else:
             final_title = workbook_title.strip()
 
-        now_str = datetime.now(timezone.utc).strftime("%H:%M UTC")
         return {
             "mentionKey": sanitize_mention_key(final_title),
             "workbookTitle": final_title,
@@ -626,7 +653,7 @@ class SheetService:
             "spreadsheetId": spreadsheet_id,
             "connectionState": "Connected",
             "accessScope": access_scope,
-            "lastSyncedAt": now_str,
+            "lastSyncedAt": datetime.now(timezone.utc).strftime("%H:%M UTC"),
         }
 
     def _fetch_public_tabs(
@@ -644,25 +671,47 @@ class SheetService:
         safe_id = quote(spreadsheet_id, safe="")
 
         with httpx.Client(follow_redirects=True, timeout=20.0) as client:
-            for tab_meta in tabs_to_fetch:
-                tab_name = tab_meta["name"]
-                csv_text = self._fetch_single_public_tab_csv(
-                    client, safe_id, tab_name, tab_meta.get("gid", "")
-                )
-                if not csv_text:
-                    continue
-                grid = _parse_csv_text(csv_text)
-                if not grid:
-                    continue
-                tab_names.append(tab_name)
-                headers, records = _extract_headers_and_records(
-                    grid,
-                    tab_label=tab_name if len(tabs_to_fetch) > 1 else None,
-                )
-                for h in headers:
-                    if h not in all_headers:
-                        all_headers.append(h)
-                all_rows.extend(records)
+            if len(tabs_to_fetch) <= 1:
+                csv_results = [
+                    (
+                        t["name"],
+                        self._fetch_single_public_tab_csv(
+                            client, safe_id, t["name"], t.get("gid", "")
+                        ),
+                    )
+                    for t in tabs_to_fetch
+                ]
+            else:
+                with ThreadPoolExecutor(max_workers=min(4, len(tabs_to_fetch))) as pool:
+                    futures = [
+                        (
+                            t["name"],
+                            pool.submit(
+                                self._fetch_single_public_tab_csv,
+                                client,
+                                safe_id,
+                                t["name"],
+                                t.get("gid", ""),
+                            ),
+                        )
+                        for t in tabs_to_fetch
+                    ]
+                    csv_results = [(name, fut.result()) for name, fut in futures]
+
+        for tab_name, csv_text in csv_results:
+            if not csv_text:
+                continue
+            grid = _parse_csv_text(csv_text)
+            if not grid:
+                continue
+            tab_names.append(tab_name)
+            headers, records = _extract_headers_and_records(
+                grid, tab_label=tab_name if len(tabs_to_fetch) > 1 else None
+            )
+            for h in headers:
+                if h not in all_headers:
+                    all_headers.append(h)
+            all_rows.extend(records)
 
         if not all_headers and not all_rows:
             raise ValueError(
@@ -672,17 +721,11 @@ class SheetService:
 
     @staticmethod
     def _extract_query_terms(query: str) -> list[str]:
-        cleaned = re.sub(r"@[a-zA-Z0-9_-]+", "", query or "").strip().lower()
-        stopwords = {
-            "the", "and", "for", "from", "with", "what", "who", "how", "many",
-            "show", "list", "all", "are", "in", "of", "to", "is", "on", "my",
-            "can", "you", "this", "that", "have", "does", "there", "please",
-            "give", "tell", "about", "what's", "whats", "explain", "define",
-        }
+        cleaned = _INLINE_MENTION_RE.sub("", query or "").strip().lower()
         return [
             t
-            for t in re.split(r"[^a-z0-9_]+", cleaned)
-            if len(t) >= 2 and t not in stopwords
+            for t in _QUERY_SPLIT_RE.split(cleaned)
+            if len(t) >= 2 and t not in _QUERY_STOPWORDS
         ]
 
     @classmethod
@@ -697,30 +740,16 @@ class SheetService:
             return True
         if context_tabs or "@" in query:
             return True
-
         lowered = query.lower()
-        sheet_intent_terms = (
-            "sheet", "sheets", "spreadsheet", "workbook", "workbooks",
-            "tab", "tabs", "row", "rows", "column", "columns", "header",
-            "headers", "record", "records", "entry", "entries", "patient",
-            "patients", "client", "clients", "data", "table", "list",
-            "count", "total", "how many", "summarize", "summary", "lookup",
-            "search", "find", "audit", "filter", "registry", "sync",
-            "chart", "graph", "plot", "dashboard", "visualize", "visualization",
-            "breakdown", "distribution", "statistics", "stats", "metrics",
-        )
-        if any(
-            re.search(rf"\b{re.escape(kw)}\b", lowered)
-            for kw in sheet_intent_terms
-        ):
+        if _SHEET_INTENT_RE.search(lowered):
             return True
 
         for wb in safe_workbooks:
-            candidates = [
+            candidates = (
                 str(wb.get("mentionKey", "")).lower(),
                 str(wb.get("workbookTitle", "")).lower(),
                 *(str(t).lower() for t in wb.get("tabNames", [])),
-            ]
+            )
             if any(name and len(name) >= 2 and name in lowered for name in candidates):
                 return True
 
@@ -743,13 +772,19 @@ class SheetService:
         rows: list[dict[str, str]],
         query: str,
         max_rows: int = 20,
+        headers: list[str] | None = None,
     ) -> list[tuple[int, dict[str, str]]]:
-        """Ranks all permitted rows against the user query to keep LLM context compact and fast."""
+        """Ranks permitted rows against the user query, prioritizing parsed Year/Quarter/Month matches."""
         if len(rows) <= max_rows:
             return [(idx + 1, row) for idx, row in enumerate(rows)]
 
+        time_filter = extract_query_time_filter(query)
+        date_cols: tuple[str, ...] = ()
+        if time_filter.is_active and headers:
+            date_cols = WorkbookSchema.from_headers(headers).date_cols
+
         terms = SheetService._extract_query_terms(query)
-        if not terms:
+        if not terms and not (time_filter.is_active and date_cols):
             return [(idx + 1, row) for idx, row in enumerate(rows[:5])]
 
         scored: list[tuple[int, int, dict[str, str]]] = []
@@ -758,6 +793,8 @@ class SheetService:
                 str(v).lower() for v in row.values() if str(v).strip()
             )
             score = sum(1 for term in terms if term in haystack)
+            if date_cols and row_matches_time_filter(row, date_cols, time_filter):
+                score += 3
             if score > 0:
                 scored.append((score, idx, row))
 
@@ -769,15 +806,7 @@ class SheetService:
     @staticmethod
     def _is_chart_request(query: str) -> bool:
         """Detects when the user asks for a chart, graph, plot, or visual dashboard."""
-        lowered = (query or "").lower()
-        chart_keywords = (
-            "chart", "graph", "plot", "dashboard", "visualize",
-            "visualization", "bar chart", "pie chart", "line chart",
-            "histogram", "diagram", "visual breakdown",
-        )
-        return any(
-            re.search(rf"\b{re.escape(kw)}\b", lowered) for kw in chart_keywords
-        )
+        return bool(_CHART_INTENT_RE.search(query or ""))
 
     def _format_workbooks_context(
         self,
@@ -791,39 +820,36 @@ class SheetService:
             title = wb.get("workbookTitle", "Untitled")
             mention = wb.get("mentionKey", "Sheet")
             tabs_summary = wb.get("tabsSummary", "Primary Tab")
-            headers = wb.get("headers", [])
-            rows = wb.get("rows", [])
+            headers: list[str] = wb.get("headers", [])
+            rows: list[dict[str, str]] = wb.get("rows", [])
 
-            # Keep 100% of rows for <=50-row sheets; compact sample for huge sheets
             if len(rows) <= 50:
                 selected = [(idx + 1, row) for idx, row in enumerate(rows)]
             else:
-                per_wb_row_limit = 20 if single_wb else 8
                 selected = self._select_relevant_rows(
-                    rows, query=query, max_rows=per_wb_row_limit
+                    rows,
+                    query=query,
+                    max_rows=20 if single_wb else 8,
+                    headers=headers,
                 )
 
-            # Drop columns that are completely empty in the selected rows
             active_headers = [
                 h
                 for h in headers
                 if any(str(r.get(h, "")).strip() != "" for _, r in selected)
-            ]
-            if not active_headers:
-                active_headers = list(headers[:12])
+            ] or list(headers[:12])
             if not single_wb and len(active_headers) > 14:
                 active_headers = active_headers[:14]
 
             compact_headers = [compact_header_label(h) for h in active_headers]
-            header_banner = (
+            lines.append(
                 f"\n=== Workbook: {title} (@{mention}) | Tabs: {tabs_summary} "
                 f"| Total Rows: {len(rows)} | Shown Rows: {len(selected)} ==="
             )
-            lines.append(header_banner)
             lines.append("Columns: " + " | ".join(compact_headers))
             for row_num, row in selected:
                 vals = [
-                    re.sub(r"\s+", " ", str(row.get(h, "")).strip())[:60]
+                    _WHITESPACE_RE.sub(" ", str(row.get(h, "")).strip())[:60]
                     for h in active_headers
                 ]
                 lines.append(f"R{row_num}: " + " | ".join(vals))
@@ -839,9 +865,7 @@ class SheetService:
         role_label = (role or "user").strip().upper()
         safe_workbooks = self.get_workbooks_for_role(role=role)
 
-        inline_mentions = [
-            m.lower() for m in re.findall(r"@([a-zA-Z0-9_-]+)", query or "")
-        ]
+        inline_mentions = [m.lower() for m in _INLINE_MENTION_RE.findall(query or "")]
         requested_targets = {t.lower() for t in (context_tabs or [])} | set(
             inline_mentions
         )
@@ -927,7 +951,7 @@ class SheetService:
                         "The HAMAKA UI renders interactive dashboard charts directly when you output "
                         "a fenced ```chart JSON code block. NEVER reply with instructions on how to make "
                         "a chart — ALWAYS output a real ```chart JSON block using ONLY exact numbers from "
-                        "the [FULL-SHEET AGGREGATION SUMMARY] or [LIVE GOOGLE SHEETS CONTEXT] above."
+                        "the [DETERMINISTIC PYTHON FULL-SHEET ANALYTICS] or [LIVE GOOGLE SHEETS CONTEXT] above."
                     ),
                     "Schema for ```chart JSON block (valid JSON, no comments, no trailing commas):",
                     '```chart',
@@ -947,7 +971,7 @@ class SheetService:
                         "For money, fees, prices, sales, revenue, or budget charts, ALWAYS set "
                         '"valueFormat": "currency" and format KPI monetary values in Philippine Pesos '
                         '(e.g. "₱17,500.00") with commas and two decimals, while keeping numeric values in "data" as plain numbers. '
-                        "For counts, use \"valueFormat\": \"number\" and format KPI counts with commas (e.g. \"1,194\"). "
+                        'For counts, use "valueFormat": "number" and format KPI counts with commas (e.g. "1,194"). '
                         "You may include up to 4 concise KPI tiles in 'kpis' and up to 12 data points in 'data'. "
                         "After the ```chart block, add 1-2 short takeaway bullets."
                     ),

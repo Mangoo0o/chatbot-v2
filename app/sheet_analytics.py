@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+import functools
 import re
 from typing import Any
 
@@ -32,17 +35,48 @@ _MONTH_NAME_TO_NUM: dict[str, int] = {
     "dec": 12,
 }
 
-_QUARTER_PATTERNS: tuple[tuple[str, int], ...] = (
-    (r"\bq1\b|\b1st\s+quarter\b|\bfirst\s+quarter\b", 1),
-    (r"\bq2\b|\b2nd\s+quarter\b|\bsecond\s+quarter\b", 2),
-    (r"\bq3\b|\b3rd\s+quarter\b|\bthird\s+quarter\b", 3),
-    (r"\bq4\b|\b4th\s+quarter\b|\bfourth\s+quarter\b", 4),
+_MONTH_REGEXES: tuple[tuple[re.Pattern[str], int], ...] = tuple(
+    (re.compile(rf"\b{name}\b", re.IGNORECASE), num)
+    for name, num in _MONTH_NAME_TO_NUM.items()
 )
+_QUERY_MONTH_REGEXES: tuple[tuple[re.Pattern[str], int], ...] = tuple(
+    (re.compile(rf"\b{name}\b", re.IGNORECASE), num)
+    for name, num in _MONTH_NAME_TO_NUM.items()
+    if len(name) >= 4 or name == "may"
+)
+_QUARTER_REGEXES: tuple[tuple[re.Pattern[str], int], ...] = (
+    (re.compile(r"\bq1\b|\b1st\s+quarter\b|\bfirst\s+quarter\b", re.IGNORECASE), 1),
+    (re.compile(r"\bq2\b|\b2nd\s+quarter\b|\bsecond\s+quarter\b", re.IGNORECASE), 2),
+    (re.compile(r"\bq3\b|\b3rd\s+quarter\b|\bthird\s+quarter\b", re.IGNORECASE), 3),
+    (re.compile(r"\bq4\b|\b4th\s+quarter\b|\bfourth\s+quarter\b", re.IGNORECASE), 4),
+)
+
+_WHITESPACE_RE = re.compile(r"\s+")
+_ASTERISK_TRIM_RE = re.compile(r"^\*+|\*+$")
+_COMMA_SPACE_RE = re.compile(r"\s*,\s*")
+_TRAILING_DOT_RE = re.compile(r"\.+$")
+_ISO_DATE_RE = re.compile(r"\b(20\d{2})[/-](\d{1,2})[/-](\d{1,2})\b")
+_MDY4_DATE_RE = re.compile(r"(?:^|\D)(\d{1,2})[/-](\d{1,2})[/-](20\d{2})(?:\D|$)")
+_MDY2_DATE_RE = re.compile(r"(?:^|\D)(\d{1,2})[/-](\d{1,2})[/-](\d{2})(?:\D|$)")
+_YEAR_RE = re.compile(r"\b(20\d{2})\b")
+_TEXT_MONTH_2YR_RE = re.compile(
+    r"\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*[\s,.-]+(?:\d{1,2}[\s,.-]+)?(\d{2})\b",
+    re.IGNORECASE,
+)
+_SEX_HEADER_RE = re.compile(r"\b(sex|gender)\b", re.IGNORECASE)
+_AGE_HEADER_RE = re.compile(r"\bage\b", re.IGNORECASE)
+_STAY_HEADER_RE = re.compile(
+    r"\b(dorm\s+stay|duration|length\s+of\s+stay|days\s+stayed)\b", re.IGNORECASE
+)
+_MENTION_RE = re.compile(r"@[a-zA-Z0-9_-]+")
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 
 _EMPTY_SENTINELS = frozenset(
     {"", "0", "0.0", "false", "no", "none", "n/a", "na", "null", "-", "—", "."}
 )
-
+_SUMMARY_ROW_LABELS = frozenset(
+    {"total", "totals", "grand total", "sub-total", "subtotal", "overall", "overall total"}
+)
 _NAME_COL_HINTS = (
     "name",
     "client",
@@ -52,13 +86,106 @@ _NAME_COL_HINTS = (
     "resident",
     "beneficiary",
 )
+_DATE_COL_HINTS = ("date rendered", "date", "rendered", "timestamp", "admitted")
+_SKIP_METRIC_HINTS = (
+    "_tab",
+    "name",
+    "time of duty",
+    "date",
+    "sex",
+    "gender",
+    "column_",
+)
+_IGNORE_QUERY_TERMS = frozenset(
+    {
+        "male", "female", "sex", "gender", "all", "total", "count", "rows",
+        "row", "sheet", "sheets", "tab", "tabs", "table", "chart", "graph",
+        "dashboard", "make", "show", "give", "list", "please", "provide",
+        "breakdown", "summary", "unique", "client", "clients", "patient",
+        "patients", "service", "services", "year", "month", "date", "2024",
+        "2025", "2026", "only", "separate", "the", "and", "for", "from", "with",
+    }
+)
 
 
+@dataclass(frozen=True, slots=True)
+class TimeFilter:
+    """Immutable query time filter covering Year, Quarter, and Month."""
+
+    year: str | None = None
+    month: int | None = None
+    quarter: int | None = None
+
+    @property
+    def is_active(self) -> bool:
+        return bool(self.year or self.month or self.quarter)
+
+    def matches_year_month(self, yr: str | None, mo: int | None) -> bool:
+        if self.year and yr != self.year:
+            return False
+        if self.month and mo != self.month:
+            return False
+        if self.quarter and (mo is None or _month_to_quarter(mo) != self.quarter):
+            return False
+        return yr is not None or mo is not None
+
+    def format_label(self) -> str:
+        parts: list[str] = []
+        if self.year:
+            parts.append(f"Year={self.year}")
+        if self.quarter:
+            parts.append(f"Quarter=Q{self.quarter}")
+        if self.month:
+            parts.append(f"Month={self.month:02d}")
+        return ", ".join(parts)
+
+
+@dataclass(frozen=True, slots=True)
+class WorkbookSchema:
+    """Pre-classified schema columns for a Google Sheet workbook."""
+
+    headers: tuple[str, ...]
+    date_cols: tuple[str, ...]
+    sex_col: str | None
+    name_cols: tuple[str, ...]
+    stay_col: str | None
+
+    @property
+    def primary_name(self) -> str | None:
+        return self.name_cols[0] if self.name_cols else None
+
+    @property
+    def primary_date(self) -> str | None:
+        return self.date_cols[0] if self.date_cols else None
+
+    @classmethod
+    def from_headers(cls, headers: list[str]) -> WorkbookSchema:
+        return cls(
+            headers=tuple(headers),
+            date_cols=tuple(_find_date_columns(headers)),
+            sex_col=_find_sex_column(headers),
+            name_cols=tuple(_find_name_columns(headers)),
+            stay_col=next((h for h in headers if _STAY_HEADER_RE.search(h)), None),
+        )
+
+
+@dataclass(slots=True)
+class ClientFootprint:
+    """Tracks a deduplicated client's attendance across tabs or workbooks."""
+
+    display_name: str
+    total_rows: int = 0
+    workbooks: Counter[str] = field(default_factory=Counter)
+    tabs: set[str] = field(default_factory=set)
+    max_stay: float | None = None
+
+
+@functools.lru_cache(maxsize=4096)
 def compact_header_label(raw_header: str, max_len: int = 42) -> str:
     """Collapses multi-line Google Sheet instruction headers into a concise column name."""
-    first_line = (raw_header or "").splitlines()[0].strip()
-    cleaned = re.sub(r"\s+", " ", first_line).strip()
-    cleaned = re.sub(r"^\*+|\*+$", "", cleaned).strip()
+    first_line = (raw_header or "").splitlines()[0].strip() if raw_header else ""
+    cleaned = _WHITESPACE_RE.sub(" ", first_line).strip()
+    cleaned = _ASTERISK_TRIM_RE.sub("", cleaned).strip()
     if len(cleaned) <= max_len:
         return cleaned or "Col"
     return f"{cleaned[: max_len - 1].rstrip()}…"
@@ -69,43 +196,70 @@ def is_non_empty_entry(raw: str) -> bool:
     return (raw or "").strip().lower() not in _EMPTY_SENTINELS
 
 
+@functools.lru_cache(maxsize=4096)
 def _normalize_client_name(raw: str) -> str:
-    return re.sub(r"\s+", " ", (raw or "").strip()).lower()
+    """Normalizes client names across minor spacing and suffix punctuation variations."""
+    cleaned = _WHITESPACE_RE.sub(" ", (raw or "").strip()).lower()
+    cleaned = _COMMA_SPACE_RE.sub(", ", cleaned)
+    return _TRAILING_DOT_RE.sub("", cleaned).strip()
 
 
+def is_summary_total_row(row: dict[str, str], headers: tuple[str, ...] | list[str]) -> bool:
+    """Detects spreadsheet TOTAL / GRAND TOTAL summary rows so they are not double-counted as client rows."""
+    for h in headers[:4]:
+        if h == "_Tab":
+            continue
+        val = _WHITESPACE_RE.sub(" ", str(row.get(h, "")).strip()).lower().rstrip(":")
+        if val in _SUMMARY_ROW_LABELS:
+            return True
+    return False
+
+
+def _resolve_month_from_pair(first: int, second: int) -> int | None:
+    if 1 <= first <= 12:
+        return first
+    if first > 12 and 1 <= second <= 12:
+        return second
+    return None
+
+
+@functools.lru_cache(maxsize=4096)
 def parse_year_month(raw: str) -> tuple[str | None, int | None]:
-    """Extracts (YYYY, MM) from common spreadsheet date formats (M/D/YY, M/D/YYYY, YYYY-MM-DD)."""
+    """Extracts (YYYY, MM) from ISO, M/D/YYYY, M/D/YY, DD/MM/YYYY, and text month dates."""
     text = (raw or "").strip()
     if not text:
         return None, None
 
-    m_iso = re.search(r"\b(20\d{2})[/-](\d{1,2})[/-]\d{1,2}\b", text)
+    m_iso = _ISO_DATE_RE.search(text)
     if m_iso:
         yr = m_iso.group(1)
-        mo = int(m_iso.group(2))
-        return yr, (mo if 1 <= mo <= 12 else None)
+        mo = _resolve_month_from_pair(int(m_iso.group(2)), int(m_iso.group(3)))
+        return yr, mo
 
-    m_mdy4 = re.search(r"(?:^|\D)(\d{1,2})[/-]\d{1,2}[/-](20\d{2})(?:\D|$)", text)
+    m_mdy4 = _MDY4_DATE_RE.search(text)
     if m_mdy4:
-        mo = int(m_mdy4.group(1))
-        yr = m_mdy4.group(2)
-        return yr, (mo if 1 <= mo <= 12 else None)
+        mo = _resolve_month_from_pair(int(m_mdy4.group(1)), int(m_mdy4.group(2)))
+        return m_mdy4.group(3), mo
 
-    m_mdy2 = re.search(r"(?:^|\D)(\d{1,2})[/-]\d{1,2}[/-](\d{2})(?:\D|$)", text)
+    m_mdy2 = _MDY2_DATE_RE.search(text)
     if m_mdy2:
-        mo = int(m_mdy2.group(1))
-        yr = f"20{m_mdy2.group(2)}"
-        return yr, (mo if 1 <= mo <= 12 else None)
+        mo = _resolve_month_from_pair(int(m_mdy2.group(1)), int(m_mdy2.group(2)))
+        return f"20{m_mdy2.group(3)}", mo
 
-    m_yr = re.search(r"\b(20\d{2})\b", text)
+    m_yr = _YEAR_RE.search(text)
     if m_yr:
         yr = m_yr.group(1)
-        lower = text.lower()
-        for m_name, m_num in _MONTH_NAME_TO_NUM.items():
-            if re.search(rf"\b{m_name}\b", lower):
+        for pat, m_num in _MONTH_REGEXES:
+            if pat.search(text):
                 return yr, m_num
         return yr, None
 
+    m_txt2 = _TEXT_MONTH_2YR_RE.search(text)
+    if m_txt2:
+        yr = f"20{m_txt2.group(1)}"
+        for pat, m_num in _MONTH_REGEXES:
+            if pat.search(text):
+                return yr, m_num
     return None, None
 
 
@@ -127,14 +281,17 @@ def _age_to_bracket(age: float) -> str:
     return "60+ (Senior)"
 
 
+def _try_parse_float(raw: str) -> float | None:
+    cleaned = raw.replace(",", "").replace("₱", "").strip()
+    try:
+        return float(cleaned)
+    except ValueError:
+        return None
+
+
 def _find_date_columns(headers: list[str]) -> list[str]:
     date_cols = [
-        h
-        for h in headers
-        if any(
-            tok in h.lower()
-            for tok in ("date rendered", "date", "rendered", "timestamp", "admitted")
-        )
+        h for h in headers if any(tok in h.lower() for tok in _DATE_COL_HINTS)
     ]
     date_cols.sort(
         key=lambda h: (
@@ -147,10 +304,7 @@ def _find_date_columns(headers: list[str]) -> list[str]:
 
 
 def _find_sex_column(headers: list[str]) -> str | None:
-    return next(
-        (h for h in headers if re.search(r"\b(sex|gender)\b", h.lower())),
-        None,
-    )
+    return next((h for h in headers if _SEX_HEADER_RE.search(h)), None)
 
 
 def _find_name_columns(headers: list[str]) -> list[str]:
@@ -173,249 +327,229 @@ def _normalize_sex(raw: str) -> str:
     return raw.strip().title() if raw.strip() else "Unspecified"
 
 
-def _extract_query_time_filters(
-    query: str,
-) -> tuple[str | None, int | None, int | None]:
+def extract_query_time_filter(query: str) -> TimeFilter:
+    """Extracts Year, Month, and Quarter constraints from a natural-language query."""
     lowered = (query or "").lower()
-    years = sorted(set(re.findall(r"\b(20\d{2})\b", lowered)))
+    years = sorted(set(_YEAR_RE.findall(lowered)))
     target_year = years[0] if len(years) == 1 else None
-    target_month: int | None = None
-    for m_name, m_num in _MONTH_NAME_TO_NUM.items():
-        if len(m_name) >= 4 and re.search(rf"\b{m_name}\b", lowered):
-            target_month = m_num
-            break
-    target_quarter: int | None = None
-    for pat, q_num in _QUARTER_PATTERNS:
-        if re.search(pat, lowered):
-            target_quarter = q_num
-            break
-    return target_year, target_month, target_quarter
+    target_month = next(
+        (m_num for pat, m_num in _QUERY_MONTH_REGEXES if pat.search(lowered)),
+        None,
+    )
+    target_quarter = next(
+        (q_num for pat, q_num in _QUARTER_REGEXES if pat.search(lowered)),
+        None,
+    )
+    return TimeFilter(year=target_year, month=target_month, quarter=target_quarter)
+
+
+def row_matches_time_filter(
+    row: dict[str, str],
+    date_cols: tuple[str, ...] | list[str],
+    t_filter: TimeFilter,
+) -> bool:
+    """Returns True if any of the given date columns in row satisfies t_filter."""
+    for col in date_cols:
+        yr, mo = parse_year_month(str(row.get(col, "")))
+        if t_filter.matches_year_month(yr, mo):
+            return True
+    return False
 
 
 def _filter_rows_by_time(
     rows: list[dict[str, str]],
-    date_cols: list[str],
-    target_year: str | None,
-    target_month: int | None,
-    target_quarter: int | None = None,
+    date_cols: tuple[str, ...],
+    t_filter: TimeFilter,
 ) -> tuple[list[dict[str, str]], str]:
-    if not date_cols or (
-        not target_year and not target_month and not target_quarter
-    ):
+    if not date_cols or not t_filter.is_active:
         return rows, f"All Rows ({len(rows)})"
 
     primary_col = date_cols[0]
-
-    def _matches(row: dict[str, str], cols: list[str]) -> bool:
-        for c in cols:
-            yr, mo = parse_year_month(str(row.get(c, "")))
-            if target_year and yr != target_year:
-                continue
-            if target_month and mo != target_month:
-                continue
-            if target_quarter and (mo is None or _month_to_quarter(mo) != target_quarter):
-                continue
-            if yr is not None or mo is not None:
-                return True
-        return False
-
-    matched = [r for r in rows if _matches(r, [primary_col])]
+    matched = [r for r in rows if row_matches_time_filter(r, (primary_col,), t_filter)]
     col_label = compact_header_label(primary_col, 32)
     if not matched and len(date_cols) > 1:
-        matched = [r for r in rows if _matches(r, date_cols)]
+        matched = [r for r in rows if row_matches_time_filter(r, date_cols, t_filter)]
         col_label = "Date columns"
 
-    parts: list[str] = []
-    if target_year:
-        parts.append(f"Year={target_year}")
-    if target_quarter:
-        parts.append(f"Quarter=Q{target_quarter}")
-    if target_month:
-        parts.append(f"Month={target_month:02d}")
-    filter_desc = ", ".join(parts)
     return (
         matched,
-        f"Filtered ({filter_desc} via '{col_label}'): {len(matched)} of {len(rows)} rows",
+        f"Filtered ({t_filter.format_label()} via '{col_label}'): {len(matched)} of {len(rows)} rows",
     )
 
 
 def _build_sex_crosstab_lines(
     rows: list[dict[str, str]],
-    headers: list[str],
-    sex_col: str,
-    name_col: str | None,
+    schema: WorkbookSchema,
     scope_label: str,
 ) -> list[str]:
-    if not rows:
+    if not rows or not schema.sex_col:
         return []
-    groups: dict[str, list[dict[str, str]]] = {}
+    groups: dict[str, list[dict[str, str]]] = defaultdict(list)
     for r in rows:
-        grp = _normalize_sex(str(r.get(sex_col, "")))
-        groups.setdefault(grp, []).append(r)
+        groups[_normalize_sex(str(r.get(schema.sex_col, "")))].append(r)
 
     group_order = [g for g in ("Male", "Female") if g in groups] + [
         g for g in sorted(groups) if g not in ("Male", "Female")
     ]
+    total_rows = len(rows)
     out: list[str] = [f"\n[Cross-Tab by Sex — {scope_label}]:"]
     out.append(
         "  Total Rows by Sex: "
-        + ", ".join(f"{g}={len(groups[g])}" for g in group_order)
+        + ", ".join(
+            f"{g}={len(groups[g])} ({len(groups[g]) / total_rows * 100:.1f}%)"
+            for g in group_order
+        )
     )
 
+    name_col = schema.primary_name
     if name_col:
-        uniq_by_sex: list[str] = []
-        for g in group_order:
-            names = {
-                _normalize_client_name(str(r.get(name_col, "")))
-                for r in groups[g]
-                if is_non_empty_entry(str(r.get(name_col, "")))
-            }
-            uniq_by_sex.append(f"{g}={len(names)}")
+        uniq_by_sex = [
+            f"{g}={len({_normalize_client_name(str(r.get(name_col, ''))) for r in groups[g] if is_non_empty_entry(str(r.get(name_col, '')))})}"
+            for g in group_order
+        ]
         out.append("  Unique Clients by Sex: " + ", ".join(uniq_by_sex))
 
-    skip_hints = (
-        "_tab",
-        "name",
-        "time of duty",
-        "date",
-        "sex",
-        "gender",
-        "column_",
-    )
     metric_cols = [
         h
-        for h in headers
-        if h != sex_col
-        and not any(hint in h.lower() for hint in skip_hints)
+        for h in schema.headers
+        if h != schema.sex_col
+        and not any(hint in h.lower() for hint in _SKIP_METRIC_HINTS)
     ]
-
     table_rows: list[str] = []
+    full_coverage_cols: list[str] = []
+
     for col in metric_cols:
-        per_group_rows: dict[str, int] = {}
-        per_group_sum: dict[str, float] = {}
-        per_group_clients: dict[str, set[str]] = {g: set() for g in group_order}
-        all_numeric = True
-        any_present = False
-
-        for g in group_order:
-            cnt = 0
-            num_sum = 0.0
-            for r in groups[g]:
-                raw_val = str(r.get(col, "")).strip()
-                if is_non_empty_entry(raw_val):
-                    cnt += 1
-                    any_present = True
-                    if name_col:
-                        raw_n = str(r.get(name_col, "")).strip()
-                        if is_non_empty_entry(raw_n):
-                            per_group_clients[g].add(_normalize_client_name(raw_n))
-                    cleaned_num = raw_val.replace(",", "").replace("₱", "").strip()
-                    try:
-                        num_sum += float(cleaned_num)
-                    except ValueError:
-                        all_numeric = False
-            per_group_rows[g] = cnt
-            per_group_sum[g] = num_sum
-
-        if not any_present:
-            continue
-
-        short_col = compact_header_label(col, 48)
-        total_c = sum(per_group_rows.values())
-        all_col_clients = (
-            set().union(*per_group_clients.values()) if name_col else set()
+        line, covered_all = _format_sex_metric_column(
+            col, groups, group_order, name_col, total_rows
         )
-        uniq_suffix = (
-            " (unique clients: "
-            + ", ".join(f"{g}={len(per_group_clients[g])}" for g in group_order)
-            + f", Total={len(all_col_clients)})"
-            if name_col and all_col_clients and len(all_col_clients) < total_c
-            else ""
-        )
-
-        if all_numeric and any(
-            per_group_sum[g] != per_group_rows[g] for g in group_order
-        ):
-            stats = " | ".join(
-                f"{g}: rows={per_group_rows[g]}, sum={per_group_sum[g]:,.0f}"
-                if per_group_sum[g].is_integer()
-                else f"{g}: rows={per_group_rows[g]}, sum={per_group_sum[g]:,.2f}"
-                for g in group_order
-            )
-        else:
-            stats = (
-                " | ".join(f"{g}={per_group_rows[g]}" for g in group_order)
-                + f" | Total={total_c}"
-            )
-        table_rows.append(f"  - {short_col}: {stats}{uniq_suffix}")
+        if line:
+            table_rows.append(line)
+        if covered_all:
+            full_coverage_cols.append(compact_header_label(col, 36))
 
     if table_rows:
         out.append("  Exact Column / Service Counts by Sex:")
         out.extend(table_rows)
+    if full_coverage_cols:
+        out.append(
+            f"  100% Row Coverage Columns ({len(full_coverage_cols)}): "
+            + ", ".join(full_coverage_cols[:12])
+        )
     return out
+
+
+def _format_sex_metric_column(
+    col: str,
+    groups: dict[str, list[dict[str, str]]],
+    group_order: list[str],
+    name_col: str | None,
+    total_scope_rows: int,
+) -> tuple[str | None, bool]:
+    per_group_rows: dict[str, int] = {}
+    per_group_sum: dict[str, float] = {}
+    per_group_clients: dict[str, set[str]] = {g: set() for g in group_order}
+    all_numeric = True
+    any_present = False
+
+    for g in group_order:
+        cnt = 0
+        num_sum = 0.0
+        for r in groups[g]:
+            raw_val = str(r.get(col, "")).strip()
+            if not is_non_empty_entry(raw_val):
+                continue
+            cnt += 1
+            any_present = True
+            if name_col:
+                raw_n = str(r.get(name_col, "")).strip()
+                if is_non_empty_entry(raw_n):
+                    per_group_clients[g].add(_normalize_client_name(raw_n))
+            parsed_num = _try_parse_float(raw_val)
+            if parsed_num is not None:
+                num_sum += parsed_num
+            else:
+                all_numeric = False
+        per_group_rows[g] = cnt
+        per_group_sum[g] = num_sum
+
+    if not any_present:
+        return None, False
+
+    short_col = compact_header_label(col, 48)
+    total_c = sum(per_group_rows.values())
+    all_col_clients = set().union(*per_group_clients.values()) if name_col else set()
+    uniq_suffix = (
+        " (unique clients: "
+        + ", ".join(f"{g}={len(per_group_clients[g])}" for g in group_order)
+        + f", Total={len(all_col_clients)})"
+        if name_col and all_col_clients and len(all_col_clients) < total_c
+        else ""
+    )
+
+    if all_numeric and any(per_group_sum[g] != per_group_rows[g] for g in group_order):
+        stats = " | ".join(
+            f"{g}: rows={per_group_rows[g]}, sum={per_group_sum[g]:,.0f}"
+            if per_group_sum[g].is_integer()
+            else f"{g}: rows={per_group_rows[g]}, sum={per_group_sum[g]:,.2f}"
+            for g in group_order
+        )
+    else:
+        stats = (
+            " | ".join(f"{g}={per_group_rows[g]}" for g in group_order)
+            + f" | Total={total_c}"
+        )
+    return f"  - {short_col}: {stats}{uniq_suffix}", (total_c == total_scope_rows)
 
 
 def _build_tab_crosstab_lines(
     tab_rows: dict[str, list[dict[str, str]]],
-    headers: list[str],
-    sex_col: str | None,
-    name_col: str | None,
+    schema: WorkbookSchema,
 ) -> list[str]:
     """Computes per-tab breakdowns (rows, unique clients, sex split, and key categories) for multi-tab sheets."""
     if len(tab_rows) <= 1:
         return []
     out: list[str] = ["\n  [Per-Tab Detailed Breakdown]:"]
     cat_col_hints = (
-        "province",
-        "municipality",
-        "city",
-        "address",
-        "category",
-        "status",
-        "disposition",
-        "class",
-        "modality",
-        "service",
+        "province", "municipality", "city", "address", "category",
+        "status", "disposition", "class", "modality", "service",
     )
     extra_cat_cols = [
         h
-        for h in headers
-        if h not in {"_Tab", sex_col, name_col}
+        for h in schema.headers
+        if h not in {"_Tab", schema.sex_col, schema.primary_name}
         and any(k in h.lower() for k in cat_col_hints)
     ][:4]
 
     for t_name, t_list in tab_rows.items():
         parts: list[str] = [f"rows={len(t_list)}"]
-        if name_col:
+        if schema.primary_name:
             u_names = {
-                _normalize_client_name(str(r.get(name_col, "")))
+                _normalize_client_name(str(r.get(schema.primary_name, "")))
                 for r in t_list
-                if is_non_empty_entry(str(r.get(name_col, "")))
+                if is_non_empty_entry(str(r.get(schema.primary_name, "")))
             }
             parts.append(f"unique_clients={len(u_names)}")
-        if sex_col:
-            s_counts: dict[str, int] = {}
-            for r in t_list:
-                g = _normalize_sex(str(r.get(sex_col, "")))
-                s_counts[g] = s_counts.get(g, 0) + 1
+        if schema.sex_col:
+            s_counts = Counter(
+                _normalize_sex(str(r.get(schema.sex_col, ""))) for r in t_list
+            )
             parts.append(
                 "sex=("
                 + ", ".join(f"{k}={v}" for k, v in sorted(s_counts.items()))
                 + ")"
             )
         for c_col in extra_cat_cols:
-            c_freq: dict[str, int] = {}
-            for r in t_list:
-                rv = str(r.get(c_col, "")).strip()
-                if is_non_empty_entry(rv) and len(rv) <= 40:
-                    c_freq[rv] = c_freq.get(rv, 0) + 1
+            c_freq = Counter(
+                str(r.get(c_col, "")).strip()
+                for r in t_list
+                if is_non_empty_entry(str(r.get(c_col, "")))
+                and len(str(r.get(c_col, "")).strip()) <= 40
+            )
             if 1 <= len(c_freq) <= 12:
                 top_c = sorted(c_freq.items(), key=lambda kv: (-kv[1], kv[0]))[:6]
                 short_c = compact_header_label(c_col, 24)
                 parts.append(
-                    f"{short_c}=("
-                    + ", ".join(f"{k}:{v}" for k, v in top_c)
-                    + ")"
+                    f"{short_c}=(" + ", ".join(f"{k}:{v}" for k, v in top_c) + ")"
                 )
         out.append(f"    - Tab '{t_name}': " + " | ".join(parts))
     return out
@@ -423,53 +557,40 @@ def _build_tab_crosstab_lines(
 
 def _build_query_value_filter_lines(
     rows: list[dict[str, str]],
-    headers: list[str],
+    schema: WorkbookSchema,
     query: str,
-    sex_col: str | None,
-    name_cols: list[str],
-    date_cols: list[str],
 ) -> list[str]:
-    """Detects specific cell values mentioned in the user's query (e.g. a province, client name, phase) and profiles matching rows."""
-    cleaned_q = re.sub(r"@[a-zA-Z0-9_-]+", "", (query or "")).strip().lower()
+    """Detects specific cell values mentioned in the user's query and profiles matching rows."""
+    cleaned_q = _MENTION_RE.sub("", (query or "")).strip().lower()
     if len(cleaned_q) < 3 or not rows:
         return []
 
-    ignore_terms = {
-        "male", "female", "sex", "gender", "all", "total", "count", "rows",
-        "row", "sheet", "sheets", "tab", "tabs", "table", "chart", "graph",
-        "dashboard", "make", "show", "give", "list", "please", "provide",
-        "breakdown", "summary", "unique", "client", "clients", "patient",
-        "patients", "service", "services", "year", "month", "date", "2024",
-        "2025", "2026", "only", "separate", "the", "and", "for", "from", "with",
-    }
-
     matched_filters: list[tuple[str, str, list[dict[str, str]]]] = []
-    for col in headers:
-        if col == "_Tab" or col == sex_col or col in date_cols:
+    for col in schema.headers:
+        if col == "_Tab" or col == schema.sex_col or col in schema.date_cols:
             continue
-        val_buckets: dict[str, list[dict[str, str]]] = {}
+        val_buckets: dict[str, list[dict[str, str]]] = defaultdict(list)
         display_val: dict[str, str] = {}
         for r in rows:
             raw_v = str(r.get(col, "")).strip()
             if not is_non_empty_entry(raw_v) or len(raw_v) < 3 or len(raw_v) > 64:
                 continue
             low_v = raw_v.lower()
-            val_buckets.setdefault(low_v, []).append(r)
+            val_buckets[low_v].append(r)
             display_val.setdefault(low_v, raw_v)
 
         for low_v, bucket in val_buckets.items():
-            if low_v in ignore_terms:
+            if low_v in _IGNORE_QUERY_TERMS:
                 continue
             matched = low_v in cleaned_q
-            if not matched and col in name_cols:
+            if not matched and col in schema.name_cols:
                 tokens = [
                     t
-                    for t in re.split(r"[^a-z0-9]+", low_v)
-                    if len(t) >= 4 and t not in ignore_terms
+                    for t in _NON_ALNUM_RE.split(low_v)
+                    if len(t) >= 4 and t not in _IGNORE_QUERY_TERMS
                 ]
                 matched = any(
-                    re.search(rf"\b{re.escape(tok)}\b", cleaned_q)
-                    for tok in tokens
+                    re.search(rf"\b{re.escape(tok)}\b", cleaned_q) for tok in tokens
                 )
             if matched and 0 < len(bucket) < len(rows):
                 matched_filters.append((col, display_val[low_v], bucket))
@@ -486,191 +607,207 @@ def _build_query_value_filter_lines(
         out.append(
             f"    * Filter `{short_col} == '{disp_v}'`: {len(subset)} matching rows (out of {len(rows)})"
         )
-        out.extend(_profile_all_columns(subset, headers, name_cols, date_cols))
+        out.extend(_profile_all_columns(subset, schema))
     return out
+
+
+def _profile_date_rollups(
+    rows: list[dict[str, str]],
+    primary_date: str | None,
+) -> list[str]:
+    if not primary_date:
+        return []
+    year_counts: Counter[str] = Counter()
+    quarter_counts: Counter[str] = Counter()
+    semester_counts: Counter[str] = Counter()
+    ym_counts: Counter[str] = Counter()
+    for r in rows:
+        yr, mo = parse_year_month(str(r.get(primary_date, "")))
+        if yr:
+            year_counts[yr] += 1
+            if mo:
+                quarter_counts[f"{yr}-Q{_month_to_quarter(mo)}"] += 1
+                semester_counts[f"{yr}-{'H1' if mo <= 6 else 'H2'}"] += 1
+                ym_counts[f"{yr}-{mo:02d}"] += 1
+
+    lines: list[str] = []
+    if year_counts:
+        short_d = compact_header_label(primary_date, 32)
+        lines.append(
+            f"  Rows by Year ('{short_d}'): "
+            + ", ".join(f"{y}={c}" for y, c in sorted(year_counts.items()))
+        )
+    if quarter_counts:
+        lines.append(
+            "  Rows by Quarter: "
+            + ", ".join(f"{q}={c}" for q, c in sorted(quarter_counts.items()))
+        )
+    if semester_counts:
+        lines.append(
+            "  Rows by Semester: "
+            + ", ".join(f"{s}={c}" for s, c in sorted(semester_counts.items()))
+        )
+    if 1 < len(ym_counts) <= 36:
+        lines.append(
+            "  Rows by Month (YYYY-MM): "
+            + ", ".join(f"{ym}={c}" for ym, c in sorted(ym_counts.items()))
+        )
+    return lines
+
+
+def _profile_client_attendance(
+    rows: list[dict[str, str]],
+    schema: WorkbookSchema,
+) -> tuple[int, list[str]]:
+    primary_name = schema.primary_name
+    if not primary_name:
+        return 0, []
+
+    footprints: dict[str, ClientFootprint] = {}
+    for r in rows:
+        raw_n = str(r.get(primary_name, "")).strip()
+        if not is_non_empty_entry(raw_n):
+            continue
+        norm_n = _normalize_client_name(raw_n)
+        fp = footprints.get(norm_n)
+        if fp is None:
+            fp = ClientFootprint(display_name=raw_n)
+            footprints[norm_n] = fp
+        fp.total_rows += 1
+        tab_v = str(r.get("_Tab", "")).strip()
+        if tab_v:
+            fp.tabs.add(tab_v)
+        if schema.stay_col:
+            stay_num = _try_parse_float(str(r.get(schema.stay_col, "")))
+            if stay_num is not None and (fp.max_stay is None or stay_num > fp.max_stay):
+                fp.max_stay = stay_num
+
+    if not footprints:
+        return 0, []
+
+    total_unique = len(footprints)
+    total_named = sum(fp.total_rows for fp in footprints.values())
+    short_n = compact_header_label(primary_name, 32)
+    top_clients = sorted(
+        footprints.items(), key=lambda kv: (-kv[1].total_rows, kv[0])
+    )[:30]
+    readout_parts: list[str] = []
+    for _key, fp in top_clients:
+        detail = f"{fp.total_rows} row{'s' if fp.total_rows != 1 else ''}"
+        if fp.max_stay is not None:
+            detail += f", max_stay={fp.max_stay:.0f}d"
+        if fp.tabs and len(fp.tabs) <= 3:
+            detail += f" in {'/'.join(sorted(fp.tabs))}"
+        readout_parts.append(f"{fp.display_name} ({detail})")
+
+    return total_unique, [
+        f"  Unique Clients in '{short_n}': {total_unique} unique clients across {total_named} rows",
+        "  Client Attendance / Record Counts: " + ", ".join(readout_parts),
+    ]
+
+
+def _profile_single_column(
+    col: str,
+    rows: list[dict[str, str]],
+    primary_name: str | None,
+    total_unique_clients: int,
+) -> tuple[str | None, bool]:
+    freq: Counter[str] = Counter()
+    cat_clients: dict[str, set[str]] = defaultdict(set)
+    numeric_vals: list[float] = []
+    non_empty = 0
+
+    for r in rows:
+        raw = str(r.get(col, "")).strip()
+        if not is_non_empty_entry(raw):
+            continue
+        non_empty += 1
+        parsed_num = _try_parse_float(raw)
+        if parsed_num is not None:
+            numeric_vals.append(parsed_num)
+        if len(raw) <= 64:
+            freq[raw] += 1
+            if primary_name:
+                rn = str(r.get(primary_name, "")).strip()
+                if is_non_empty_entry(rn):
+                    cat_clients[raw].add(_normalize_client_name(rn))
+
+    short_col = compact_header_label(col, 44)
+    if non_empty == 0:
+        return short_col, True
+
+    if _AGE_HEADER_RE.search(col) and numeric_vals:
+        brackets = Counter(_age_to_bracket(av) for av in numeric_vals if 0 < av < 120)
+        avg_age = sum(numeric_vals) / len(numeric_vals)
+        bracket_str = ", ".join(
+            f"{k}={v} ({v / len(numeric_vals) * 100:.0f}%)"
+            for k, v in sorted(brackets.items(), key=lambda kv: (-kv[1], kv[0]))
+        )
+        return (
+            f"  Column '{short_col}' ({non_empty} filled): avg={avg_age:.1f}, "
+            f"min={min(numeric_vals):.0f}, max={max(numeric_vals):.0f} | Age Brackets: {bracket_str}",
+            False,
+        )
+
+    is_mostly_numeric = len(numeric_vals) >= max(3, int(non_empty * 0.75))
+    if is_mostly_numeric and len(freq) > 12:
+        total_s = sum(numeric_vals)
+        avg_s = total_s / len(numeric_vals)
+        return (
+            f"  Column '{short_col}': {non_empty} active rows | "
+            f"sum={total_s:,.2f}, avg={avg_s:,.2f}, min={min(numeric_vals):,.2f}, max={max(numeric_vals):,.2f}",
+            False,
+        )
+
+    if 1 <= len(freq) <= 45:
+        top_items = sorted(freq.items(), key=lambda kv: (-kv[1], kv[0]))[:20]
+        show_uniq = (
+            primary_name is not None
+            and total_unique_clients > 0
+            and len(rows) > total_unique_clients
+        )
+        breakdown = ", ".join(
+            f"{k}={v} ({len(cat_clients.get(k, set()))} uniq)"
+            if show_uniq and len(cat_clients.get(k, set())) < v
+            else f"{k}={v}"
+            for k, v in top_items
+        )
+        return f"  Column '{short_col}' ({non_empty}/{len(rows)} rows): {breakdown}", False
+
+    return (
+        f"  Column '{short_col}': {non_empty}/{len(rows)} active rows ({len(freq)} distinct values)",
+        False,
+    )
 
 
 def _profile_all_columns(
     rows: list[dict[str, str]],
-    headers: list[str],
-    name_cols: list[str],
-    date_cols: list[str],
+    schema: WorkbookSchema,
 ) -> list[str]:
-    """Profiles 100% of active columns (counts, unique clients, dates/quarters, age brackets, categories, numeric sums, and completeness)."""
-    lines: list[str] = []
+    """Profiles 100% of active columns (dates/quarters, clients/stay, age brackets, categories, numerics, completeness)."""
     if not rows:
-        return lines
+        return []
+    lines = _profile_date_rollups(rows, schema.primary_date)
+    total_unique_clients, client_lines = _profile_client_attendance(rows, schema)
+    lines.extend(client_lines)
 
-    primary_name = name_cols[0] if name_cols else None
-
-    # 1. Date distributions (by Year, Quarter, Semester, and YYYY-MM)
-    if date_cols:
-        primary_date = date_cols[0]
-        year_counts: dict[str, int] = {}
-        quarter_counts: dict[str, int] = {}
-        semester_counts: dict[str, int] = {}
-        ym_counts: dict[str, int] = {}
-        for r in rows:
-            yr, mo = parse_year_month(str(r.get(primary_date, "")))
-            if yr:
-                year_counts[yr] = year_counts.get(yr, 0) + 1
-                if mo:
-                    q_num = _month_to_quarter(mo)
-                    q_key = f"{yr}-Q{q_num}"
-                    quarter_counts[q_key] = quarter_counts.get(q_key, 0) + 1
-                    sem_key = f"{yr}-{'H1' if mo <= 6 else 'H2'}"
-                    semester_counts[sem_key] = semester_counts.get(sem_key, 0) + 1
-                    ym_key = f"{yr}-{mo:02d}"
-                    ym_counts[ym_key] = ym_counts.get(ym_key, 0) + 1
-        if year_counts:
-            short_d = compact_header_label(primary_date, 32)
-            lines.append(
-                f"  Rows by Year ('{short_d}'): "
-                + ", ".join(f"{y}={c}" for y, c in sorted(year_counts.items()))
-            )
-        if quarter_counts:
-            lines.append(
-                "  Rows by Quarter: "
-                + ", ".join(f"{q}={c}" for q, c in sorted(quarter_counts.items()))
-            )
-        if semester_counts:
-            lines.append(
-                "  Rows by Semester: "
-                + ", ".join(f"{s}={c}" for s, c in sorted(semester_counts.items()))
-            )
-        if 1 < len(ym_counts) <= 36:
-            lines.append(
-                "  Rows by Month (YYYY-MM): "
-                + ", ".join(f"{ym}={c}" for ym, c in sorted(ym_counts.items()))
-            )
-
-    # 2. Unique Client / Patient Name Deduplication & Top Attendance
-    total_unique_clients = 0
-    if primary_name:
-        client_freq: dict[str, int] = {}
-        display_names: dict[str, str] = {}
-        client_tabs: dict[str, set[str]] = {}
-        for r in rows:
-            raw_n = str(r.get(primary_name, "")).strip()
-            if not is_non_empty_entry(raw_n):
-                continue
-            norm_n = _normalize_client_name(raw_n)
-            client_freq[norm_n] = client_freq.get(norm_n, 0) + 1
-            display_names.setdefault(norm_n, raw_n)
-            tab_v = str(r.get("_Tab", "")).strip()
-            if tab_v:
-                client_tabs.setdefault(norm_n, set()).add(tab_v)
-
-        if client_freq:
-            total_unique_clients = len(client_freq)
-            short_n = compact_header_label(primary_name, 32)
-            total_named = sum(client_freq.values())
-            lines.append(
-                f"  Unique Clients in '{short_n}': {total_unique_clients} unique clients across {total_named} rows"
-            )
-            top_clients = sorted(
-                client_freq.items(), key=lambda kv: (-kv[1], kv[0])
-            )[:30]
-            client_readout = ", ".join(
-                f"{display_names[k]} ({v} row{'s' if v != 1 else ''}"
-                + (
-                    f" in {'/'.join(sorted(client_tabs[k]))}"
-                    if k in client_tabs and len(client_tabs[k]) <= 3
-                    else ""
-                )
-                + ")"
-                for k, v in top_clients
-            )
-            lines.append(f"  Client Attendance / Record Counts: {client_readout}")
-
-    # 3. Every remaining column (including Age Brackets, Unique Clients per Category, Numeric Stats, and Completeness)
     empty_cols: list[str] = []
-    for col in headers:
+    for col in schema.headers:
         if col == "_Tab":
             continue
-        freq: dict[str, int] = {}
-        cat_clients: dict[str, set[str]] = {}
-        numeric_vals: list[float] = []
-        non_empty = 0
-        for r in rows:
-            raw = str(r.get(col, "")).strip()
-            if not is_non_empty_entry(raw):
-                continue
-            non_empty += 1
-            cleaned_num = raw.replace(",", "").replace("₱", "").strip()
-            try:
-                numeric_vals.append(float(cleaned_num))
-            except ValueError:
-                pass
-            if len(raw) <= 64:
-                freq[raw] = freq.get(raw, 0) + 1
-                if primary_name:
-                    rn = str(r.get(primary_name, "")).strip()
-                    if is_non_empty_entry(rn):
-                        cat_clients.setdefault(raw, set()).add(
-                            _normalize_client_name(rn)
-                        )
-
-        short_col = compact_header_label(col, 44)
-        if non_empty == 0:
-            empty_cols.append(short_col)
-            continue
-
-        is_age_col = bool(re.search(r"\bage\b", col.lower()))
-        if is_age_col and numeric_vals:
-            brackets: dict[str, int] = {}
-            for av in numeric_vals:
-                if 0 < av < 120:
-                    b_label = _age_to_bracket(av)
-                    brackets[b_label] = brackets.get(b_label, 0) + 1
-            avg_age = sum(numeric_vals) / len(numeric_vals)
-            bracket_str = ", ".join(
-                f"{k}={v}"
-                for k, v in sorted(
-                    brackets.items(), key=lambda kv: (-kv[1], kv[0])
-                )
-            )
-            lines.append(
-                f"  Column '{short_col}' ({non_empty} filled): avg={avg_age:.1f}, "
-                f"min={min(numeric_vals):.0f}, max={max(numeric_vals):.0f} | Age Brackets: {bracket_str}"
-            )
-            continue
-
-        is_mostly_numeric = len(numeric_vals) >= max(3, int(non_empty * 0.75))
-        if is_mostly_numeric and len(freq) > 12:
-            total_s = sum(numeric_vals)
-            avg_s = total_s / len(numeric_vals)
-            lines.append(
-                f"  Column '{short_col}': {non_empty} active rows | "
-                f"sum={total_s:,.2f}, avg={avg_s:,.2f}, min={min(numeric_vals):,.2f}, max={max(numeric_vals):,.2f}"
-            )
-        elif 1 <= len(freq) <= 45:
-            top_items = sorted(freq.items(), key=lambda kv: (-kv[1], kv[0]))[:20]
-            show_uniq_per_cat = (
-                primary_name is not None
-                and total_unique_clients > 0
-                and len(rows) > total_unique_clients
-            )
-            breakdown = ", ".join(
-                f"{k}={v} ({len(cat_clients.get(k, set()))} uniq)"
-                if show_uniq_per_cat and len(cat_clients.get(k, set())) < v
-                else f"{k}={v}"
-                for k, v in top_items
-            )
-            lines.append(
-                f"  Column '{short_col}' ({non_empty}/{len(rows)} rows): {breakdown}"
-            )
-        else:
-            lines.append(
-                f"  Column '{short_col}': {non_empty}/{len(rows)} active rows ({len(freq)} distinct values)"
-            )
+        col_line, is_empty = _profile_single_column(
+            col, rows, schema.primary_name, total_unique_clients
+        )
+        if is_empty and col_line:
+            empty_cols.append(col_line)
+        elif col_line:
+            lines.append(col_line)
 
     if empty_cols:
         lines.append(
             f"  Unfilled / Blank Columns ({len(empty_cols)}): "
             + ", ".join(empty_cols[:15])
         )
-
     return lines
 
 
@@ -680,7 +817,7 @@ def _build_cross_workbook_client_summary(
     """Deduplicates client names across all connected workbooks in scope and identifies multi-workbook clients."""
     if len(safe_workbooks) <= 1:
         return []
-    global_clients: dict[str, dict[str, Any]] = {}
+    global_clients: dict[str, ClientFootprint] = {}
     for wb in safe_workbooks:
         title = wb.get("workbookTitle", "Untitled")
         headers: list[str] = wb.get("headers", [])
@@ -689,36 +826,36 @@ def _build_cross_workbook_client_summary(
             continue
         p_name = name_cols[0]
         for r in wb.get("rows", []):
+            if is_summary_total_row(r, headers):
+                continue
             raw_n = str(r.get(p_name, "")).strip()
             if not is_non_empty_entry(raw_n):
                 continue
             norm_n = _normalize_client_name(raw_n)
-            entry = global_clients.setdefault(
-                norm_n, {"display": raw_n, "workbooks": {}, "total_rows": 0}
-            )
-            entry["total_rows"] += 1
-            entry["workbooks"][title] = entry["workbooks"].get(title, 0) + 1
+            fp = global_clients.get(norm_n)
+            if fp is None:
+                fp = ClientFootprint(display_name=raw_n)
+                global_clients[norm_n] = fp
+            fp.total_rows += 1
+            fp.workbooks[title] += 1
 
     if not global_clients:
         return []
 
-    multi_wb = [
-        info
-        for info in global_clients.values()
-        if len(info["workbooks"]) > 1
-    ]
-    multi_wb.sort(key=lambda item: (-len(item["workbooks"]), -item["total_rows"]))
-
+    multi_wb = sorted(
+        (fp for fp in global_clients.values() if len(fp.workbooks) > 1),
+        key=lambda fp: (-len(fp.workbooks), -fp.total_rows),
+    )
     lines = [
         f"\n=== CROSS-WORKBOOK GLOBAL CLIENT DEDUPLICATION ({len(safe_workbooks)} Workbooks) ===",
         f"  Global Unique Clients Across All Connected Workbooks in Scope: {len(global_clients)}",
     ]
     if multi_wb:
         overlap_str = "; ".join(
-            f"{item['display']} ("
-            + ", ".join(f"{w}: {c} rows" for w, c in item["workbooks"].items())
+            f"{fp.display_name} ("
+            + ", ".join(f"{w}: {c} rows" for w, c in fp.workbooks.items())
             + ")"
-            for item in multi_wb[:20]
+            for fp in multi_wb[:20]
         )
         lines.append(
             f"  Clients Appearing in Multiple Workbooks ({len(multi_wb)}): {overlap_str}"
@@ -734,130 +871,98 @@ def build_comprehensive_sheet_analytics(
     if not safe_workbooks:
         return []
 
-    target_year, target_month, target_quarter = _extract_query_time_filters(query)
+    query_time_filter = extract_query_time_filter(query)
     lines: list[str] = [
         "\n[DETERMINISTIC PYTHON FULL-SHEET ANALYTICS (COMPUTED ACROSS 100% OF PERMITTED ROWS & COLUMNS)]:",
         (
             "CRITICAL RULE: Python has already scanned 100% of rows and 100% of columns below. "
-            "ALWAYS use these exact Python-computed numbers for any count, total, unique client list, "
-            "provincial breakdown, service table, year/quarter/month filter, age bracket, or chart. "
+            "ALWAYS use these exact Python-computed numbers for any count, total, percentage, unique client list, "
+            "duration/dorm stay, provincial breakdown, service table, year/quarter/month filter, age bracket, or chart. "
             "Pay attention to both Total Rows (daily attendance/entries) and Unique Clients (deduplicated people)."
         ),
     ]
-
     lines.extend(_build_cross_workbook_client_summary(safe_workbooks))
 
     for wb in safe_workbooks:
         title = wb.get("workbookTitle", "Untitled")
         mention = wb.get("mentionKey", "Sheet")
-        rows: list[dict[str, str]] = wb.get("rows", [])
+        raw_rows: list[dict[str, str]] = wb.get("rows", [])
         headers: list[str] = wb.get("headers", [])
+        schema = WorkbookSchema.from_headers(headers)
+
+        rows = [r for r in raw_rows if not is_summary_total_row(r, schema.headers)]
+        excluded_summary_count = len(raw_rows) - len(rows)
         lines.append(
-            f"\n=== PYTHON FULL-SHEET REPORT: {title} (@{mention}) — {len(rows)} Total Permitted Rows, {len(headers)} Columns ==="
+            f"\n=== PYTHON FULL-SHEET REPORT: {title} (@{mention}) — {len(rows)} Active Data Rows"
+            + (
+                f" ({excluded_summary_count} summary/total row(s) excluded from sums)"
+                if excluded_summary_count
+                else ""
+            )
+            + f", {len(headers)} Columns ==="
         )
         if not rows:
             continue
 
-        date_cols = _find_date_columns(headers)
-        sex_col = _find_sex_column(headers)
-        name_cols = _find_name_columns(headers)
-        primary_name = name_cols[0] if name_cols else None
-
         # 1. Per-Tab breakdown (rows + unique clients per tab)
-        tab_rows: dict[str, list[dict[str, str]]] = {}
+        tab_rows: dict[str, list[dict[str, str]]] = defaultdict(list)
         for r in rows:
-            t_name = str(r.get("_Tab", "")).strip() or "Primary Tab"
-            tab_rows.setdefault(t_name, []).append(r)
+            tab_rows[str(r.get("_Tab", "")).strip() or "Primary Tab"].append(r)
         if len(tab_rows) > 1:
-            tab_summaries: list[str] = []
-            for t_name, t_list in tab_rows.items():
-                if primary_name:
-                    u_names = {
-                        _normalize_client_name(str(r.get(primary_name, "")))
-                        for r in t_list
-                        if is_non_empty_entry(str(r.get(primary_name, "")))
-                    }
-                    tab_summaries.append(
-                        f"{t_name}: {len(t_list)} rows ({len(u_names)} unique clients)"
-                    )
-                else:
-                    tab_summaries.append(f"{t_name}: {len(t_list)} rows")
-            lines.append("  Per-Tab Breakdown: " + " | ".join(tab_summaries))
-            lines.extend(
-                _build_tab_crosstab_lines(
-                    tab_rows,
-                    headers,
-                    sex_col=sex_col,
-                    name_col=primary_name,
+            tab_summaries = [
+                f"{t_name}: {len(t_list)} rows"
+                + (
+                    f" ({len({_normalize_client_name(str(r.get(schema.primary_name, ''))) for r in t_list if is_non_empty_entry(str(r.get(schema.primary_name, '')))})} unique clients)"
+                    if schema.primary_name
+                    else ""
                 )
-            )
+                for t_name, t_list in tab_rows.items()
+            ]
+            lines.append("  Per-Tab Breakdown: " + " | ".join(tab_summaries))
+            lines.extend(_build_tab_crosstab_lines(tab_rows, schema))
 
         # 2. Full Workbook Profile (100% of rows, 100% of columns)
         lines.append(f"\n  [Overall All-Rows Profile ({len(rows)} rows)]:")
-        lines.extend(_profile_all_columns(rows, headers, name_cols, date_cols))
-
-        # 2b. Query-specific value filter profile (e.g. specific client, province, phase, or modality)
-        lines.extend(
-            _build_query_value_filter_lines(
-                rows,
-                headers,
-                query=query,
-                sex_col=sex_col,
-                name_cols=name_cols,
-                date_cols=date_cols,
-            )
-        )
+        lines.extend(_profile_all_columns(rows, schema))
+        lines.extend(_build_query_value_filter_lines(rows, schema, query=query))
 
         # 3. Sex Cross-Tabulation on Overall All-Rows
-        if sex_col:
+        if schema.sex_col:
             lines.extend(
                 _build_sex_crosstab_lines(
-                    rows,
-                    headers,
-                    sex_col=sex_col,
-                    name_col=primary_name,
-                    scope_label=f"All Dates ({len(rows)} rows)",
+                    rows, schema, scope_label=f"All Dates ({len(rows)} rows)"
                 )
             )
 
         # 4. Time-Filtered Profile & Sex Cross-Tabulation (Year / Quarter / Month)
-        time_filters_to_compute: list[tuple[str | None, int | None, int | None]] = []
-        if target_year or target_month or target_quarter:
-            time_filters_to_compute.append(
-                (target_year, target_month, target_quarter)
-            )
-        elif date_cols:
+        time_filters: list[TimeFilter] = []
+        if query_time_filter.is_active:
+            time_filters.append(query_time_filter)
+        elif schema.primary_date:
             detected_years = sorted(
                 {
                     yr
                     for r in rows
-                    for yr in [parse_year_month(str(r.get(date_cols[0], "")))[0]]
+                    for yr in (parse_year_month(str(r.get(schema.primary_date, "")))[0],)
                     if yr is not None
                 }
             )
             if len(detected_years) > 1:
-                for y in detected_years[-3:]:
-                    time_filters_to_compute.append((y, None, None))
+                time_filters.extend(TimeFilter(year=y) for y in detected_years[-3:])
 
-        for y_filter, m_filter, q_filter in time_filters_to_compute:
+        for tf in time_filters:
             filtered_rows, scope_desc = _filter_rows_by_time(
-                rows, date_cols, y_filter, m_filter, q_filter
+                rows, schema.date_cols, tf
             )
             lines.append(f"\n  [{scope_desc}]:")
             if not filtered_rows:
                 lines.append("    0 matching rows.")
                 continue
-            lines.extend(
-                _profile_all_columns(filtered_rows, headers, name_cols, date_cols)
-            )
-            if sex_col:
+            lines.extend(_profile_all_columns(filtered_rows, schema))
+            if schema.sex_col:
                 lines.extend(
                     _build_sex_crosstab_lines(
-                        filtered_rows,
-                        headers,
-                        sex_col=sex_col,
-                        name_col=primary_name,
-                        scope_label=scope_desc,
+                        filtered_rows, schema, scope_label=scope_desc
                     )
                 )
 

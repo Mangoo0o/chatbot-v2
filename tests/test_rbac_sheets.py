@@ -491,5 +491,84 @@ def test_comprehensive_sheet_analytics_year_sex_tab_and_value_filters() -> None:
     assert "Filter `Province == 'La Union'`: 3 matching rows" in la_union_prompt
 
 
+def test_python_patterns_accuracy_upgrades_summary_exclusion_stay_and_date_formats() -> None:
+    """Verifies summary/TOTAL row exclusion, client punctuation normalization, max Dorm Stay, DD/MM/YYYY dates, and time-aware row sampling."""
+    from app.sheet_analytics import parse_year_month
+
+    assert parse_year_month("25/04/2025") == ("2025", 4)
+    assert parse_year_month("25/04/25") == ("2025", 4)
+    assert parse_year_month("May 1, 25") == ("2025", 5)
+
+    service = SheetService()
+    workbooks = [
+        {
+            "mentionKey": "Form_4_Residential",
+            "workbookTitle": "Form 4 - Residential",
+            "tabsSummary": "Sheet1",
+            "tabNames": ["Sheet1"],
+            "rowCount": 4,
+            "headers": [
+                "Date Rendered",
+                "Name",
+                "SEX",
+                "Age",
+                "Dorm Stay (DO NOT ENCODE HERE)",
+                "(A) Medical",
+            ],
+            "rows": [
+                {
+                    "Date Rendered": "05/01/25",
+                    "Name": "Ambrocio, Geryme Muyano Sr.",
+                    "SEX": "Male",
+                    "Age": "32",
+                    "Dorm Stay (DO NOT ENCODE HERE)": "6",
+                    "(A) Medical": "1",
+                },
+                {
+                    "Date Rendered": "05/02/25",
+                    "Name": "Ambrocio , Geryme Muyano Sr",
+                    "SEX": "Male",
+                    "Age": "32",
+                    "Dorm Stay (DO NOT ENCODE HERE)": "9",
+                    "(A) Medical": "1",
+                },
+                {
+                    "Date Rendered": "25/05/2025",
+                    "Name": "Macmac, Cynthia",
+                    "SEX": "Female",
+                    "Age": "21",
+                    "Dorm Stay (DO NOT ENCODE HERE)": "4",
+                    "(A) Medical": "1",
+                },
+                {
+                    "Date Rendered": "",
+                    "Name": "GRAND TOTAL",
+                    "SEX": "",
+                    "Age": "",
+                    "Dorm Stay (DO NOT ENCODE HERE)": "19",
+                    "(A) Medical": "3",
+                },
+            ],
+            "sharedUrl": "https://docs.google.com/spreadsheets/d/1testClinicalSheetId_0000000000000000000001/edit",
+            "spreadsheetId": "1testClinicalSheetId_0000000000000000000001",
+            "connectionState": "Connected",
+            "accessScope": "admin",
+            "lastSyncedAt": "16:00",
+        }
+    ]
+    service.set_cached_workbooks(workbooks)
+    prompt = service.build_system_instruction(
+        role="admin",
+        query="how long is the duration of stay and unique clients in May 2025 at @Form_4_Residential",
+    )
+    assert "3 Active Data Rows (1 summary/total row(s) excluded from sums)" in prompt
+    assert "2 unique clients across 3 rows" in prompt
+    assert "max_stay=9d" in prompt
+    assert "Age Brackets:" in prompt
+    assert "100% Row Coverage Columns (3): Age, Dorm Stay (DO NOT ENCODE HERE), (A) Medical" in prompt
+    assert "Filtered (Year=2025, Month=05" in prompt
+
+
+
 
 
