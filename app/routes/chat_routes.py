@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import re
 from typing import Any
 import uuid
 
@@ -17,6 +18,7 @@ from app.gemini_service import ChatStreamRequestContext, generate_chat_sse_strea
 from app.models import Conversation, Message, User
 from app.routes.admin_routes import (
     SheetLinksResponse,
+    refresh_sheet_links_from_google,
     sync_memory_cache_from_db,
 )
 from app.sheets_service import sheet_service
@@ -218,6 +220,15 @@ def stream_chat(
     """Streams a Gemini 3.8 Flash response over SSE with hidden thinking and RBAC filtering."""
     if not sheet_service.get_cached_workbooks():
         sync_memory_cache_from_db(db)
+
+    inline_mentions = re.findall(r"@([a-zA-Z0-9_-]+)", payload.message or "")
+    mentioned_sheets = {
+        key.strip().lower()
+        for key in [*payload.context_tabs, *inline_mentions]
+        if key.strip()
+    }
+    if mentioned_sheets and sheet_service.cache_age_seconds() > 30.0:
+        refresh_sheet_links_from_google(db, target_keys=mentioned_sheets)
 
     effective_role = get_effective_role(current_user)
     thread_id = payload.thread_id.strip() or f"thread-{uuid.uuid4()}"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import json
 import logging
@@ -284,26 +285,78 @@ def add_or_update_sheet_link(
     return SheetLinksResponse(workbooks=workbooks)
 
 
-@router.post("/sheets/sync", response_model=SheetLinksResponse)
-def sync_all_sheet_links(db: Session = Depends(get_db)) -> SheetLinksResponse:
-    """Re-fetches all registered Google Sheet links (auto-discovering all tabs) and updates the DB and cache."""
+def refresh_sheet_links_from_google(
+    db: Session,
+    target_keys: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Fetches live Google Sheet rows in parallel, updates PostgreSQL/SQLite, and refreshes memory cache."""
     links = db.query(SheetLink).order_by(SheetLink.created_at.asc()).all()
-    for link in links:
-        title_hint = (
+    if not links:
+        return sync_memory_cache_from_db(db)
+
+    if target_keys:
+        normalized_targets = {k.strip().lower() for k in target_keys if k.strip()}
+        links_to_sync = [
+            link
+            for link in links
+            if link.mention_key.lower() in normalized_targets
+            or link.workbook_title.lower() in normalized_targets
+        ]
+    else:
+        links_to_sync = links
+
+    if not links_to_sync:
+        return sync_memory_cache_from_db(db)
+
+    def _fetch_one(
+        link_id: str,
+        spreadsheet_id: str,
+        title_hint: str,
+        shared_url: str,
+        access_scope: str,
+    ) -> tuple[str, dict[str, Any] | None, str | None]:
+        try:
+            fetched = sheet_service.fetch_workbook_from_google(
+                spreadsheet_id=spreadsheet_id,
+                workbook_title=title_hint,
+                shared_url=shared_url,
+                requested_tabs=[],
+                access_scope=access_scope,
+            )
+            return link_id, fetched, None
+        except Exception as exc:
+            return link_id, None, type(exc).__name__
+
+    fetch_tasks = [
+        (
+            link.id,
+            link.spreadsheet_id,
             ""
             if is_placeholder_workbook_title(
                 link.workbook_title, link.spreadsheet_id
             )
-            else link.workbook_title
+            else link.workbook_title,
+            link.shared_url,
+            link.access_scope,
         )
-        try:
-            fetched = sheet_service.fetch_workbook_from_google(
-                spreadsheet_id=link.spreadsheet_id,
-                workbook_title=title_hint,
-                shared_url=link.shared_url,
-                requested_tabs=[],
-                access_scope=link.access_scope,
-            )
+        for link in links_to_sync
+    ]
+
+    results_by_id: dict[str, tuple[dict[str, Any] | None, str | None]] = {}
+    if len(fetch_tasks) == 1:
+        lid, fetched_data, err_name = _fetch_one(*fetch_tasks[0])
+        results_by_id[lid] = (fetched_data, err_name)
+    else:
+        max_workers = min(4, len(fetch_tasks))
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futures = [pool.submit(_fetch_one, *args) for args in fetch_tasks]
+            for fut in futures:
+                lid, fetched_data, err_name = fut.result()
+                results_by_id[lid] = (fetched_data, err_name)
+
+    for link in links_to_sync:
+        fetched, err_name = results_by_id.get(link.id, (None, "UnknownError"))
+        if fetched is not None:
             resolved_title = (
                 str(fetched.get("workbookTitle") or "").strip()
                 or link.workbook_title
@@ -320,17 +373,23 @@ def sync_all_sheet_links(db: Session = Depends(get_db)) -> SheetLinksResponse:
             link.rows_json = json.dumps(fetched["rows"])
             link.connection_state = "Connected"
             link.last_synced_at = fetched["lastSyncedAt"]
-        except Exception as exc:
+        else:
             logger.warning(
-                "Sync failed for sheet %s (%s): %s",
+                "Live sync failed for sheet %s (%s): %s",
                 link.workbook_title,
                 link.spreadsheet_id,
-                type(exc).__name__,
+                err_name,
             )
             link.connection_state = "Attention"
 
     db.commit()
-    workbooks = sync_memory_cache_from_db(db)
+    return sync_memory_cache_from_db(db)
+
+
+@router.post("/sheets/sync", response_model=SheetLinksResponse)
+def sync_all_sheet_links(db: Session = Depends(get_db)) -> SheetLinksResponse:
+    """Re-fetches all registered Google Sheet links in parallel and updates the DB and cache."""
+    workbooks = refresh_sheet_links_from_google(db)
     return SheetLinksResponse(workbooks=workbooks)
 
 

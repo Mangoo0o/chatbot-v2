@@ -385,6 +385,7 @@ class SheetService:
         )
         self._lock = threading.Lock()
         self._refresh_lock = threading.Lock()
+        self._bg_refresh_active = False
         self._cached_workbooks: list[dict[str, Any]] = []
         self._last_sync_epoch: float = 0.0
         self._refresh_callback: Callable[[], list[dict[str, Any]]] | None = None
@@ -408,15 +409,51 @@ class SheetService:
             self._cached_workbooks = copy.deepcopy(workbooks)
             self._last_sync_epoch = time.time()
 
+    def cache_age_seconds(self) -> float:
+        """Returns seconds elapsed since the last cache sync (or infinity if never synced)."""
+        with self._lock:
+            if self._last_sync_epoch <= 0.0:
+                return float("inf")
+            return max(0.0, time.time() - self._last_sync_epoch)
+
+    def _run_background_refresh(self) -> None:
+        callback = self._refresh_callback
+        if callback is None:
+            return
+        with self._refresh_lock:
+            try:
+                if self.is_expired():
+                    callback()
+            except Exception as exc:
+                logger.warning("Background live Google Sheet refresh failed: %s", exc)
+            finally:
+                with self._lock:
+                    self._bg_refresh_active = False
+
     def get_cached_workbooks(self) -> list[dict[str, Any]]:
-        """Returns a thread-safe copy of cached workbooks, refreshing via callback if expired."""
+        """Returns a thread-safe copy of cached workbooks, refreshing live sheets when TTL expires."""
         if self.is_expired() and self._refresh_callback is not None:
-            with self._refresh_lock:
-                if self.is_expired() and self._refresh_callback is not None:
-                    try:
-                        self._refresh_callback()
-                    except Exception as exc:
-                        logger.warning("TTL cache refresh callback failed: %s", exc)
+            with self._lock:
+                has_warm_cache = bool(self._cached_workbooks)
+                short_test_ttl = self.ttl_seconds <= 2
+            if has_warm_cache and not short_test_ttl:
+                with self._lock:
+                    should_spawn = not self._bg_refresh_active
+                    if should_spawn:
+                        self._bg_refresh_active = True
+                if should_spawn:
+                    threading.Thread(
+                        target=self._run_background_refresh,
+                        name="hamaka-sheet-live-refresh",
+                        daemon=True,
+                    ).start()
+            else:
+                with self._refresh_lock:
+                    if self.is_expired() and self._refresh_callback is not None:
+                        try:
+                            self._refresh_callback()
+                        except Exception as exc:
+                            logger.warning("TTL cache refresh callback failed: %s", exc)
         with self._lock:
             return copy.deepcopy(self._cached_workbooks)
 

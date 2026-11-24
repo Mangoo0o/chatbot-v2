@@ -58,7 +58,7 @@ def load_settings() -> Settings:
             "GOOGLE_SERVICE_ACCOUNT_JSON", ""
         ).strip(),
         sheet_cache_ttl_seconds=int(
-            os.getenv("SHEET_CACHE_TTL_SECONDS", "300").strip()
+            os.getenv("SHEET_CACHE_TTL_SECONDS", "60").strip()
         ),
         database_url=_normalize_database_url(
             os.getenv("DATABASE_URL", "sqlite:///./medaxis.db").strip()

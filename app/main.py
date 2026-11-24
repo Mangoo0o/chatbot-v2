@@ -13,8 +13,11 @@ from fastapi.staticfiles import StaticFiles
 
 from app.auth import seed_initial_admin
 from app.database import Base, SessionLocal, engine, ensure_schema_migrations
-from app.routes.admin_routes import router as admin_router
-from app.routes.admin_routes import sync_memory_cache_from_db
+from app.routes.admin_routes import (
+    refresh_sheet_links_from_google,
+    router as admin_router,
+    sync_memory_cache_from_db,
+)
 from app.routes.auth_routes import router as auth_router
 from app.routes.chat_routes import router as chat_router
 from app.sheets_service import sheet_service
@@ -24,10 +27,10 @@ STATIC_DIR = REPO_ROOT / "static"
 TEMPLATES_DIR = REPO_ROOT / "templates"
 
 
-def _refresh_sheet_cache_from_db() -> list[dict[str, Any]]:
-    """Callback registered with SheetService to reload cached workbooks from the DB on TTL expiry."""
+def _refresh_sheet_cache_from_google() -> list[dict[str, Any]]:
+    """Callback registered with SheetService to re-fetch live Google Sheets on TTL expiry."""
     with SessionLocal() as db:
-        return sync_memory_cache_from_db(db)
+        return refresh_sheet_links_from_google(db)
 
 
 @asynccontextmanager
@@ -35,7 +38,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     """Initializes database schema, seeds initial Admin user, and hydrates Google Sheet cache."""
     Base.metadata.create_all(bind=engine)
     ensure_schema_migrations(engine)
-    sheet_service.register_refresh_callback(_refresh_sheet_cache_from_db)
+    sheet_service.register_refresh_callback(_refresh_sheet_cache_from_google)
     with SessionLocal() as db:
         seed_initial_admin(db)
         sync_memory_cache_from_db(db)
