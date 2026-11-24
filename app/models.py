@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import uuid
 
 from sqlalchemy import (
+    Boolean,
     DateTime,
     ForeignKey,
     Integer,
@@ -141,4 +142,46 @@ class Message(Base):
 
     conversation: Mapped[Conversation] = relationship(
         "Conversation", back_populates="messages"
+    )
+
+
+class VerifiedKnowledge(Base):
+    """Admin-verified corrections, facts, and interpretation rules persisted across all threads."""
+
+    __tablename__ = "verified_knowledge"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=_uuid_str)
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    entry_type: Mapped[str] = mapped_column(
+        String(16), default="fact", index=True, nullable=False
+    )
+    question_pattern: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    wrong_answer: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    verified_answer: Mapped[str] = mapped_column(Text, nullable=False)
+    workbook_scope: Mapped[str] = mapped_column(
+        String(128), default="", index=True, nullable=False
+    )
+    access_scope: Mapped[str] = mapped_column(
+        String(32), default="user", index=True, nullable=False
+    )
+    is_pinned: Mapped[bool] = mapped_column(
+        Boolean, default=False, index=True, nullable=False
+    )
+    is_active: Mapped[bool] = mapped_column(
+        Boolean, default=True, index=True, nullable=False
+    )
+    expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    usage_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_used_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_by: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    updated_by: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now, onupdate=_utc_now, nullable=False
     )

@@ -72,7 +72,42 @@ export interface GoogleSheetWorkbookConfig extends Record<string, unknown> {
   sharedUrl: string;
   spreadsheetId: string;
   connectionState: 'Connected' | 'Sync Error';
+  accessScope?: UserRole;
   lastSyncedAt: string;
+}
+
+export interface VerifiedKnowledgeEntry extends Record<string, unknown> {
+  id: string;
+  title: string;
+  entry_type: 'fact' | 'rule';
+  question_pattern: string;
+  wrong_answer: string;
+  verified_answer: string;
+  workbook_scope: string;
+  access_scope: UserRole;
+  is_pinned: boolean;
+  is_active: boolean;
+  is_expired: boolean;
+  expires_at: string | null;
+  usage_count: number;
+  last_used_at: string | null;
+  created_by: string;
+  updated_by: string;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface KnowledgeConflictCandidate {
+  id: string;
+  title: string;
+  entry_type: 'fact' | 'rule';
+  question_pattern: string;
+  verified_answer: string;
+  workbook_scope: string;
+  access_scope: UserRole;
+  is_pinned: boolean;
+  expires_at: string | null;
+  similarity: number;
 }
 
 export interface ChatTurn {

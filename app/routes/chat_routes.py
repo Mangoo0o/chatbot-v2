@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session, selectinload
 from app.auth import get_current_user, get_effective_role
 from app.database import get_db
 from app.gemini_service import ChatStreamRequestContext, generate_chat_sse_stream
+from app.knowledge_service import knowledge_service
 from app.models import Conversation, Message, User
 from app.routes.admin_routes import (
     SheetLinksResponse,
@@ -29,11 +30,14 @@ router = APIRouter(prefix="/api/chat", tags=["chat"])
 class ChatStreamRequest(BaseModel):
     """Payload for streaming a chat prompt against connected Google Sheets."""
 
-    thread_id: str = Field(default="")
+    thread_id: str = Field(default="", max_length=64)
     message: str = Field(..., min_length=1)
     context_tabs: list[str] = Field(default_factory=list)
     model: str = Field(default="gemini-3.5-flash-lite")
     thinking_level: str = Field(default="low")
+    verify_mode: bool = Field(default=False)
+    previous_answer: str = Field(default="", max_length=12000)
+    force_sync: bool = Field(default=False)
 
 
 class ChatMessageOut(BaseModel):
@@ -211,6 +215,29 @@ def _resolve_or_create_conversation(
     return new_conv
 
 
+def _resolve_connected_target_keys(
+    message: str,
+    context_tabs: list[str],
+    role: str,
+) -> set[str]:
+    """Resolves @mentions and context_tabs strictly against known connected workbooks."""
+    inline_mentions = re.findall(r"(?<![\w.])@([a-zA-Z0-9_-]+)", message or "")
+    raw_targets = {
+        key.strip().lower()
+        for key in [*context_tabs, *inline_mentions]
+        if key.strip()
+    }
+    if not raw_targets:
+        return set()
+    known_keys: set[str] = set()
+    for wb in sheet_service.get_workbooks_for_role(role=role):
+        for field_name in ("mentionKey", "workbookTitle"):
+            val = str(wb.get(field_name, "")).strip().lower()
+            if val:
+                known_keys.add(val)
+    return raw_targets & known_keys
+
+
 @router.post("/stream")
 def stream_chat(
     payload: ChatStreamRequest,
@@ -220,17 +247,25 @@ def stream_chat(
     """Streams a Gemini 3.8 Flash response over SSE with hidden thinking and RBAC filtering."""
     if not sheet_service.get_cached_workbooks():
         sync_memory_cache_from_db(db)
-
-    inline_mentions = re.findall(r"@([a-zA-Z0-9_-]+)", payload.message or "")
-    mentioned_sheets = {
-        key.strip().lower()
-        for key in [*payload.context_tabs, *inline_mentions]
-        if key.strip()
-    }
-    if mentioned_sheets and sheet_service.cache_age_seconds() > 30.0:
-        refresh_sheet_links_from_google(db, target_keys=mentioned_sheets)
+    if not knowledge_service.is_hydrated():
+        knowledge_service.sync_from_db(db)
 
     effective_role = get_effective_role(current_user)
+    is_admin_verify = effective_role == "admin" and payload.verify_mode
+    is_admin_force_sync = effective_role == "admin" and (
+        payload.force_sync or payload.verify_mode
+    )
+
+    mentioned_sheets = _resolve_connected_target_keys(
+        payload.message, payload.context_tabs, effective_role
+    )
+    if is_admin_force_sync:
+        refresh_sheet_links_from_google(
+            db, target_keys=mentioned_sheets or None
+        )
+    elif mentioned_sheets and sheet_service.cache_age_seconds() > 30.0:
+        refresh_sheet_links_from_google(db, target_keys=mentioned_sheets)
+
     thread_id = payload.thread_id.strip() or f"thread-{uuid.uuid4()}"
     conv = _resolve_or_create_conversation(
         db=db,
@@ -242,17 +277,26 @@ def stream_chat(
     role_changed = any(
         msg.role_at_turn != effective_role for msg in (conv.messages or [])
     )
-    prev_interaction_id = None if role_changed else conv.previous_interaction_id
+    prev_interaction_id = (
+        None
+        if (role_changed or is_admin_verify)
+        else conv.previous_interaction_id
+    )
     safe_history = tuple(
         (msg.sender, msg.text)
         for msg in (conv.messages or [])
         if msg.role_at_turn == effective_role
     )[-6:]
 
+    stored_user_text = (
+        f"[Double-check] {payload.message}"
+        if is_admin_verify
+        else payload.message
+    )
     user_msg = Message(
         conversation_id=conv.id,
         sender="user",
-        text=payload.message,
+        text=stored_user_text,
         role_at_turn=effective_role,
     )
     db.add(user_msg)
@@ -264,11 +308,16 @@ def stream_chat(
         prompt=payload.message,
         role=effective_role,
         conversation_id=conv_id,
-        model_name=payload.model,
-        thinking_level=payload.thinking_level,
+        model_name="gemini-3.8-flash" if is_admin_verify else payload.model,
+        thinking_level="high" if is_admin_verify else payload.thinking_level,
         previous_interaction_id=prev_interaction_id,
         context_tabs=payload.context_tabs,
         recent_history=safe_history,
+        verify_mode=is_admin_verify,
+        previous_answer=payload.previous_answer if is_admin_verify else "",
+        on_knowledge_used=lambda ids: knowledge_service.record_usage(
+            db_bind, ids
+        ),
         on_complete=lambda text, int_id: _persist_assistant_turn(
             db_bind, conv_id, effective_role, text, int_id
         ),

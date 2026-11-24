@@ -27,7 +27,9 @@ import { Icon, type IconType } from '@astryxdesign/core/Icon';
 import { ClickableCard } from '@astryxdesign/core/ClickableCard';
 import { Markdown } from '@astryxdesign/core/Markdown';
 import { Timestamp } from '@astryxdesign/core/Timestamp';
+import {Button} from '@astryxdesign/core/Button';
 import {
+  AcademicCapIcon,
   BeakerIcon,
   ChevronRightIcon,
   ClipboardDocumentCheckIcon,
@@ -40,6 +42,7 @@ import type {
   ClinicalMode,
   ClinicalThread,
   ModeSuggestion,
+  UserRole,
 } from '../data/clinicalData';
 import {
   ChatChartCard,
@@ -66,6 +69,7 @@ function getSuggestionIcon(
 }
 
 export interface ChatThreadViewProps {
+  role: UserRole;
   isZeroStateLanding: boolean;
   clinicalMode: ClinicalMode;
   onChangeClinicalMode: (nextMode: ClinicalMode) => void;
@@ -78,9 +82,20 @@ export interface ChatThreadViewProps {
   composer: ReactNode;
   onSubmitPrompt: (prompt: string) => void;
   onSelectCitation: (citation: ChatTurn['sheetCitation'] | null) => void;
+  onAdminDoubleCheck?: (payload: {
+    question: string;
+    previousAnswer: string;
+    attachedTokens: string[];
+  }) => void;
+  onAdminCorrectAnswer?: (payload: {
+    question: string;
+    wrongAnswer: string;
+    attachedTokens: string[];
+  }) => void;
 }
 
 export function ChatThreadView({
+  role,
   isZeroStateLanding,
   clinicalMode,
   onChangeClinicalMode,
@@ -93,6 +108,8 @@ export function ChatThreadView({
   composer,
   onSubmitPrompt,
   onSelectCitation,
+  onAdminDoubleCheck,
+  onAdminCorrectAnswer,
 }: ChatThreadViewProps) {
   if (isZeroStateLanding) {
     return (
@@ -168,7 +185,23 @@ export function ChatThreadView({
                 : 'No Google Sheets connected yet'}
             </ChatSystemMessage>
 
-            {(activeThread?.messages ?? []).map(turn => (
+            {(activeThread?.messages ?? []).map((turn, turnIdx, allTurns) => {
+              let precedingUserTurn: ChatTurn | undefined;
+              if (turn.sender === 'assistant') {
+                for (let idx = turnIdx - 1; idx >= 0; idx -= 1) {
+                  if (allTurns[idx].sender === 'user') {
+                    precedingUserTurn = allTurns[idx];
+                    break;
+                  }
+                }
+              }
+              const rawQuestion = (precedingUserTurn?.text ?? '').replace(
+                /^\[Double-check\]\s*/i,
+                '',
+              );
+              const attachedTokens = precedingUserTurn?.attachedTokens ?? [];
+
+              return (
               <ChatMessage key={turn.id} sender={turn.sender}>
                 {turn.attachedTokens && turn.attachedTokens.length > 0 ? (
                   <HStack gap={1} wrap="wrap">
@@ -189,7 +222,10 @@ export function ChatThreadView({
                   }>
                   {turn.sender === 'assistant' ? (
                     <VStack gap={3} width="100%">
-                      {parseAssistantSegments(turn.text, isStreaming).map(
+                      {parseAssistantSegments(
+                        turn.text,
+                        isStreaming && turnIdx === allTurns.length - 1,
+                      ).map(
                         (segment, segIdx) =>
                           segment.type === 'chart' ? (
                             <ChatChartCard
@@ -213,6 +249,45 @@ export function ChatThreadView({
                     <Text>{turn.text}</Text>
                   )}
                 </ChatMessageBubble>
+
+                {role === 'admin' &&
+                turn.sender === 'assistant' &&
+                !isStreaming &&
+                turn.text.trim().length > 0 &&
+                rawQuestion.trim().length > 0 ? (
+                  <HStack gap={1} vAlign="center" wrap="wrap">
+                    {onAdminDoubleCheck ? (
+                      <Button
+                        label="Double-check"
+                        variant="ghost"
+                        size="sm"
+                        icon={<Icon icon={ShieldCheckIcon} size="sm" />}
+                        onClick={() =>
+                          onAdminDoubleCheck({
+                            question: rawQuestion,
+                            previousAnswer: turn.text,
+                            attachedTokens,
+                          })
+                        }
+                      />
+                    ) : null}
+                    {onAdminCorrectAnswer ? (
+                      <Button
+                        label="Correct & Teach"
+                        variant="ghost"
+                        size="sm"
+                        icon={<Icon icon={AcademicCapIcon} size="sm" />}
+                        onClick={() =>
+                          onAdminCorrectAnswer({
+                            question: rawQuestion,
+                            wrongAnswer: turn.text,
+                            attachedTokens,
+                          })
+                        }
+                      />
+                    ) : null}
+                  </HStack>
+                ) : null}
 
                 {turn.sheetCitation ? (
                   <ClickableCard
@@ -249,7 +324,8 @@ export function ChatThreadView({
                   </ClickableCard>
                 ) : null}
               </ChatMessage>
-            ))}
+              );
+            })}
 
             {thinkingLabel ? (
               <ChatMessage sender="assistant">

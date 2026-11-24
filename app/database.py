@@ -92,6 +92,13 @@ def ensure_schema_migrations(target_engine: Engine) -> None:
                 "ON users (approval_status, role)"
             )
         )
+        if inspector.has_table("verified_knowledge"):
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_verified_knowledge_active_scope "
+                    "ON verified_knowledge (is_active, access_scope, workbook_scope)"
+                )
+            )
 
 
 def get_db() -> Generator[Session, None, None]:

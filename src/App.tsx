@@ -71,6 +71,11 @@ import {
   UserManagementView,
   type ManagedUserAccount,
 } from './components/UserManagementView';
+import {KnowledgeMemoryView} from './components/KnowledgeMemoryView';
+import {
+  TeachCorrectionDialog,
+  type TeachCorrectionDraft,
+} from './components/TeachCorrectionDialog';
 import {ConfirmDialog} from './components/ConfirmDialog';
 
 const slashCommandTrigger: ChatComposerTrigger = {
@@ -107,7 +112,14 @@ export default function App() {
   const [isSettingsOpen, setIsSettingsOpen] = useState<boolean>(false);
   const [isUserManagementOpen, setIsUserManagementOpen] =
     useState<boolean>(false);
+  const [isKnowledgeMemoryOpen, setIsKnowledgeMemoryOpen] =
+    useState<boolean>(false);
   const [pendingUserCount, setPendingUserCount] = useState<number>(0);
+  const [knowledgeCount, setKnowledgeCount] = useState<number>(0);
+  const [knowledgeRefreshToken, setKnowledgeRefreshToken] = useState<number>(0);
+  const [teachDraft, setTeachDraft] = useState<TeachCorrectionDraft | null>(
+    null,
+  );
   const [threadPendingDelete, setThreadPendingDelete] =
     useState<ClinicalThread | null>(null);
   const [isLogoutConfirmOpen, setIsLogoutConfirmOpen] =
@@ -127,9 +139,12 @@ export default function App() {
   const syncTimerRef = useRef<number | null>(null);
   const activeThreadIdRef = useRef<string | null>(null);
   const previousUserIdRef = useRef<string | null>(null);
+  const isSubmittingRef = useRef<boolean>(false);
   const dictation = useChatDictation({inputRef: composerInputRef});
 
-  activeThreadIdRef.current = activeThreadId;
+  useEffect(() => {
+    activeThreadIdRef.current = activeThreadId;
+  }, [activeThreadId]);
 
   const role: UserRole = currentUser?.role ?? 'user';
 
@@ -198,6 +213,8 @@ export default function App() {
         setActiveThreadId(null);
         setActiveMonograph(null);
         setIsUserManagementOpen(false);
+        setIsKnowledgeMemoryOpen(false);
+        setTeachDraft(null);
         cancelInFlightOperations();
       }
     }
@@ -208,13 +225,19 @@ export default function App() {
       setActiveThreadId(null);
       setActiveMonograph(null);
       setIsUserManagementOpen(false);
+      setIsKnowledgeMemoryOpen(false);
+      setTeachDraft(null);
       setPendingUserCount(0);
+      setKnowledgeCount(0);
       return;
     }
 
     if (currentUser.role !== 'admin') {
       setIsUserManagementOpen(false);
+      setIsKnowledgeMemoryOpen(false);
+      setTeachDraft(null);
       setPendingUserCount(0);
+      setKnowledgeCount(0);
     }
 
     const controller = new AbortController();
@@ -243,17 +266,39 @@ export default function App() {
             signal: controller.signal,
           })
             .then(async res => {
-              if (!res.ok) {
+              if (!res.ok || controller.signal.aborted) {
                 return;
               }
               const data = (await res.json()) as {
                 users?: ManagedUserAccount[];
               };
-              if (Array.isArray(data.users)) {
+              if (!controller.signal.aborted && Array.isArray(data.users)) {
                 setPendingUserCount(
                   data.users.filter(u => u.approval_status === 'pending')
                     .length,
                 );
+              }
+            })
+            .catch(() => {
+              // Ignore transient errors
+            });
+
+          void fetch('/api/admin/knowledge', {
+            credentials: 'include',
+            signal: controller.signal,
+          })
+            .then(async res => {
+              if (!res.ok || controller.signal.aborted) {
+                return;
+              }
+              const data = (await res.json()) as {
+                summary?: {active?: number};
+              };
+              if (
+                !controller.signal.aborted &&
+                typeof data.summary?.active === 'number'
+              ) {
+                setKnowledgeCount(data.summary.active);
               }
             })
             .catch(() => {
@@ -558,6 +603,7 @@ export default function App() {
     setActiveThreadId(null);
     setActiveMonograph(null);
     setIsUserManagementOpen(false);
+    setIsKnowledgeMemoryOpen(false);
     setDraftValue('');
   };
 
@@ -576,9 +622,17 @@ export default function App() {
     }
   };
 
-  const submitClinicalPrompt = async (rawPrompt: string) => {
+  const submitClinicalPrompt = async (
+    rawPrompt: string,
+    options?: {
+      verifyMode?: boolean;
+      previousAnswer?: string;
+      forceSync?: boolean;
+      overrideContextTokens?: string[];
+    },
+  ) => {
     const trimmed = rawPrompt.trim();
-    if (!trimmed || isStreaming) {
+    if (!trimmed || isStreaming || isSubmittingRef.current) {
       return;
     }
 
@@ -590,10 +644,17 @@ export default function App() {
 
     if (trimmed === '/sync-sheet') {
       setDraftValue('');
+      if (role !== 'admin') {
+        setIsAuthOpen(true);
+        return;
+      }
       await handleSyncSheets();
       setIsSettingsOpen(true);
       return;
     }
+
+    isSubmittingRef.current = true;
+    try {
 
     let activeUser = currentUser;
     if (!activeUser) {
@@ -626,12 +687,19 @@ export default function App() {
     abortControllerRef.current = controller;
 
     const nowIso = new Date().toISOString();
-    const activeContextTokens = [...contextTokens];
-    const submittedTokens = activeContextTokens.map(t => `@${t}`);
+    const isVerify = Boolean(options?.verifyMode && effectiveRole === 'admin');
+    const isForceSync = Boolean(
+      (options?.forceSync || options?.verifyMode) && effectiveRole === 'admin',
+    );
+    const activeContextTokens =
+      options?.overrideContextTokens ?? [...contextTokens];
+    const submittedTokens = activeContextTokens.map(t =>
+      t.startsWith('@') ? t : `@${t}`,
+    );
     const userTurn: ChatTurn = {
       id: `user-${Date.now()}`,
       sender: 'user',
-      text: trimmed,
+      text: isVerify ? `[Double-check] ${trimmed}` : trimmed,
       timestamp: nowIso,
       roleAtTurn: effectiveRole,
       attachedTokens: submittedTokens.length > 0 ? submittedTokens : undefined,
@@ -670,10 +738,13 @@ export default function App() {
     setContextTokens([]);
     setIsStreaming(true);
     setThinkingLabel(
-      `Querying ${workbooks.length} connected Google Sheet(s) · ${activeModelConfig.shortLabel}…`,
+      isVerify
+        ? 'Double-checking with live sheet sync · Gemini 3.8 Flash (High)…'
+        : `Querying ${workbooks.length} connected Google Sheet(s) · ${activeModelConfig.shortLabel}…`,
     );
 
     const assistantTurnId = `assistant-${Date.now()}`;
+    let hasEmittedPartialChunk = false;
 
     try {
       const response = await fetch('/api/chat/stream', {
@@ -684,9 +755,12 @@ export default function App() {
         body: JSON.stringify({
           thread_id: targetThreadId,
           message: trimmed,
-          context_tabs: activeContextTokens,
-          model: activeModelConfig.id,
-          thinking_level: thinkingLevel,
+          context_tabs: activeContextTokens.map(t => t.replace(/^@/, '')),
+          model: isVerify ? 'gemini-3.8-flash' : activeModelConfig.id,
+          thinking_level: isVerify ? 'high' : thinkingLevel,
+          verify_mode: isVerify,
+          previous_answer: isVerify ? options?.previousAnswer ?? '' : '',
+          force_sync: isForceSync,
         }),
       });
 
@@ -731,6 +805,7 @@ export default function App() {
         const assistantTimestamp = new Date().toISOString();
 
         const appendAssistantChunk = (chunkText: string) => {
+          hasEmittedPartialChunk = true;
           accumulated += chunkText;
           const nextText = accumulated;
           setThinkingLabel(null);
@@ -855,6 +930,11 @@ export default function App() {
         setThinkingLabel(null);
         return;
       }
+      if (hasEmittedPartialChunk) {
+        setIsStreaming(false);
+        setThinkingLabel(null);
+        return;
+      }
     }
 
     const liveResult = queryLiveWorkbooksLocally(
@@ -864,7 +944,7 @@ export default function App() {
     );
     setThinkingLabel(null);
     const replyTurn: ChatTurn = {
-      id: assistantTurnId,
+      id: `${assistantTurnId}-fallback`,
       sender: 'assistant',
       text: liveResult.text,
       timestamp: new Date().toISOString(),
@@ -884,6 +964,9 @@ export default function App() {
       ),
     );
     setIsStreaming(false);
+    } finally {
+      isSubmittingRef.current = false;
+    }
   };
 
   const renderComposer = () => (
@@ -1000,9 +1083,15 @@ export default function App() {
             connectedSheetCount={workbooks.length}
             threads={threads}
             activeThreadId={activeThreadId}
-            isZeroStateLanding={isZeroStateLanding && !isUserManagementOpen}
+            isZeroStateLanding={
+              isZeroStateLanding &&
+              !isUserManagementOpen &&
+              !isKnowledgeMemoryOpen
+            }
             isUserManagementActive={isUserManagementOpen && role === 'admin'}
+            isKnowledgeMemoryActive={isKnowledgeMemoryOpen && role === 'admin'}
             pendingUserCount={pendingUserCount}
+            knowledgeCount={knowledgeCount}
             clinicalMode={clinicalMode}
             onStartNewChat={() => {
               setClinicalMode('consult');
@@ -1010,6 +1099,12 @@ export default function App() {
             }}
             onOpenUserManagement={() => {
               setIsUserManagementOpen(true);
+              setIsKnowledgeMemoryOpen(false);
+              setActiveMonograph(null);
+            }}
+            onOpenKnowledgeMemory={() => {
+              setIsKnowledgeMemoryOpen(true);
+              setIsUserManagementOpen(false);
               setActiveMonograph(null);
             }}
             onOpenSettings={() => setIsSettingsOpen(true)}
@@ -1020,6 +1115,7 @@ export default function App() {
             }}
             onSelectThread={threadId => {
               setIsUserManagementOpen(false);
+              setIsKnowledgeMemoryOpen(false);
               setActiveThreadId(threadId);
             }}
             onTogglePinThread={threadId =>
@@ -1051,6 +1147,8 @@ export default function App() {
                   />
                   {isUserManagementOpen && role === 'admin' ? (
                     <Heading level={1}>User Management & Access Levels</Heading>
+                  ) : isKnowledgeMemoryOpen && role === 'admin' ? (
+                    <Heading level={1}>HAMAKA Verified Memory</Heading>
                   ) : isZeroStateLanding ? (
                     <Text type="supporting" color="secondary">
                       {`${activeModelConfig.fullLabel} · ${permittedRowSummary}`}
@@ -1119,8 +1217,16 @@ export default function App() {
                 currentUserId={currentUser?.id ?? null}
                 onPendingCountChange={setPendingUserCount}
               />
+            ) : isKnowledgeMemoryOpen && role === 'admin' ? (
+              <KnowledgeMemoryView
+                workbooks={workbooks}
+                refreshToken={knowledgeRefreshToken}
+                onRequestOpenTeach={draft => setTeachDraft(draft)}
+                onKnowledgeCountChange={setKnowledgeCount}
+              />
             ) : (
               <ChatThreadView
+                role={role}
                 isZeroStateLanding={isZeroStateLanding}
                 clinicalMode={clinicalMode}
                 onChangeClinicalMode={setClinicalMode}
@@ -1135,6 +1241,42 @@ export default function App() {
                   void submitClinicalPrompt(promptText);
                 }}
                 onSelectCitation={setActiveMonograph}
+                onAdminDoubleCheck={
+                  role === 'admin'
+                    ? ({question, previousAnswer, attachedTokens}) => {
+                        void submitClinicalPrompt(question, {
+                          verifyMode: true,
+                          previousAnswer,
+                          forceSync: true,
+                          overrideContextTokens: attachedTokens.map(t =>
+                            t.replace(/^@/, ''),
+                          ),
+                        });
+                      }
+                    : undefined
+                }
+                onAdminCorrectAnswer={
+                  role === 'admin'
+                    ? ({question, wrongAnswer, attachedTokens}) => {
+                        const rawMention =
+                          question.match(/(?<![\w.])@([a-zA-Z0-9_-]+)/)?.[1] ??
+                          attachedTokens[0]?.replace(/^@/, '') ??
+                          '';
+                        const validWb = workbooks.find(
+                          wb =>
+                            wb.mentionKey.toLowerCase() ===
+                            rawMention.toLowerCase(),
+                        );
+                        setTeachDraft({
+                          draftKey: `chat-${Date.now()}`,
+                          questionPattern: question,
+                          wrongAnswer,
+                          workbookScope: validWb?.mentionKey ?? '',
+                          allowReAnswer: true,
+                        });
+                      }
+                    : undefined
+                }
               />
             )
           }
@@ -1148,6 +1290,41 @@ export default function App() {
         onAuthSuccess={user => setCurrentUser(user)}
         onRequestLogout={() => setIsLogoutConfirmOpen(true)}
       />
+
+      {role === 'admin' ? (
+        <TeachCorrectionDialog
+          isOpen={teachDraft != null}
+          onOpenChange={open => {
+            if (!open) {
+              setTeachDraft(null);
+            }
+          }}
+          draft={teachDraft}
+          workbooks={workbooks}
+          onSaved={(_savedEntry, {reAnswerQuestion, workbookScope}) => {
+            setKnowledgeRefreshToken(prev => prev + 1);
+            if (!isKnowledgeMemoryOpen) {
+              void fetch('/api/admin/knowledge', {credentials: 'include'})
+                .then(res => (res.ok ? res.json() : null))
+                .then((data: {summary?: {active?: number}} | null) => {
+                  if (typeof data?.summary?.active === 'number') {
+                    setKnowledgeCount(data.summary.active);
+                  }
+                })
+                .catch(() => {
+                  // Ignore transient errors
+                });
+            }
+            if (reAnswerQuestion) {
+              setIsKnowledgeMemoryOpen(false);
+              setIsUserManagementOpen(false);
+              void submitClinicalPrompt(reAnswerQuestion, {
+                overrideContextTokens: workbookScope ? [workbookScope] : [],
+              });
+            }
+          }}
+        />
+      ) : null}
 
       <ConfirmDialog
         isOpen={isLogoutConfirmOpen}

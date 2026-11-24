@@ -12,6 +12,7 @@ import {MoreMenu} from '@astryxdesign/core/MoreMenu';
 import {StatusDot} from '@astryxdesign/core/StatusDot';
 import {Divider} from '@astryxdesign/core/Divider';
 import {
+  AcademicCapIcon,
   PencilSquareIcon,
   Cog6ToothIcon,
   UserCircleIcon,
@@ -34,12 +35,15 @@ export interface MedAxisSidebarProps {
   isZeroStateLanding: boolean;
   clinicalMode: ClinicalMode;
   isUserManagementActive?: boolean;
+  isKnowledgeMemoryActive?: boolean;
   pendingUserCount?: number;
+  knowledgeCount?: number;
   onStartNewChat: () => void;
   onOpenSettings: () => void;
   onOpenAuth: () => void;
   onSelectProtocols: () => void;
   onOpenUserManagement?: () => void;
+  onOpenKnowledgeMemory?: () => void;
   onSelectThread: (threadId: string) => void;
   onTogglePinThread: (threadId: string) => void;
   onDeleteThread: (threadId: string) => void;
@@ -53,11 +57,14 @@ export function MedAxisSidebar({
   isZeroStateLanding,
   clinicalMode,
   isUserManagementActive = false,
+  isKnowledgeMemoryActive = false,
   pendingUserCount = 0,
+  knowledgeCount = 0,
   onStartNewChat,
   onOpenSettings,
   onOpenAuth,
   onOpenUserManagement,
+  onOpenKnowledgeMemory,
   onSelectThread,
   onTogglePinThread,
   onDeleteThread,
@@ -149,7 +156,9 @@ export function MedAxisSidebar({
                     ? 'Signed Out'
                     : role === 'admin'
                       ? 'Admin'
-                      : 'User'
+                      : role === 'staff'
+                        ? 'Staff'
+                        : 'User'
                 }
               />
             }
@@ -167,30 +176,43 @@ export function MedAxisSidebar({
           icon={PencilSquareIcon}
           isSelected={
             !isUserManagementActive &&
+            !isKnowledgeMemoryActive &&
             isZeroStateLanding &&
             clinicalMode === 'consult'
           }
           onClick={onStartNewChat}
         />
         {role === 'admin' ? (
-          <SideNavItem
-            label={
-              pendingUserCount > 0
-                ? `User Management (${pendingUserCount})`
-                : 'User Management'
-            }
-            icon={UsersIcon}
-            isSelected={isUserManagementActive}
-            onClick={onOpenUserManagement}
-            endContent={
-              pendingUserCount > 0 ? (
-                <StatusDot
-                  variant="warning"
-                  label={`${pendingUserCount} pending user approval(s)`}
-                />
-              ) : undefined
-            }
-          />
+          <>
+            <SideNavItem
+              label={
+                pendingUserCount > 0
+                  ? `User Management (${pendingUserCount})`
+                  : 'User Management'
+              }
+              icon={UsersIcon}
+              isSelected={isUserManagementActive}
+              onClick={onOpenUserManagement}
+              endContent={
+                pendingUserCount > 0 ? (
+                  <StatusDot
+                    variant="warning"
+                    label={`${pendingUserCount} pending user approval(s)`}
+                  />
+                ) : undefined
+              }
+            />
+            <SideNavItem
+              label={
+                knowledgeCount > 0
+                  ? `HAMAKA Memory (${knowledgeCount})`
+                  : 'HAMAKA Memory'
+              }
+              icon={AcademicCapIcon}
+              isSelected={isKnowledgeMemoryActive}
+              onClick={onOpenKnowledgeMemory}
+            />
+          </>
         ) : null}
       </SideNavSection>
 
@@ -203,7 +225,11 @@ export function MedAxisSidebar({
                 key={`pinned-${thread.id}`}
                 label={thread.title}
                 icon={DocumentTextIcon}
-                isSelected={activeThreadId === thread.id}
+                isSelected={
+                  !isUserManagementActive &&
+                  !isKnowledgeMemoryActive &&
+                  activeThreadId === thread.id
+                }
                 onClick={() => onSelectThread(thread.id)}
                 actions={
                   <MoreMenu
@@ -233,7 +259,11 @@ export function MedAxisSidebar({
             <SideNavItem
               key={thread.id}
               label={thread.title}
-              isSelected={activeThreadId === thread.id}
+              isSelected={
+                !isUserManagementActive &&
+                !isKnowledgeMemoryActive &&
+                activeThreadId === thread.id
+              }
               onClick={() => onSelectThread(thread.id)}
               endContent={
                 <StatusDot variant={thread.status} label={thread.statusLabel} />

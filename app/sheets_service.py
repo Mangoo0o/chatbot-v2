@@ -5,6 +5,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import copy
 import csv
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import functools
 import html as html_lib
@@ -26,6 +27,7 @@ from app.hamaka_knowledge import (
     is_about_hamaka_query,
     retrieve_reference_context,
 )
+from app.knowledge_service import knowledge_service
 from app.semantic_rag import (
     char_trigram_vector,
     score_sheet_row_semantically,
@@ -49,6 +51,14 @@ logger = logging.getLogger(__name__)
 STATIC_FULL_TABLE_MAX_ACTIVE_ROWS = 250
 STATIC_FULL_TABLE_MAX_CHARS = 80_000
 _MAX_CELL_PREVIEW_CHARS = 60
+
+
+@dataclass(frozen=True, slots=True)
+class PromptBuildResult:
+    """Immutable system instruction output paired with matched VerifiedKnowledge IDs."""
+
+    prompt: str
+    matched_knowledge_ids: tuple[str, ...] = ()
 
 RESTRICTED_COLUMN_NAMES = frozenset(
     {
@@ -1131,6 +1141,21 @@ class SheetService:
         recent_history: tuple[tuple[str, str], ...] = (),
     ) -> str:
         """Builds a compact Gemini system prompt, carrying over multi-turn sheet context when needed."""
+        return self.build_system_instruction_with_metadata(
+            role=role,
+            context_tabs=context_tabs,
+            query=query,
+            recent_history=recent_history,
+        ).prompt
+
+    def build_system_instruction_with_metadata(
+        self,
+        role: str,
+        context_tabs: list[str] | None = None,
+        query: str = "",
+        recent_history: tuple[tuple[str, str], ...] = (),
+    ) -> PromptBuildResult:
+        """Builds the Gemini system prompt and returns immutable matched knowledge metadata."""
         role_label = (role or "user").strip().upper()
         safe_workbooks = self.get_workbooks_for_role(role=role)
 
@@ -1245,38 +1270,68 @@ class SheetService:
         )
 
         if not safe_workbooks or not sheet_related:
+            active_wb_keys = {
+                str(wb.get("mentionKey", "")).lower()
+                for wb in safe_workbooks
+                if wb.get("mentionKey")
+            }
+            pinned_lines, pinned_ids = knowledge_service.build_static_pinned_lines(
+                role=role,
+                active_workbook_keys=active_wb_keys,
+            )
+            dynamic_kb_lines, dynamic_ids = (
+                knowledge_service.build_dynamic_knowledge_lines(
+                    query=query,
+                    role=role,
+                    active_workbook_keys=active_wb_keys,
+                )
+            )
             catalog = ", ".join(
                 f"@{wb.get('mentionKey', 'Sheet')} "
                 f"({wb.get('workbookTitle', 'Workbook')}, {len(wb.get('rows', []))} rows)"
                 for wb in safe_workbooks
             ) or "none for this role"
-            return "\n".join(
-                [
-                    HAMAKA_IDENTITY_LINE,
-                    f"Current Role: {role_label}",
-                    "This query does not require reading spreadsheet rows.",
-                    *_DIRECT_STYLE_RULES,
-                    "Do not mention Google Sheets, your role, or system capabilities unless relevant to the question.",
-                    (
-                        "Answer general medical questions from established clinical knowledge, "
-                        "and answer questions about HAMAKA, TRCLU, DAP AI CAPB, Citizen's Charter 2026 "
-                        "services/requirements/timelines, the 2026 Updated Pricelist & fees, "
-                        "CY 2026 OPCR Indicators Metadata, Data Analytics (DA) & Knowledge Management "
-                        "Group (KMG) Guidelines, ARTA MC 2023-05 Client Satisfaction Measurement (CSM), "
-                        "Operations Manual Book II procedures, or the Daily Census and Institutional "
-                        "Databases Directory (14 TRC databases, workflow connections, access permissions, "
-                        "request protocols, and Clients vs. Patients terminology) using the official "
-                        "reference data below (without announcing 'Based on...' or naming the file unless asked). "
-                        "Never invent patient records."
-                    ),
-                    f"Connected sheets (only mention if asked): {catalog}",
-                    "",
-                    build_hamaka_knowledge_context(query),
-                ]
+            non_sheet_lines = [
+                HAMAKA_IDENTITY_LINE,
+                f"Current Role: {role_label}",
+                "This query does not require reading spreadsheet rows.",
+                *_DIRECT_STYLE_RULES,
+                "Do not mention Google Sheets, your role, or system capabilities unless relevant to the question.",
+                (
+                    "Answer general medical questions from established clinical knowledge, "
+                    "and answer questions about HAMAKA, TRCLU, DAP AI CAPB, Citizen's Charter 2026 "
+                    "services/requirements/timelines, the 2026 Updated Pricelist & fees, "
+                    "CY 2026 OPCR Indicators Metadata, Data Analytics (DA) & Knowledge Management "
+                    "Group (KMG) Guidelines, ARTA MC 2023-05 Client Satisfaction Measurement (CSM), "
+                    "Operations Manual Book II procedures, or the Daily Census and Institutional "
+                    "Databases Directory (14 TRC databases, workflow connections, access permissions, "
+                    "request protocols, and Clients vs. Patients terminology) using the official "
+                    "reference data below (without announcing 'Based on...' or naming the file unless asked). "
+                    "Never invent patient records."
+                ),
+                f"Connected sheets (only mention if asked): {catalog}",
+                *pinned_lines,
+                "",
+                build_hamaka_knowledge_context(query),
+                *dynamic_kb_lines,
+            ]
+            return PromptBuildResult(
+                prompt="\n".join(non_sheet_lines),
+                matched_knowledge_ids=(*pinned_ids, *dynamic_ids),
             )
 
         # === STATIC PREFIX (byte-for-byte identical per role + workbook snapshot -> Gemini implicit cache) ===
+        active_wb_keys = {
+            str(wb.get("mentionKey", "")).lower()
+            for wb in safe_workbooks
+            if wb.get("mentionKey")
+        }
+        pinned_lines, pinned_ids = knowledge_service.build_static_pinned_lines(
+            role=role,
+            active_workbook_keys=active_wb_keys,
+        )
         lines = self._build_static_sheet_prompt_header(role_label)
+        lines.extend(pinned_lines)
         effective_fallback = fallback_history_query if is_followup else ""
         prepared_workbooks = prepare_workbooks(safe_workbooks)
         static_table_lines, dynamic_table_lines = (
@@ -1305,6 +1360,14 @@ class SheetService:
                 prepared=prepared_workbooks,
             )
         )
+        dynamic_kb_lines, dynamic_ids = (
+            knowledge_service.build_dynamic_knowledge_lines(
+                query=f"{query} {effective_fallback}".strip(),
+                role=role,
+                active_workbook_keys=active_wb_keys,
+            )
+        )
+        lines.extend(dynamic_kb_lines)
         if self._is_chart_request(query):
             lines.extend(
                 build_chart_candidates_context(
@@ -1334,7 +1397,10 @@ class SheetService:
             lines.append(
                 build_hamaka_knowledge_context(query, detailed=detailed_ref)
             )
-        return "\n".join(lines)
+        return PromptBuildResult(
+            prompt="\n".join(lines),
+            matched_knowledge_ids=(*pinned_ids, *dynamic_ids),
+        )
 
 
 sheet_service = SheetService()
