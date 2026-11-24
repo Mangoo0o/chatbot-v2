@@ -822,13 +822,16 @@ class SheetService:
     ) -> list[str]:
         """Formats permitted workbooks and query-ranked rows for the Gemini system instruction."""
         lines: list[str] = ["\n[LIVE GOOGLE SHEETS CONTEXT]:"]
+        per_wb_row_limit = 8 if len(safe_workbooks) > 2 else 16
         for wb in safe_workbooks:
             title = wb.get("workbookTitle", "Untitled")
             mention = wb.get("mentionKey", "Sheet")
             tabs_summary = wb.get("tabsSummary", "Primary Tab")
             headers = wb.get("headers", [])
             rows = wb.get("rows", [])
-            selected = self._select_relevant_rows(rows, query=query)
+            selected = self._select_relevant_rows(
+                rows, query=query, max_rows=per_wb_row_limit
+            )
             header_banner = (
                 f"\n=== Workbook: {title} (@{mention}) | Tabs: {tabs_summary} "
                 f"| Total Rows: {len(rows)} | Shown Rows: {len(selected)} ==="
@@ -853,14 +856,22 @@ class SheetService:
         """Builds a compact Gemini system prompt, skipping heavy sheet rows for non-sheet questions."""
         role_label = (role or "user").strip().upper()
         safe_workbooks = self.get_workbooks_for_role(role=role)
-        if context_tabs:
-            normalized_requested = {t.lower() for t in context_tabs}
-            safe_workbooks = [
+
+        inline_mentions = [
+            m.lower() for m in re.findall(r"@([a-zA-Z0-9_-]+)", query or "")
+        ]
+        requested_targets = {t.lower() for t in (context_tabs or [])} | set(
+            inline_mentions
+        )
+        if requested_targets:
+            matched_workbooks = [
                 wb
                 for wb in safe_workbooks
-                if wb.get("mentionKey", "").lower() in normalized_requested
-                or wb.get("workbookTitle", "").lower() in normalized_requested
+                if wb.get("mentionKey", "").lower() in requested_targets
+                or wb.get("workbookTitle", "").lower() in requested_targets
             ]
+            if matched_workbooks or context_tabs:
+                safe_workbooks = matched_workbooks
 
         if not safe_workbooks or not self._is_sheet_related_query(
             query=query,
