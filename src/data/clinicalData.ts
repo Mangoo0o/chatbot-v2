@@ -9,9 +9,9 @@ export const MODEL_TIER_CONFIG: Record<
   {id: string; shortLabel: string; fullLabel: string}
 > = {
   instant: {
-    id: 'gemini-3.5-flash-lite',
-    shortLabel: 'Instant',
-    fullLabel: 'Gemini 3.5 Flash-Lite (Instant)',
+    id: 'gemini-4-hydrogen',
+    shortLabel: 'Hydrogen',
+    fullLabel: 'Gemini 4 Hydrogen',
   },
   flash: {
     id: 'gemini-3.8-flash',

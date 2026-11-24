@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 
 ALLOWED_GEMINI_MODELS = frozenset(
     {
+        "gemini-4-hydrogen",
         "gemini-3.8-flash",
         "gemini-3.8-pro",
         "gemini-3.5-flash-lite",
@@ -43,7 +44,7 @@ class ChatStreamRequestContext:
     prompt: str
     role: str
     conversation_id: str
-    model_name: str = "gemini-3.5-flash-lite"
+    model_name: str = "gemini-4-hydrogen"
     previous_interaction_id: str | None = None
     context_tabs: list[str] = field(default_factory=list)
     recent_history: tuple[tuple[str, str], ...] = ()

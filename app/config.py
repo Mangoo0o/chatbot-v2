@@ -51,7 +51,7 @@ def load_settings() -> Settings:
 
     return Settings(
         gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
-        gemini_model=os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip(),
+        gemini_model=os.getenv("GEMINI_MODEL", "gemini-4-hydrogen").strip(),
         gemini_thinking_level=os.getenv("GEMINI_THINKING_LEVEL", "medium").strip(),
         google_sheet_id=os.getenv("GOOGLE_SHEET_ID", "").strip(),
         google_service_account_json=os.getenv(

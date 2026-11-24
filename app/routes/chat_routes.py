@@ -30,7 +30,7 @@ class ChatStreamRequest(BaseModel):
     thread_id: str = Field(default="")
     message: str = Field(..., min_length=1)
     context_tabs: list[str] = Field(default_factory=list)
-    model: str = Field(default="gemini-3.8-flash")
+    model: str = Field(default="gemini-4-hydrogen")
 
 
 class ChatMessageOut(BaseModel):
