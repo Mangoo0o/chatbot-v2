@@ -280,14 +280,19 @@ def _stream_gemini_interaction(
         if repeat_count > 0
         else ctx.prompt
     )
+    effective_thinking = (
+        "low"
+        if effective_model == "gemini-4-hydrogen"
+        else (settings.gemini_thinking_level or "medium")
+    )
     create_kwargs: dict[str, Any] = {
         "model": effective_model,
         "input": effective_input,
         "system_instruction": system_instruction,
         "stream": True,
-        "timeout": 12.0,
+        "timeout": 45.0,
         "generation_config": {
-            "thinking_level": settings.gemini_thinking_level or "medium",
+            "thinking_level": effective_thinking,
             "thinking_summaries": "none",
         },
     }
@@ -370,7 +375,7 @@ def _stream_fast_generate_content(
     """Streams ultra-low-latency visible tokens via models.generate_content_stream."""
     config = types.GenerateContentConfig(
         system_instruction=system_instruction,
-        http_options=types.HttpOptions(timeout=12_000),
+        http_options=types.HttpOptions(timeout=45_000),
         thinking_config=types.ThinkingConfig(
             thinking_level="MINIMAL",
             include_thoughts=False,
