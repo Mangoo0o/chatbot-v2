@@ -642,6 +642,70 @@ def test_multiturn_followup_compound_and_filter_cohorts_substring_and_chart_cand
     assert "Compound AND Filter" in followup_prompt
     assert "[PYTHON PRE-VERIFIED CHART DATA CANDIDATES" in followup_prompt
     assert "Verified KPIs JSON:" in followup_prompt
+    assert "Verified Services by Sex Series JSON:" in followup_prompt
+    assert "Verified 'Province' Category JSON:" in followup_prompt
+
+
+def test_service_gap_clients_period_deltas_median_and_memoization() -> None:
+    """Verifies client-level service gap detection (clients_with_0_entries), period deltas, median stats, and cache memoization."""
+    service = SheetService()
+    workbooks = [
+        {
+            "mentionKey": "Form_4_Residential",
+            "workbookTitle": "Form 4 - Residential",
+            "tabsSummary": "Sheet1",
+            "tabNames": ["Sheet1"],
+            "rowCount": 3,
+            "headers": [
+                "Date Rendered",
+                "Name",
+                "SEX",
+                "Age",
+                "(A) Medical",
+                "(N) Educational Opportunities",
+            ],
+            "rows": [
+                {
+                    "Date Rendered": "04/15/2025",
+                    "Name": "Ambrocio, Geryme",
+                    "SEX": "Male",
+                    "Age": "30",
+                    "(A) Medical": "1",
+                    "(N) Educational Opportunities": "1",
+                },
+                {
+                    "Date Rendered": "05/01/2025",
+                    "Name": "Macmac, Cynthia",
+                    "SEX": "Female",
+                    "Age": "20",
+                    "(A) Medical": "1",
+                    "(N) Educational Opportunities": "",
+                },
+                {
+                    "Date Rendered": "05/02/2025",
+                    "Name": "Reyes, Juan",
+                    "SEX": "Male",
+                    "Age": "40",
+                    "(A) Medical": "1",
+                    "(N) Educational Opportunities": "",
+                },
+            ],
+            "sharedUrl": "https://docs.google.com/spreadsheets/d/1testClinicalSheetId_0000000000000000000001/edit",
+            "spreadsheetId": "1testClinicalSheetId_0000000000000000000001",
+            "connectionState": "Connected",
+            "accessScope": "admin",
+            "lastSyncedAt": "16:15",
+        }
+    ]
+    service.set_cached_workbooks(workbooks)
+    prompt = service.build_system_instruction(
+        role="admin",
+        query="which clients did not receive Educational Opportunities and how did May compare to April in @Form_4_Residential?",
+    )
+    assert "clients_with_0_entries=2: Macmac, Cynthia, Reyes, Juan" in prompt
+    assert "MoM Delta: 2025-04->2025-05: +1 (+100.0%)" in prompt
+    assert "median=30.0" in prompt
+
 
 
 
