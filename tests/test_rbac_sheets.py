@@ -1084,6 +1084,75 @@ def test_daily_census_directory_knowledge_and_sheet_matching() -> None:
     assert '"PCSU"' in chart_ans
 
 
+def test_multi_sheet_prompt_size_scoping_and_compact_mode() -> None:
+    """Verifies sticky @Workbook carry-over on follow-ups, pure knowledge bypass, and compact mode when 7 sheets are connected."""
+    service = SheetService()
+    seven_sheets = [
+        {
+            "mentionKey": key,
+            "workbookTitle": title,
+            "tabsSummary": "Sheet1",
+            "tabNames": ["Sheet1"],
+            "rowCount": 2,
+            "headers": ["Date", "Name", "SEX", "Service", "Status"],
+            "rows": [
+                {"Date": "05/01/2025", "Name": f"Person_{idx}_A", "SEX": "Male", "Service": "DDE", "Status": "Active"},
+                {"Date": "02/01/2026", "Name": f"Person_{idx}_B", "SEX": "Female", "Service": "OPD", "Status": "Active"},
+            ],
+            "sharedUrl": f"https://docs.google.com/spreadsheets/d/1sheetTestId00000000000{idx}/edit",
+            "spreadsheetId": f"1sheetTestId00000000000{idx}",
+            "connectionState": "Connected",
+            "accessScope": "admin",
+            "lastSyncedAt": "21:50",
+        }
+        for idx, (key, title) in enumerate(
+            [
+                ("Form_4_Residential", "Form 4 - Residential"),
+                ("PWUDs_Dashboard", "PWUDs Dashboard"),
+                ("Form_2_Yakap", "Form 2 - Yakap"),
+                ("CCF_Monitoring", "CCF Monitoring"),
+                ("Form_3_OPD_ACP", "Form 3 - OPD/ACP"),
+                ("Social_Class", "Social Class"),
+                ("SubCART_Monitoring_Tool", "SubCART Monitoring Tool"),
+            ],
+            start=1,
+        )
+    ]
+    service.set_cached_workbooks(seven_sheets)
+
+    # 1. Arbitrary follow-up ("who are those people?") stays locked to @Social_Class instead of pulling all 7 sheets
+    followup_prompt = service.build_system_instruction(
+        role="admin",
+        query="who are those people?",
+        recent_history=(
+            ("user", "how many availed drug dependency on @Social_Class"),
+            ("assistant", "1 client availed DDE."),
+        ),
+    )
+    assert "Social Class (@Social_Class)" in followup_prompt
+    assert "Form 4 - Residential (@Form_4_Residential)" not in followup_prompt
+    assert "CCF Monitoring (@CCF_Monitoring)" not in followup_prompt
+    assert "[ABOUT HAMAKA & DOH-TRCLU OFFICIAL REFERENCE KNOWLEDGE BASE]" not in followup_prompt
+
+    # 2. Pure policy/directory question skips loading all 7 spreadsheets even when 7 sheets are connected
+    pure_kb_prompt = service.build_system_instruction(
+        role="admin",
+        query="In TRC, what is the official difference between Clients and Patients?",
+    )
+    assert "does not require reading spreadsheet rows" in pure_kb_prompt
+    assert "[DETERMINISTIC PYTHON FULL-SHEET ANALYTICS" not in pure_kb_prompt
+    assert "Daily Census and Institutional Databases Directory" in pure_kb_prompt
+
+    # 3. Broad cross-sheet query ("summarize all sheets") uses compact multi-sheet summary (no verbose 40-col dossiers)
+    cross_prompt = service.build_system_instruction(
+        role="admin",
+        query="summarize all sheets",
+    )
+    assert "Social Class (@Social_Class)" in cross_prompt
+    assert "SubCART Monitoring Tool (@SubCART_Monitoring_Tool)" in cross_prompt
+    assert "[Per-Client Consolidated Dossiers" not in cross_prompt
+
+
 
 
 

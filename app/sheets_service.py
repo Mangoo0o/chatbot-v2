@@ -128,6 +128,40 @@ _CHART_INTENT_RE = re.compile(
     re.IGNORECASE,
 )
 
+_CROSS_SHEET_INTENT_RE = re.compile(
+    r"\b(?:all\s+sheets|all\s+workbooks|every\s+sheet|across\s+all|compare\s+sheets|connected\s+sheets)\b",
+    re.IGNORECASE,
+)
+
+_PURE_KNOWLEDGE_INTENT_RE = re.compile(
+    r"\b(?:"
+    + "|".join(
+        re.escape(kw)
+        for kw in (
+            "difference between", "official difference", "what is the meaning",
+            "what is hamaka", "who created", "who made", "who built", "objectives",
+            "rationale", "vision", "mission", "core values", "mandate",
+            "pricelist", "how much", "fee", "fees", "citizen's charter", "citizens charter",
+            "request protocol", "who has access", "access permissions",
+            "system workflow", "how the databases connect", "how do the databases connect",
+            "define sqd", "likert", "csm rating formula", "how is csm",
+            "opcr", "manual book ii", "kmg guideline", "arta mc", "acronyms",
+        )
+    )
+    + r")\b",
+    re.IGNORECASE,
+)
+
+_DATA_OPERATION_INTENT_RE = re.compile(
+    r"\b(?:how\s+many|count|total|list\s+rows|show\s+rows|availed|chart|graph|plot|visualize|table|2024|2025|2026|male|female|average|median|dorm\s+stay|duration)\b",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_POLICY_IN_SHEET_RE = re.compile(
+    r"\b(?:hamaka|objective|objectives|rationale|pricelist|fee|fees|how\s+much|opcr|charter|manual|book\s+ii|kmg|arta|workflow|access\s+permission|request\s+protocol|who\s+has\s+access|acronym|mandate|vision|mission)\b",
+    re.IGNORECASE,
+)
+
 _FOLLOWUP_INTENT_RE = re.compile(
     r"\b(?:"
     + "|".join(
@@ -850,6 +884,7 @@ class SheetService:
         """Formats permitted workbooks as compact header-once tables to stay well within token limits."""
         lines: list[str] = ["\n[LIVE GOOGLE SHEETS CONTEXT]:"]
         single_wb = len(safe_workbooks) == 1
+        multi_compact = len(safe_workbooks) >= 3
         for wb in safe_workbooks:
             title = wb.get("workbookTitle", "Untitled")
             mention = wb.get("mentionKey", "Sheet")
@@ -861,7 +896,16 @@ class SheetService:
                 r for r in raw_rows if not is_unencoded_template_row(r, schema)
             ] or raw_rows
 
-            if len(rows) <= 50:
+            if single_wb and len(rows) <= 50:
+                selected = [(idx + 1, row) for idx, row in enumerate(rows)]
+            elif multi_compact:
+                selected = self._select_relevant_rows(
+                    rows,
+                    query=query,
+                    max_rows=5,
+                    headers=headers,
+                )
+            elif len(rows) <= 50:
                 selected = [(idx + 1, row) for idx, row in enumerate(rows)]
             else:
                 selected = self._select_relevant_rows(
@@ -876,7 +920,9 @@ class SheetService:
                 for h in headers
                 if any(str(r.get(h, "")).strip() != "" for _, r in selected)
             ] or list(headers[:12])
-            if not single_wb and len(active_headers) > 14:
+            if multi_compact and len(active_headers) > 8:
+                active_headers = active_headers[:8]
+            elif not single_wb and len(active_headers) > 14:
                 active_headers = active_headers[:14]
 
             compact_headers = [compact_header_label(h) for h in active_headers]
@@ -908,19 +954,52 @@ class SheetService:
             text for sender, text in recent_history if sender == "user" and text.strip()
         ]
         fallback_history_query = " ".join(prior_user_turns[-2:]) if prior_user_turns else ""
+        explicit_cross_sheet = bool(_CROSS_SHEET_INTENT_RE.search(query or ""))
+
+        inline_mentions = [m.lower() for m in _INLINE_MENTION_RE.findall(query or "")]
+        q_low = (query or "").lower()
+        explicit_title_matched = (
+            [
+                wb
+                for wb in safe_workbooks
+                if (
+                    wb.get("workbookTitle", "")
+                    and wb.get("workbookTitle", "").lower() in q_low
+                )
+                or (
+                    wb.get("mentionKey", "")
+                    and wb.get("mentionKey", "").lower().replace("_", " ") in q_low
+                )
+            ]
+            if (len(safe_workbooks) > 1 and query and not inline_mentions)
+            else []
+        )
+
+        # Sticky thread @Workbook carry-over: stay locked to the prior turn's @Workbook unless the user switches sheets or asks for all sheets
+        history_mentions: list[str] = []
+        if (
+            not inline_mentions
+            and not context_tabs
+            and not explicit_cross_sheet
+            and not explicit_title_matched
+            and prior_user_turns
+        ):
+            for prev_turn in reversed(prior_user_turns[-3:]):
+                found = [m.lower() for m in _INLINE_MENTION_RE.findall(prev_turn)]
+                if found:
+                    history_mentions = found
+                    break
+
         is_followup = bool(
             fallback_history_query
             and (
                 _FOLLOWUP_INTENT_RE.search(query or "")
                 or self._is_chart_request(query)
+                or bool(history_mentions)
             )
         )
-
-        inline_mentions = [m.lower() for m in _INLINE_MENTION_RE.findall(query or "")]
-        if not inline_mentions and not context_tabs and is_followup:
-            inline_mentions = [
-                m.lower() for m in _INLINE_MENTION_RE.findall(fallback_history_query)
-            ]
+        if not inline_mentions and history_mentions:
+            inline_mentions = history_mentions
 
         requested_targets = {t.lower() for t in (context_tabs or [])} | set(
             inline_mentions
@@ -934,23 +1013,10 @@ class SheetService:
             ]
             if matched_workbooks or context_tabs:
                 safe_workbooks = matched_workbooks
-        elif len(safe_workbooks) > 1 and query:
+        elif len(safe_workbooks) > 1 and query and not explicit_cross_sheet:
             # When multiple sheets are connected and no @mention was used, scope to workbooks matching the query terms
-            q_low = query.lower()
-            title_matched = [
-                wb
-                for wb in safe_workbooks
-                if (
-                    wb.get("workbookTitle", "")
-                    and wb.get("workbookTitle", "").lower() in q_low
-                )
-                or (
-                    wb.get("mentionKey", "")
-                    and wb.get("mentionKey", "").lower().replace("_", " ") in q_low
-                )
-            ]
-            if title_matched:
-                safe_workbooks = title_matched
+            if explicit_title_matched:
+                safe_workbooks = explicit_title_matched
             else:
                 q_terms = [t for t in self._extract_query_terms(query) if len(t) >= 4]
                 if q_terms:
@@ -971,16 +1037,26 @@ class SheetService:
                     if 1 <= len(content_matched) < len(safe_workbooks):
                         safe_workbooks = content_matched
 
-        sheet_related = self._is_sheet_related_query(
-            query=query,
-            safe_workbooks=safe_workbooks,
-            context_tabs=context_tabs,
-        ) or (
-            is_followup
-            and self._is_sheet_related_query(
-                query=fallback_history_query,
+        is_pure_knowledge = bool(
+            not requested_targets
+            and not self._is_chart_request(query)
+            and _PURE_KNOWLEDGE_INTENT_RE.search(query or "")
+            and not _DATA_OPERATION_INTENT_RE.search(query or "")
+        )
+
+        sheet_related = False if is_pure_knowledge else (
+            self._is_sheet_related_query(
+                query=query,
                 safe_workbooks=safe_workbooks,
-                context_tabs=None,
+                context_tabs=context_tabs,
+            )
+            or (
+                is_followup
+                and self._is_sheet_related_query(
+                    query=fallback_history_query,
+                    safe_workbooks=safe_workbooks,
+                    context_tabs=None,
+                )
             )
         )
 
@@ -1037,8 +1113,19 @@ class SheetService:
                 "medical questions, use established clinical knowledge. Never fabricate records or values."
             ),
         ]
-        detailed_ref = retrieve_reference_context(query)
-        if is_about_hamaka_query(query) or detailed_ref:
+        # Avoid attaching 40KB of reference manuals onto pure @Sheet count/chart queries;
+        # keep them when the user explicitly asks a HAMAKA/policy/pricelist/OPCR/protocol question.
+        needs_reference_kb = (
+            bool(_EXPLICIT_POLICY_IN_SHEET_RE.search(query or ""))
+            if (requested_targets or self._is_chart_request(query))
+            else (is_about_hamaka_query(query) or bool(retrieve_reference_context(query, max_sections=1)))
+        )
+        if needs_reference_kb:
+            detailed_ref = retrieve_reference_context(
+                query,
+                max_sections=1 if requested_targets else 2,
+                max_chars_per_section=2500 if requested_targets else 4000,
+            )
             lines.append("")
             lines.append(
                 build_hamaka_knowledge_context(query, detailed=detailed_ref)

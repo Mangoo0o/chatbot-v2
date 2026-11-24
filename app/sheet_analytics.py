@@ -2212,6 +2212,41 @@ def _get_cached_base_workbook_lines(
     return result
 
 
+_YEAR_COMPARE_INTENT_RE = re.compile(
+    r"\b(?:by\s+year|per\s+year|each\s+year|yearly|annual|annually|year\s+over\s+year|yoy|compare|comparison|trend)\b",
+    re.IGNORECASE,
+)
+
+
+def _build_compact_workbook_summary_lines(
+    rows: list[dict[str, str]],
+    schema: WorkbookSchema,
+) -> list[str]:
+    """Produces a compact multi-workbook summary (dates, unique clients, sex split, and CSM/SQD) to stay well within Free-Tier token budgets."""
+    if not rows:
+        return []
+    lines = _profile_date_rollups(rows, schema.primary_date)
+    if schema.primary_name:
+        uniq_clients = _collect_scope_clients(rows, schema.primary_name)
+        if uniq_clients:
+            lines.append(
+                f"  Unique Clients in '{compact_header_label(schema.primary_name, 32)}': {len(uniq_clients)} unique clients across {len(rows)} rows"
+            )
+    if schema.sex_col:
+        sex_counts = Counter(
+            _normalize_sex(str(r.get(schema.sex_col, ""))) for r in rows
+        )
+        lines.append(
+            "  Total Rows by Sex: "
+            + ", ".join(
+                f"{k}={v} ({v / len(rows) * 100:.1f}%)"
+                for k, v in sorted(sex_counts.items())
+            )
+        )
+    lines.extend(_profile_csm_sqd_ratings(rows, schema))
+    return lines
+
+
 def build_comprehensive_sheet_analytics(
     safe_workbooks: list[dict[str, Any]],
     query: str,
@@ -2228,6 +2263,9 @@ def build_comprehensive_sheet_analytics(
         f"{query} {fallback_query}".strip() if fallback_query else query
     )
     explicit_years = sorted(set(_YEAR_RE.findall((query or "").lower())))
+    wants_yearly_split = bool(_YEAR_COMPARE_INTENT_RE.search(query or ""))
+    multi_compact = len(safe_workbooks) >= 3
+
     lines: list[str] = [
         "\n[DETERMINISTIC PYTHON FULL-SHEET ANALYTICS (COMPUTED ACROSS 100% OF PERMITTED ROWS & COLUMNS)]:",
         (
@@ -2278,8 +2316,11 @@ def build_comprehensive_sheet_analytics(
         if not rows:
             continue
 
-        # 1. Memoized Base Workbook Profile (Tabs, All-Rows Columns, Dossiers, Rankings, All-Dates Sex Cross-Tab)
-        lines.extend(_get_cached_base_workbook_lines(wb, rows, schema))
+        # 1. Base Workbook Profile (Compact mode when >=3 sheets are in scope at once to stay within Free-Tier TPM limits)
+        if multi_compact:
+            lines.extend(_build_compact_workbook_summary_lines(rows, schema))
+        else:
+            lines.extend(_get_cached_base_workbook_lines(wb, rows, schema))
 
         # 2. Query-Specific Value, Substring, and Compound AND Filters
         lines.extend(
@@ -2291,14 +2332,19 @@ def build_comprehensive_sheet_analytics(
             )
         )
 
-        # 3. Time-Filtered Profile & Sex Cross-Tabulation (Exact Date / Month Range / Quarter / Multi-Year)
+        # 3. Time-Filtered Profile & Sex Cross-Tabulation (Exact Date / Month Range / Quarter / Multi-Year when requested)
         time_filters: list[TimeFilter] = []
         if query_time_filter.is_active:
             time_filters.append(query_time_filter)
         if len(explicit_years) > 1:
             for y in explicit_years[:3]:
                 time_filters.append(TimeFilter(year=y))
-        elif not query_time_filter.is_active and schema.primary_date:
+        elif (
+            not multi_compact
+            and wants_yearly_split
+            and not query_time_filter.is_active
+            and schema.primary_date
+        ):
             detected_years = sorted(
                 {
                     yr
@@ -2318,12 +2364,15 @@ def build_comprehensive_sheet_analytics(
             if not filtered_rows:
                 lines.append("    0 matching rows.")
                 continue
-            lines.extend(_profile_all_columns(filtered_rows, schema))
-            if schema.sex_col:
-                lines.extend(
-                    _build_sex_crosstab_lines(
-                        filtered_rows, schema, scope_label=scope_desc
+            if multi_compact:
+                lines.extend(_build_compact_workbook_summary_lines(filtered_rows, schema))
+            else:
+                lines.extend(_profile_all_columns(filtered_rows, schema))
+                if schema.sex_col:
+                    lines.extend(
+                        _build_sex_crosstab_lines(
+                            filtered_rows, schema, scope_label=scope_desc
+                        )
                     )
-                )
 
     return lines
