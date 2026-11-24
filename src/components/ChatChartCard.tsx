@@ -45,6 +45,8 @@ export interface ChartSpec {
   xKey: string;
   series: ChartSeriesSpec[];
   kpis?: ChartKpiSpec[];
+  valueFormat?: 'currency' | 'number' | 'percent';
+  currencySymbol?: string;
   data: Array<Record<string, string | number>>;
 }
 
@@ -64,6 +66,53 @@ const DATA_SERIES_COLORS = [
   'var(--color-data-categorical-indigo)',
 ] as const;
 
+const CURRENCY_HINT_RE =
+  /(₱|\bphp\b|\bpeso\b|\bpesos\b|\bprice\b|\bprices\b|\bpricelist\b|\bfee\b|\bfees\b|\bcost\b|\bcosts\b|\bsales\b|\brevenue\b|\bbudget\b|\bincome\b|\bpayment\b|\bpayments\b|\bamount\b|\bbilling\b|\bexpense\b|\bexpenses\b)/i;
+
+const PERCENT_HINT_RE = /(%|\bpercent\b|\bpercentage\b|\brate\b|\bratio\b)/i;
+
+function formatChartValue(
+  rawValue: number | string,
+  valueFormat: 'currency' | 'number' | 'percent',
+  currencySymbol: string,
+  compact = false,
+): string {
+  const num =
+    typeof rawValue === 'number'
+      ? rawValue
+      : Number(String(rawValue).replace(/[₱,\s%]/g, ''));
+  if (!Number.isFinite(num)) {
+    return String(rawValue);
+  }
+
+  if (valueFormat === 'currency') {
+    if (compact && Math.abs(num) >= 1_000_000) {
+      return `${currencySymbol}${(num / 1_000_000).toLocaleString('en-PH', {
+        maximumFractionDigits: 1,
+      })}M`;
+    }
+    if (compact && Math.abs(num) >= 10_000) {
+      return `${currencySymbol}${(num / 1_000).toLocaleString('en-PH', {
+        maximumFractionDigits: 1,
+      })}k`;
+    }
+    return `${currencySymbol}${num.toLocaleString('en-PH', {
+      minimumFractionDigits: compact ? 0 : 2,
+      maximumFractionDigits: compact ? 0 : 2,
+    })}`;
+  }
+
+  if (valueFormat === 'percent') {
+    return `${num.toLocaleString('en-PH', {
+      maximumFractionDigits: 1,
+    })}%`;
+  }
+
+  return num.toLocaleString('en-PH', {
+    maximumFractionDigits: Number.isInteger(num) ? 0 : 2,
+  });
+}
+
 function normalizeChartSpec(raw: unknown): ChartSpec | null {
   if (!raw || typeof raw !== 'object') {
     return null;
@@ -82,7 +131,7 @@ function normalizeChartSpec(raw: unknown): ChartSpec | null {
       if (typeof v === 'number' && Number.isFinite(v)) {
         row[k] = v;
       } else if (typeof v === 'string') {
-        const numeric = Number(v.replace(/,/g, '').trim());
+        const numeric = Number(v.replace(/[₱,\s%]/g, '').trim());
         row[k] =
           v.trim() !== '' && Number.isFinite(numeric) && k !== 'label' && k !== 'name'
             ? numeric
@@ -144,19 +193,51 @@ function normalizeChartSpec(raw: unknown): ChartSpec | null {
         .map(k => ({label: k.label, value: String(k.value)}))
     : [];
 
+  const titleStr =
+    typeof obj.title === 'string' && obj.title.trim()
+      ? obj.title.trim()
+      : 'Clinical Data Chart';
+  const subtitleStr =
+    typeof obj.subtitle === 'string' && obj.subtitle.trim()
+      ? obj.subtitle.trim()
+      : undefined;
+
+  const hintHaystack = [
+    titleStr,
+    subtitleStr ?? '',
+    ...series.map(s => `${s.key} ${s.label}`),
+    ...kpis.map(k => `${k.label} ${k.value}`),
+  ].join(' ');
+
+  const rawFormat =
+    typeof obj.valueFormat === 'string' ? obj.valueFormat.toLowerCase() : '';
+  const valueFormat: 'currency' | 'number' | 'percent' =
+    rawFormat === 'currency' || rawFormat === 'peso' || rawFormat === 'php'
+      ? 'currency'
+      : rawFormat === 'percent'
+        ? 'percent'
+        : rawFormat === 'number'
+          ? 'number'
+          : CURRENCY_HINT_RE.test(hintHaystack)
+            ? 'currency'
+            : PERCENT_HINT_RE.test(hintHaystack)
+              ? 'percent'
+              : 'number';
+
+  const currencySymbol =
+    typeof obj.currencySymbol === 'string' && obj.currencySymbol.trim()
+      ? obj.currencySymbol.trim()
+      : '₱';
+
   return {
-    title:
-      typeof obj.title === 'string' && obj.title.trim()
-        ? obj.title.trim()
-        : 'Clinical Data Chart',
-    subtitle:
-      typeof obj.subtitle === 'string' && obj.subtitle.trim()
-        ? obj.subtitle.trim()
-        : undefined,
+    title: titleStr,
+    subtitle: subtitleStr,
     chartType,
     xKey,
     series,
     kpis: kpis.length > 0 ? kpis : undefined,
+    valueFormat,
+    currencySymbol,
     data,
   };
 }
@@ -216,6 +297,21 @@ export interface ChatChartCardProps {
 export function ChatChartCard({spec}: ChatChartCardProps) {
   const [activeType, setActiveType] = useState<ChartKind>(spec.chartType);
   const primarySeries = spec.series[0];
+  const valueFormat = spec.valueFormat ?? 'number';
+  const currencySymbol = spec.currencySymbol ?? '₱';
+
+  const formatAxisTick = (val: number | string) =>
+    formatChartValue(val, valueFormat, currencySymbol, true);
+
+  const formatTooltipValue = (val: unknown) =>
+    formatChartValue(
+      typeof val === 'number' || typeof val === 'string' ? val : String(val ?? ''),
+      valueFormat,
+      currencySymbol,
+      false,
+    );
+
+  const yAxisWidth = valueFormat === 'currency' ? 78 : 54;
 
   const tooltipContentStyle = {
     backgroundColor: 'var(--color-background-popover)',
@@ -312,11 +408,16 @@ export function ChatChartCard({spec}: ChatChartCardProps) {
                   tickLine={false}
                 />
                 <YAxis
+                  width={yAxisWidth}
+                  tickFormatter={formatAxisTick}
                   tick={{fill: 'var(--color-text-secondary)', fontSize: 12}}
                   axisLine={false}
                   tickLine={false}
                 />
-                <Tooltip contentStyle={tooltipContentStyle} />
+                <Tooltip
+                  contentStyle={tooltipContentStyle}
+                  formatter={formatTooltipValue}
+                />
                 {spec.series.length > 1 ? <Legend /> : null}
                 {spec.series.map((seriesItem, idx) => (
                   <Bar
@@ -344,11 +445,16 @@ export function ChatChartCard({spec}: ChatChartCardProps) {
                   tickLine={false}
                 />
                 <YAxis
+                  width={yAxisWidth}
+                  tickFormatter={formatAxisTick}
                   tick={{fill: 'var(--color-text-secondary)', fontSize: 12}}
                   axisLine={false}
                   tickLine={false}
                 />
-                <Tooltip contentStyle={tooltipContentStyle} />
+                <Tooltip
+                  contentStyle={tooltipContentStyle}
+                  formatter={formatTooltipValue}
+                />
                 {spec.series.length > 1 ? <Legend /> : null}
                 {spec.series.map((seriesItem, idx) => (
                   <Line
@@ -379,11 +485,16 @@ export function ChatChartCard({spec}: ChatChartCardProps) {
                   tickLine={false}
                 />
                 <YAxis
+                  width={yAxisWidth}
+                  tickFormatter={formatAxisTick}
                   tick={{fill: 'var(--color-text-secondary)', fontSize: 12}}
                   axisLine={false}
                   tickLine={false}
                 />
-                <Tooltip contentStyle={tooltipContentStyle} />
+                <Tooltip
+                  contentStyle={tooltipContentStyle}
+                  formatter={formatTooltipValue}
+                />
                 {spec.series.length > 1 ? <Legend /> : null}
                 {spec.series.map((seriesItem, idx) => (
                   <Area
@@ -400,7 +511,10 @@ export function ChatChartCard({spec}: ChatChartCardProps) {
               </AreaChart>
             ) : (
               <PieChart>
-                <Tooltip contentStyle={tooltipContentStyle} />
+                <Tooltip
+                  contentStyle={tooltipContentStyle}
+                  formatter={formatTooltipValue}
+                />
                 <Legend />
                 <Pie
                   data={spec.data}

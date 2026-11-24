@@ -940,6 +940,7 @@ class SheetService:
                     '  "title": "Concise Chart Title",',
                     '  "subtitle": "Short dataset scope (e.g. 998 total records)",',
                     '  "chartType": "bar",',
+                    '  "valueFormat": "number",',
                     '  "xKey": "label",',
                     '  "series": [{"key": "value", "label": "Count"}],',
                     '  "kpis": [{"label": "Total Records", "value": "998"}],',
@@ -948,6 +949,10 @@ class SheetService:
                     '```',
                     (
                         "Allowed chartType values: 'bar', 'line', 'area', 'pie'. "
+                        "For money, fees, prices, sales, revenue, or budget charts, ALWAYS set "
+                        '"valueFormat": "currency" and format KPI monetary values in Philippine Pesos '
+                        '(e.g. "₱17,500.00") with commas and two decimals, while keeping numeric values in "data" as plain numbers. '
+                        "For counts, use \"valueFormat\": \"number\" and format KPI counts with commas (e.g. \"1,194\"). "
                         "You may include up to 4 concise KPI tiles in 'kpis' and up to 12 data points in 'data'. "
                         "After the ```chart block, add 1-2 short takeaway bullets."
                     ),
