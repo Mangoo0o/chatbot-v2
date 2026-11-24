@@ -107,6 +107,11 @@ export default function App() {
   const [pendingUserCount, setPendingUserCount] = useState<number>(0);
   const [threadPendingDelete, setThreadPendingDelete] =
     useState<ClinicalThread | null>(null);
+  const [isLogoutConfirmOpen, setIsLogoutConfirmOpen] =
+    useState<boolean>(false);
+  const [isLoggingOut, setIsLoggingOut] = useState<boolean>(false);
+  const [workbookPendingRemove, setWorkbookPendingRemove] =
+    useState<GoogleSheetWorkbookConfig | null>(null);
   const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth < 768 : false,
   );
@@ -1111,7 +1116,27 @@ export default function App() {
         onOpenChange={setIsAuthOpen}
         currentUser={currentUser}
         onAuthSuccess={user => setCurrentUser(user)}
-        onLogout={handleLogout}
+        onRequestLogout={() => setIsLogoutConfirmOpen(true)}
+      />
+
+      <ConfirmDialog
+        isOpen={isLogoutConfirmOpen}
+        onOpenChange={setIsLogoutConfirmOpen}
+        title="Sign out of HAMAKA?"
+        subtitle={currentUser?.email}
+        description="Are you sure you want to sign out? You will need to sign in again to access role-filtered Google Sheets and your saved consultation history."
+        confirmLabel="Sign Out"
+        isDestructive
+        isLoading={isLoggingOut}
+        onConfirm={async () => {
+          setIsLoggingOut(true);
+          try {
+            await handleLogout();
+          } finally {
+            setIsLoggingOut(false);
+            setIsLogoutConfirmOpen(false);
+          }
+        }}
       />
 
       <ConfirmDialog
@@ -1151,11 +1176,42 @@ export default function App() {
         onOpenAuth={() => setIsAuthOpen(true)}
         workbooks={workbooks}
         onConnectWorkbookUrl={handleConnectWorkbookUrl}
-        onRemoveWorkbook={handleRemoveWorkbook}
+        onRemoveWorkbook={workbookId => {
+          const target = workbooks.find(wb => wb.id === workbookId) ?? null;
+          if (target) {
+            setIsSettingsOpen(false);
+            setWorkbookPendingRemove(target);
+          }
+        }}
         lastSyncText={lastSyncText}
         isSyncingSheet={isSyncingSheet}
         onSyncSheets={() => {
           void handleSyncSheets();
+        }}
+      />
+
+      <ConfirmDialog
+        isOpen={workbookPendingRemove != null}
+        onOpenChange={open => {
+          if (!open) {
+            setWorkbookPendingRemove(null);
+            setIsSettingsOpen(true);
+          }
+        }}
+        title="Remove connected Google Sheet?"
+        subtitle={workbookPendingRemove?.workbookTitle}
+        description={
+          workbookPendingRemove
+            ? `Are you sure you want to remove "${workbookPendingRemove.workbookTitle}" from HAMAKA? This disconnects the Google Sheet link and clears its cached rows from the database.`
+            : ''
+        }
+        confirmLabel="Remove Sheet"
+        isDestructive
+        onConfirm={() => {
+          if (!workbookPendingRemove) return;
+          handleRemoveWorkbook(workbookPendingRemove.id);
+          setWorkbookPendingRemove(null);
+          setIsSettingsOpen(true);
         }}
       />
 

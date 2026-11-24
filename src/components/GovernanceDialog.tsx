@@ -71,10 +71,6 @@ export function GovernanceDialog({
   const [urlDraft, setUrlDraft] = useState<string>('');
   const [tabsDraft, setTabsDraft] = useState<string>('');
   const [isConnecting, setIsConnecting] = useState<boolean>(false);
-  const [pendingRemoveWorkbook, setPendingRemoveWorkbook] = useState<{
-    id: string;
-    title: string;
-  } | null>(null);
   const [urlStatus, setUrlStatus] = useState<
     {type: 'error' | 'warning' | 'success'; message: string} | undefined
   >(undefined);
@@ -164,12 +160,7 @@ export function GovernanceDialog({
               size="sm"
               isDisabled={!canManageSheets}
               icon={<Icon icon={TrashIcon} size="sm" />}
-              onClick={() =>
-                setPendingRemoveWorkbook({
-                  id: String(row.id),
-                  title: String(row.workbookTitle),
-                })
-              }
+              onClick={() => onRemoveWorkbook(String(row.id))}
             />
           </HStack>
         </HStack>
@@ -212,12 +203,7 @@ export function GovernanceDialog({
   return (
     <Dialog
       isOpen={isOpen}
-      onOpenChange={open => {
-        if (!open) {
-          setPendingRemoveWorkbook(null);
-        }
-        onOpenChange(open);
-      }}
+      onOpenChange={onOpenChange}
       width={760}
       maxHeight="85dvh"
       purpose="info">
@@ -346,46 +332,6 @@ export function GovernanceDialog({
                     onClick={onSyncSheets}
                   />
                 </HStack>
-
-                {pendingRemoveWorkbook ? (
-                  <Card variant="muted" padding={3}>
-                    <HStack
-                      gap={3}
-                      vAlign="center"
-                      hAlign="between"
-                      wrap="wrap"
-                      width="100%">
-                      <StackItem size="fill">
-                        <VStack gap={0.5}>
-                          <Text type="label" weight="semibold">
-                            {`Remove "${pendingRemoveWorkbook.title}"?`}
-                          </Text>
-                          <Text type="supporting" color="secondary">
-                            This disconnects the Google Sheet link and clears
-                            its cached rows from HAMAKA.
-                          </Text>
-                        </VStack>
-                      </StackItem>
-                      <HStack gap={2} vAlign="center">
-                        <Button
-                          label="Cancel"
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => setPendingRemoveWorkbook(null)}
-                        />
-                        <Button
-                          label="Remove Sheet"
-                          variant="destructive"
-                          size="sm"
-                          onClick={() => {
-                            onRemoveWorkbook(pendingRemoveWorkbook.id);
-                            setPendingRemoveWorkbook(null);
-                          }}
-                        />
-                      </HStack>
-                    </HStack>
-                  </Card>
-                ) : null}
 
                 {workbooks.length === 0 ? (
                   <Card variant="muted" padding={4}>
