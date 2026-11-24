@@ -69,6 +69,7 @@ import {
   UserManagementView,
   type ManagedUserAccount,
 } from './components/UserManagementView';
+import {ConfirmDialog} from './components/ConfirmDialog';
 
 const slashCommandTrigger: ChatComposerTrigger = {
   character: '/',
@@ -104,6 +105,8 @@ export default function App() {
   const [isUserManagementOpen, setIsUserManagementOpen] =
     useState<boolean>(false);
   const [pendingUserCount, setPendingUserCount] = useState<number>(0);
+  const [threadPendingDelete, setThreadPendingDelete] =
+    useState<ClinicalThread | null>(null);
   const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth < 768 : false,
   );
@@ -994,16 +997,10 @@ export default function App() {
               )
             }
             onDeleteThread={threadId => {
-              setThreads(prev => prev.filter(item => item.id !== threadId));
-              if (activeThreadId === threadId) {
-                handleStartNewChat();
+              const target = threads.find(item => item.id === threadId) ?? null;
+              if (target) {
+                setThreadPendingDelete(target);
               }
-              void fetch(`/api/chat/threads/${encodeURIComponent(threadId)}`, {
-                method: 'DELETE',
-                credentials: 'include',
-              }).catch(() => {
-                // Ignore transient errors
-              });
             }}
           />
         }>
@@ -1115,6 +1112,35 @@ export default function App() {
         currentUser={currentUser}
         onAuthSuccess={user => setCurrentUser(user)}
         onLogout={handleLogout}
+      />
+
+      <ConfirmDialog
+        isOpen={threadPendingDelete != null}
+        onOpenChange={open => {
+          if (!open) {
+            setThreadPendingDelete(null);
+          }
+        }}
+        title="Delete consultation thread?"
+        subtitle={threadPendingDelete?.title}
+        description="Are you sure you want to permanently delete this consultation thread and all of its messages? This action cannot be undone."
+        confirmLabel="Delete Thread"
+        isDestructive
+        onConfirm={() => {
+          if (!threadPendingDelete) return;
+          const targetId = threadPendingDelete.id;
+          setThreads(prev => prev.filter(item => item.id !== targetId));
+          if (activeThreadId === targetId) {
+            handleStartNewChat();
+          }
+          setThreadPendingDelete(null);
+          void fetch(`/api/chat/threads/${encodeURIComponent(targetId)}`, {
+            method: 'DELETE',
+            credentials: 'include',
+          }).catch(() => {
+            // Ignore transient errors
+          });
+        }}
       />
 
       <GovernanceDialog

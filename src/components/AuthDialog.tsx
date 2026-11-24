@@ -56,6 +56,8 @@ export function AuthDialog({
   const [email, setEmail] = useState<string>('');
   const [password, setPassword] = useState<string>('');
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
+  const [isConfirmingSignOut, setIsConfirmingSignOut] =
+    useState<boolean>(false);
   const [statusBanner, setStatusBanner] = useState<
     {type: 'error' | 'success'; message: string} | undefined
   >(undefined);
@@ -150,15 +152,29 @@ export function AuthDialog({
   return (
     <Dialog
       isOpen={isOpen}
-      onOpenChange={onOpenChange}
+      onOpenChange={open => {
+        if (!open) {
+          setIsConfirmingSignOut(false);
+        }
+        onOpenChange(open);
+      }}
       width={460}
       purpose={isSignedInAccount ? 'info' : 'form'}>
       {isSignedInAccount && currentUser ? (
         <VStack gap={4}>
           <DialogHeader
-            title="Account & Session"
-            subtitle="You are currently signed in to the HAMAKA workspace"
-            onOpenChange={onOpenChange}
+            title={isConfirmingSignOut ? 'Sign out of HAMAKA?' : 'Account & Session'}
+            subtitle={
+              isConfirmingSignOut
+                ? 'You will need to sign in again to access role-filtered sheets and history'
+                : 'You are currently signed in to the HAMAKA workspace'
+            }
+            onOpenChange={open => {
+              if (!open) {
+                setIsConfirmingSignOut(false);
+              }
+              onOpenChange(open);
+            }}
           />
 
           <Card variant="muted" padding={4}>
@@ -197,23 +213,49 @@ export function AuthDialog({
             </VStack>
           </Card>
 
-          <HStack gap={2} hAlign="end" vAlign="center" width="100%">
-            <Button
-              label="Close"
-              variant="ghost"
-              size="md"
-              onClick={() => onOpenChange(false)}
-            />
-            <Button
-              label="Sign Out"
-              variant="secondary"
-              size="md"
-              icon={<Icon icon={ArrowRightOnRectangleIcon} size="sm" />}
-              onClick={() => {
-                void onLogout();
-              }}
-            />
-          </HStack>
+          {isConfirmingSignOut ? (
+            <HStack gap={2} hAlign="end" vAlign="center" width="100%">
+              <Button
+                label="Cancel"
+                variant="ghost"
+                size="md"
+                isDisabled={isSubmitting}
+                onClick={() => setIsConfirmingSignOut(false)}
+              />
+              <Button
+                label="Confirm Sign Out"
+                variant="destructive"
+                size="md"
+                isLoading={isSubmitting}
+                icon={<Icon icon={ArrowRightOnRectangleIcon} size="sm" />}
+                onClick={async () => {
+                  setIsSubmitting(true);
+                  try {
+                    await onLogout();
+                  } finally {
+                    setIsSubmitting(false);
+                    setIsConfirmingSignOut(false);
+                  }
+                }}
+              />
+            </HStack>
+          ) : (
+            <HStack gap={2} hAlign="end" vAlign="center" width="100%">
+              <Button
+                label="Close"
+                variant="ghost"
+                size="md"
+                onClick={() => onOpenChange(false)}
+              />
+              <Button
+                label="Sign Out"
+                variant="secondary"
+                size="md"
+                icon={<Icon icon={ArrowRightOnRectangleIcon} size="sm" />}
+                onClick={() => setIsConfirmingSignOut(true)}
+              />
+            </HStack>
+          )}
         </VStack>
       ) : (
         <VStack gap={4}>

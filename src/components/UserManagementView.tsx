@@ -25,6 +25,7 @@ import {
   TrashIcon,
 } from '@heroicons/react/24/outline';
 import type {UserRole} from '../data/clinicalData';
+import {ConfirmDialog} from './ConfirmDialog';
 
 export interface ManagedUserAccount extends Record<string, unknown> {
   id: string;
@@ -47,6 +48,11 @@ export function UserManagementView({
   const [users, setUsers] = useState<ManagedUserAccount[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [busyUserId, setBusyUserId] = useState<string | null>(null);
+  const [confirmAction, setConfirmAction] = useState<
+    | {kind: 'delete'; user: ManagedUserAccount}
+    | {kind: 'promote_admin'; user: ManagedUserAccount}
+    | null
+  >(null);
   const [filterMode, setFilterMode] = useState<'all' | 'pending' | 'approved'>(
     'all',
   );
@@ -271,7 +277,11 @@ export function UserManagementView({
                   nextVal === 'admin') &&
                 nextVal !== row.role
               ) {
-                void handleUpdateUser(row, nextVal, 'approved');
+                if (nextVal === 'admin') {
+                  setConfirmAction({kind: 'promote_admin', user: row});
+                } else {
+                  void handleUpdateUser(row, nextVal, 'approved');
+                }
               }
             }}>
             <ToggleButton value="user" label="Lvl 1 · User">
@@ -317,7 +327,7 @@ export function UserManagementView({
               isDisabled={isSelf || isBusy}
               icon={<Icon icon={TrashIcon} size="sm" />}
               onClick={() => {
-                void handleDeleteUser(row);
+                setConfirmAction({kind: 'delete', user: row});
               }}
             />
           </HStack>
@@ -414,6 +424,49 @@ export function UserManagementView({
           </VStack>
         </Center>
       </Center>
+
+      <ConfirmDialog
+        isOpen={confirmAction != null}
+        onOpenChange={open => {
+          if (!open) {
+            setConfirmAction(null);
+          }
+        }}
+        title={
+          confirmAction?.kind === 'delete'
+            ? confirmAction.user.approval_status === 'pending'
+              ? 'Reject & remove user?'
+              : 'Remove user account?'
+            : 'Grant Admin privileges?'
+        }
+        subtitle={confirmAction?.user.email}
+        description={
+          confirmAction?.kind === 'delete'
+            ? `Are you sure you want to permanently remove ${confirmAction.user.email}? This deletes their account and all saved consultation threads, and cannot be undone.`
+            : confirmAction
+              ? `Are you sure you want to promote ${confirmAction.user.email} to Level 3 · Admin? Admins can view all connected Google Sheets, manage sheet links, and approve or remove users.`
+              : ''
+        }
+        confirmLabel={
+          confirmAction?.kind === 'delete'
+            ? 'Remove User'
+            : 'Grant Admin Access'
+        }
+        isDestructive={confirmAction?.kind === 'delete'}
+        isLoading={
+          confirmAction != null && busyUserId === confirmAction.user.id
+        }
+        onConfirm={async () => {
+          if (!confirmAction) return;
+          const target = confirmAction;
+          if (target.kind === 'delete') {
+            await handleDeleteUser(target.user);
+          } else {
+            await handleUpdateUser(target.user, 'admin', 'approved');
+          }
+          setConfirmAction(null);
+        }}
+      />
     </LayoutContent>
   );
 }
