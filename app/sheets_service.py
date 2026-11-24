@@ -776,6 +776,241 @@ class SheetService:
         )
 
     @staticmethod
+    def _extract_year_from_date_str(raw: str) -> str | None:
+        """Extracts a 4-digit year from common date formats (M/D/YY, M/D/YYYY, YYYY-MM-DD)."""
+        text = (raw or "").strip()
+        if not text:
+            return None
+        m4 = re.search(r"\b(20\d{2})\b", text)
+        if m4:
+            return m4.group(1)
+        m2 = re.search(r"(?:^|\D)\d{1,2}[/-]\d{1,2}[/-](\d{2})(?:\D|$)", text)
+        if m2:
+            return f"20{m2.group(1)}"
+        return None
+
+    @staticmethod
+    def _row_matches_year(
+        row: dict[str, str],
+        date_cols: list[str],
+        target_year: str,
+    ) -> bool:
+        for col in date_cols:
+            yr = SheetService._extract_year_from_date_str(str(row.get(col, "")))
+            if yr == target_year:
+                return True
+        return False
+
+    @staticmethod
+    def _cell_indicates_service_entry(raw: str) -> bool:
+        val = (raw or "").strip().lower()
+        if not val or val in {"0", "0.0", "false", "no", "none", "n/a", "na", "-", "—"}:
+            return False
+        return True
+
+    @classmethod
+    def _compute_query_crosstabs(
+        cls,
+        safe_workbooks: list[dict[str, Any]],
+        query: str,
+    ) -> list[str]:
+        """Computes exact deterministic Python-side filtered cross-tabulations (e.g. Year x Sex x Services)."""
+        lowered = (query or "").lower()
+        year_matches = sorted(set(re.findall(r"\b(20\d{2})\b", lowered)))
+        target_year = year_matches[0] if len(year_matches) == 1 else None
+        wants_sex_split = any(
+            kw in lowered for kw in ("male", "female", "sex", "gender")
+        )
+        if not target_year and not wants_sex_split:
+            return []
+
+        lines: list[str] = [
+            "\n[EXACT PYTHON FILTERED CROSS-TABULATION (100% OF MATCHING ROWS — COPY THESE EXACT NUMBERS VERBATIM)]:",
+        ]
+        produced_any = False
+
+        for wb in safe_workbooks:
+            title = wb.get("workbookTitle", "Untitled")
+            mention = wb.get("mentionKey", "Sheet")
+            rows: list[dict[str, str]] = wb.get("rows", [])
+            headers: list[str] = wb.get("headers", [])
+            if not rows:
+                continue
+
+            date_cols = [
+                h
+                for h in headers
+                if any(
+                    tok in h.lower()
+                    for tok in ("date rendered", "date", "rendered", "timestamp")
+                )
+            ]
+            # Prefer 'Date Rendered' first if present
+            date_cols.sort(
+                key=lambda h: (
+                    0
+                    if "date rendered" in h.lower()
+                    else (1 if h.lower().strip() == "date" else 2)
+                )
+            )
+
+            filtered_rows = rows
+            scope_note = f"All dates ({len(rows)} rows)"
+            if target_year and date_cols:
+                primary_date_col = [date_cols[0]]
+                matched_primary = [
+                    r
+                    for r in rows
+                    if cls._row_matches_year(r, primary_date_col, target_year)
+                ]
+                if matched_primary:
+                    filtered_rows = matched_primary
+                    scope_note = (
+                        f"Year {target_year} by '{cls._compact_header_label(date_cols[0])}' "
+                        f"({len(filtered_rows)} of {len(rows)} total rows)"
+                    )
+                else:
+                    matched_any = [
+                        r
+                        for r in rows
+                        if cls._row_matches_year(r, date_cols, target_year)
+                    ]
+                    filtered_rows = matched_any
+                    scope_note = (
+                        f"Year {target_year} ({len(filtered_rows)} of {len(rows)} total rows)"
+                    )
+
+            sex_col = next(
+                (
+                    h
+                    for h in headers
+                    if re.search(r"\b(sex|gender)\b", h.lower())
+                ),
+                None,
+            )
+
+            lines.append(
+                f"\n--- Deterministic Breakdown for {title} (@{mention}) | Scope: {scope_note} ---"
+            )
+            produced_any = True
+
+            if not filtered_rows:
+                lines.append("0 matching rows for this filter.")
+                continue
+
+            if wants_sex_split and sex_col:
+                groups: dict[str, list[dict[str, str]]] = {}
+                for r in filtered_rows:
+                    raw_sex = str(r.get(sex_col, "")).strip().lower()
+                    if raw_sex in {"m", "male"}:
+                        grp = "Male"
+                    elif raw_sex in {"f", "female"}:
+                        grp = "Female"
+                    elif raw_sex:
+                        grp = raw_sex.title()
+                    else:
+                        grp = "Unspecified"
+                    groups.setdefault(grp, []).append(r)
+
+                group_order = [
+                    g
+                    for g in ("Male", "Female")
+                    if g in groups
+                ] + [g for g in sorted(groups) if g not in ("Male", "Female")]
+                lines.append(
+                    "Row count by Sex: "
+                    + ", ".join(f"{g}={len(groups[g])}" for g in group_order)
+                )
+
+                skip_col_hints = (
+                    "_tab",
+                    "name",
+                    "time of duty",
+                    "date",
+                    "sex",
+                    "gender",
+                    "age",
+                    "dorm stay",
+                    "remarks",
+                    "column_",
+                )
+                service_cols = [
+                    h
+                    for h in headers
+                    if h != sex_col
+                    and not any(hint in h.lower() for hint in skip_col_hints)
+                ]
+                for col in service_cols:
+                    # Check whether column has comma/semicolon-separated service values or checkmarks/counts
+                    per_group_nonempty: dict[str, int] = {}
+                    per_group_numeric_sum: dict[str, float] = {}
+                    all_numeric = True
+                    any_nonempty = False
+
+                    for g in group_order:
+                        cnt = 0
+                        num_sum = 0.0
+                        for r in groups[g]:
+                            raw_val = str(r.get(col, "")).strip()
+                            if cls._cell_indicates_service_entry(raw_val):
+                                cnt += 1
+                                any_nonempty = True
+                                cleaned_num = raw_val.replace(",", "").strip()
+                                try:
+                                    num_sum += float(cleaned_num)
+                                except ValueError:
+                                    all_numeric = False
+                        per_group_nonempty[g] = cnt
+                        per_group_numeric_sum[g] = num_sum
+
+                    if not any_nonempty:
+                        continue
+
+                    short_col = cls._compact_header_label(col, max_len=48)
+                    # If column holds service names/codes (like "Services Availed"), also split multi-value items
+                    if "service" in col.lower() and not all_numeric:
+                        token_counts: dict[str, dict[str, int]] = {}
+                        for g in group_order:
+                            for r in groups[g]:
+                                raw_val = str(r.get(col, "")).strip()
+                                if not cls._cell_indicates_service_entry(raw_val):
+                                    continue
+                                for part in re.split(r"[,;\n]+", raw_val):
+                                    item = part.strip()
+                                    if item and len(item) <= 64:
+                                        token_counts.setdefault(item, {})
+                                        token_counts[item][g] = (
+                                            token_counts[item].get(g, 0) + 1
+                                        )
+                        if 1 <= len(token_counts) <= 30:
+                            lines.append(f"Breakdown of '{short_col}' by Sex:")
+                            for item, grp_map in sorted(
+                                token_counts.items(),
+                                key=lambda kv: (-sum(kv[1].values()), kv[0]),
+                            ):
+                                stats = ", ".join(
+                                    f"{g}={grp_map.get(g, 0)}" for g in group_order
+                                )
+                                lines.append(f"  - {item}: {stats}")
+                            continue
+
+                    if all_numeric and any(
+                        per_group_numeric_sum[g] != per_group_nonempty[g]
+                        for g in group_order
+                    ):
+                        stats = ", ".join(
+                            f"{g}={int(per_group_numeric_sum[g]) if per_group_numeric_sum[g].is_integer() else round(per_group_numeric_sum[g], 2)} (rows={per_group_nonempty[g]})"
+                            for g in group_order
+                        )
+                    else:
+                        stats = ", ".join(
+                            f"{g}={per_group_nonempty[g]}" for g in group_order
+                        )
+                    lines.append(f"  - {short_col}: {stats}")
+
+        return lines if produced_any else []
+
+    @staticmethod
     def _needs_full_aggregation(query: str) -> bool:
         """Detects when the user asks for counts, totals, unique clients, breakdowns, or charts."""
         lowered = (query or "").lower()
@@ -1032,8 +1267,17 @@ class SheetService:
             )
 
         lines.extend(self._format_workbooks_context(safe_workbooks, query))
+        crosstab_lines = self._compute_query_crosstabs(safe_workbooks, query)
+        if crosstab_lines:
+            lines.extend(crosstab_lines)
         if self._needs_full_aggregation(query) or self._is_chart_request(query):
             lines.extend(self._summarize_workbooks_for_charts(safe_workbooks))
+        if crosstab_lines or self._needs_full_aggregation(query):
+            lines.append(
+                "\nACCURACY RULE (STRICT): NEVER estimate, extrapolate, or count from the sample rows above. "
+                "ALWAYS copy the exact numbers from [EXACT PYTHON FILTERED CROSS-TABULATION] or "
+                "[EXACT FULL-SHEET AGGREGATION SUMMARY] verbatim. If the user asks for a table, output a clean Markdown table."
+            )
         if self._is_chart_request(query):
             lines.extend(
                 [

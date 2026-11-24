@@ -394,6 +394,7 @@ def _stream_fast_generate_content(
     )
     config = types.GenerateContentConfig(
         system_instruction=system_instruction,
+        temperature=0.0,
         http_options=types.HttpOptions(timeout=45_000),
         thinking_config=types.ThinkingConfig(
             thinking_level=fast_thinking,
