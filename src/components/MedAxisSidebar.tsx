@@ -1,9 +1,12 @@
+import {useEffect, useRef, useState} from 'react';
 import {
   SideNav,
   SideNavHeading,
   SideNavSection,
   SideNavItem,
+  SideNavCollapseButton,
 } from '@astryxdesign/core/SideNav';
+import {IconButton} from '@astryxdesign/core/IconButton';
 import {Avatar} from '@astryxdesign/core/Avatar';
 import {MoreMenu} from '@astryxdesign/core/MoreMenu';
 import {StatusDot} from '@astryxdesign/core/StatusDot';
@@ -59,31 +62,72 @@ export function MedAxisSidebar({
   onTogglePinThread,
   onDeleteThread,
 }: MedAxisSidebarProps) {
+  const [isCollapsed, setIsCollapsed] = useState<boolean>(false);
+  const sideNavRef = useRef<HTMLElement | null>(null);
   const pinnedThreads = threads.filter(thread => thread.isPinned);
+
+  useEffect(() => {
+    const navEl = sideNavRef.current;
+    if (!isCollapsed || !navEl) {
+      return;
+    }
+    navEl.style.cursor = 'e-resize';
+    const handleRailClick = (event: MouseEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (!target) {
+        return;
+      }
+      const interactive = target.closest(
+        'button, a, [role="button"], [role="menuitem"], input, select, textarea',
+      );
+      if (interactive) {
+        return;
+      }
+      setIsCollapsed(false);
+    };
+    navEl.addEventListener('click', handleRailClick);
+    return () => {
+      navEl.style.cursor = '';
+      navEl.removeEventListener('click', handleRailClick);
+    };
+  }, [isCollapsed]);
+
+  const brandAvatar = (
+    <Avatar
+      src="/static/hamaka-logo.png"
+      name="HAMAKA"
+      alt="HAMAKA"
+      size={24}
+      shape="square"
+      tooltip={false}
+    />
+  );
 
   return (
     <SideNav
-      collapsible
-      resizable={{
-        defaultWidth: 268,
-        minWidth: 220,
-        maxWidth: 360,
-        autoSaveId: 'hamaka-gemini-sidenav',
+      ref={sideNavRef}
+      collapsible={{
+        isCollapsed,
+        onCollapsedChange: setIsCollapsed,
+        hasButton: false,
       }}
       header={
-        <SideNavHeading
-          heading="HAMAKA"
-          icon={
-            <Avatar
-              src="/static/hamaka-logo.png"
-              name="HAMAKA"
-              alt="HAMAKA"
-              size={24}
-              shape="square"
-              tooltip={false}
-            />
-          }
-        />
+        isCollapsed ? (
+          <IconButton
+            label="Expand sidebar"
+            tooltip="Expand sidebar"
+            variant="ghost"
+            size="md"
+            icon={brandAvatar}
+            onClick={() => setIsCollapsed(false)}
+          />
+        ) : (
+          <SideNavHeading
+            heading="HAMAKA"
+            icon={brandAvatar}
+            headerEndContent={<SideNavCollapseButton size="sm" />}
+          />
+        )
       }
       footer={
         <SideNavSection title="Operator Account" isHeaderHidden>

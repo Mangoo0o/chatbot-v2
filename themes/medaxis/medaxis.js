@@ -455,17 +455,26 @@ export const medaxisTheme = {
     "layout": {
       "base": {
         "backgroundImage": "radial-gradient(56% 50% at 50% 48%, rgba(36, 68, 168, 0.36) 0%, rgba(20, 38, 102, 0.17) 42%, rgba(9, 11, 16, 0) 76%)",
-        "backgroundColor": "#090B10"
+        "backgroundColor": "#090B10",
+        "backgroundAttachment": "fixed"
       }
     },
     "side-nav": {
       "base": {
-        "backgroundColor": "#12141A"
+        "backgroundColor": "#12141A",
+        "transition": "width 240ms cubic-bezier(0.22, 1, 0.36, 1), min-width 240ms cubic-bezier(0.22, 1, 0.36, 1)",
+        "willChange": "width"
       }
     },
     "chat-composer": {
       "base": {
         "borderRadius": "28px"
+      }
+    },
+    "app-shell-sidenav": {
+      "base": {
+        "transition": "width 240ms cubic-bezier(0.22, 1, 0.36, 1), flex-basis 240ms cubic-bezier(0.22, 1, 0.36, 1)",
+        "willChange": "width"
       }
     },
     "text-input": {

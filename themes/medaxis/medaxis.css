@@ -558,15 +558,23 @@
   .astryx-layout {
     background-image: radial-gradient(56% 50% at 50% 48%, rgba(36, 68, 168, 0.36) 0%, rgba(20, 38, 102, 0.17) 42%, rgba(9, 11, 16, 0) 76%);
     background-color: #090B10;
+    background-attachment: fixed;
   }
 
   .astryx-side-nav {
     background-color: #12141A;
+    transition: width 240ms cubic-bezier(0.22, 1, 0.36, 1), min-width 240ms cubic-bezier(0.22, 1, 0.36, 1);
+    will-change: width;
   }
 
   .astryx-chat-composer {
     border-radius: 28px;
     --_chat-composer-radius: 28px;
+  }
+
+  .astryx-app-shell-sidenav {
+    transition: width 240ms cubic-bezier(0.22, 1, 0.36, 1), flex-basis 240ms cubic-bezier(0.22, 1, 0.36, 1);
+    will-change: width;
   }
 
   .astryx-text-input {
