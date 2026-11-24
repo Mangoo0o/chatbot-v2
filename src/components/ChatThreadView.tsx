@@ -41,6 +41,11 @@ import type {
   ClinicalThread,
   ModeSuggestion,
 } from '../data/clinicalData';
+import {
+  ChatChartCard,
+  ChartLoadingCard,
+  parseAssistantSegments,
+} from './ChatChartCard';
 
 function getSuggestionIcon(
   iconName: 'triage' | 'dosing' | 'sheet' | 'protocol' | 'shield',
@@ -183,9 +188,27 @@ export function ChatThreadView({
                     />
                   }>
                   {turn.sender === 'assistant' ? (
-                    <Markdown headingLevelStart={2}>
-                      {turn.text}
-                    </Markdown>
+                    <VStack gap={3} width="100%">
+                      {parseAssistantSegments(turn.text, isStreaming).map(
+                        (segment, segIdx) =>
+                          segment.type === 'chart' ? (
+                            <ChatChartCard
+                              key={`${turn.id}-chart-${segIdx}`}
+                              spec={segment.spec}
+                            />
+                          ) : segment.type === 'chart-loading' ? (
+                            <ChartLoadingCard
+                              key={`${turn.id}-chart-loading-${segIdx}`}
+                            />
+                          ) : (
+                            <Markdown
+                              key={`${turn.id}-md-${segIdx}`}
+                              headingLevelStart={2}>
+                              {segment.content}
+                            </Markdown>
+                          ),
+                      )}
+                    </VStack>
                   ) : (
                     <Text>{turn.text}</Text>
                   )}

@@ -665,6 +665,8 @@ class SheetService:
             "patients", "client", "clients", "data", "table", "list",
             "count", "total", "how many", "summarize", "summary", "lookup",
             "search", "find", "audit", "filter", "registry", "sync",
+            "chart", "graph", "plot", "dashboard", "visualize", "visualization",
+            "breakdown", "distribution", "statistics", "stats", "metrics",
         )
         if any(
             re.search(rf"\b{re.escape(kw)}\b", lowered)
@@ -722,6 +724,96 @@ class SheetService:
         if not scored:
             return [(idx + 1, row) for idx, row in enumerate(rows[:5])]
         return [(idx + 1, row) for _score, idx, row in scored[:max_rows]]
+
+    @staticmethod
+    def _is_chart_request(query: str) -> bool:
+        """Detects when the user asks for a chart, graph, plot, or visual dashboard."""
+        lowered = (query or "").lower()
+        chart_keywords = (
+            "chart", "graph", "plot", "dashboard", "visualize",
+            "visualization", "bar chart", "pie chart", "line chart",
+            "histogram", "diagram", "visual breakdown",
+        )
+        return any(
+            re.search(rf"\b{re.escape(kw)}\b", lowered) for kw in chart_keywords
+        )
+
+    @staticmethod
+    def _summarize_workbooks_for_charts(
+        safe_workbooks: list[dict[str, Any]],
+    ) -> list[str]:
+        """Computes exact Python-side aggregations across ALL permitted rows for charting."""
+        lines: list[str] = ["\n[FULL-SHEET AGGREGATION SUMMARY (ALL PERMITTED ROWS)]:"]
+        for wb in safe_workbooks:
+            title = wb.get("workbookTitle", "Untitled")
+            mention = wb.get("mentionKey", "Sheet")
+            rows: list[dict[str, str]] = wb.get("rows", [])
+            headers: list[str] = wb.get("headers", [])
+            lines.append(
+                f"\n--- Aggregation for {title} (@{mention}): {len(rows)} total permitted rows ---"
+            )
+            if not rows:
+                continue
+
+            # 1. Tab distribution if multi-tab
+            tab_counts: dict[str, int] = {}
+            for r in rows:
+                tab_val = str(r.get("_Tab", "")).strip()
+                if tab_val:
+                    tab_counts[tab_val] = tab_counts.get(tab_val, 0) + 1
+            if len(tab_counts) > 1:
+                sorted_tabs = sorted(
+                    tab_counts.items(), key=lambda kv: (-kv[1], kv[0])
+                )[:12]
+                lines.append(
+                    "Rows by Tab: "
+                    + ", ".join(f"{k}={v}" for k, v in sorted_tabs)
+                )
+
+            # 2. Categorical & numeric column aggregations across all permitted rows
+            aggregated_cols = 0
+            for col in headers:
+                if col == "_Tab" or aggregated_cols >= 8:
+                    continue
+                freq: dict[str, int] = {}
+                numeric_sum = 0.0
+                numeric_count = 0
+                non_empty = 0
+                for r in rows:
+                    raw = str(r.get(col, "")).strip()
+                    if not raw or raw in {"-", "N/A", "n/a", "None", "null"}:
+                        continue
+                    non_empty += 1
+                    cleaned_num = raw.replace(",", "").replace("₱", "").strip()
+                    try:
+                        val_f = float(cleaned_num)
+                        numeric_sum += val_f
+                        numeric_count += 1
+                    except ValueError:
+                        pass
+                    if len(raw) <= 48:
+                        freq[raw] = freq.get(raw, 0) + 1
+
+                if non_empty == 0:
+                    continue
+                # Include informative categorical columns (2..30 unique values)
+                if 2 <= len(freq) <= 30:
+                    top_items = sorted(
+                        freq.items(), key=lambda kv: (-kv[1], kv[0])
+                    )[:10]
+                    lines.append(
+                        f"Column '{col}' counts ({non_empty} filled): "
+                        + ", ".join(f"{k}={v}" for k, v in top_items)
+                    )
+                    aggregated_cols += 1
+                elif numeric_count >= max(3, int(non_empty * 0.7)):
+                    avg_val = numeric_sum / numeric_count
+                    lines.append(
+                        f"Column '{col}' numeric summary ({numeric_count} values): "
+                        f"sum={numeric_sum:,.2f}, avg={avg_val:,.2f}"
+                    )
+                    aggregated_cols += 1
+        return lines
 
     def _format_workbooks_context(
         self,
@@ -830,6 +922,37 @@ class SheetService:
             )
 
         lines.extend(self._format_workbooks_context(safe_workbooks, query))
+        if self._is_chart_request(query):
+            lines.extend(self._summarize_workbooks_for_charts(safe_workbooks))
+            lines.extend(
+                [
+                    "",
+                    "[INTERACTIVE CHART RENDERING PROTOCOL (MANDATORY FOR CHART/DASHBOARD REQUESTS)]:",
+                    (
+                        "The HAMAKA UI renders interactive dashboard charts directly when you output "
+                        "a fenced ```chart JSON code block. NEVER reply with instructions on how to make "
+                        "a chart — ALWAYS output a real ```chart JSON block using ONLY exact numbers from "
+                        "the [FULL-SHEET AGGREGATION SUMMARY] or [LIVE GOOGLE SHEETS CONTEXT] above."
+                    ),
+                    "Schema for ```chart JSON block (valid JSON, no comments, no trailing commas):",
+                    '```chart',
+                    '{',
+                    '  "title": "Concise Chart Title",',
+                    '  "subtitle": "Short dataset scope (e.g. 998 total records)",',
+                    '  "chartType": "bar",',
+                    '  "xKey": "label",',
+                    '  "series": [{"key": "value", "label": "Count"}],',
+                    '  "kpis": [{"label": "Total Records", "value": "998"}],',
+                    '  "data": [{"label": "Category A", "value": 120}, {"label": "Category B", "value": 85}]',
+                    '}',
+                    '```',
+                    (
+                        "Allowed chartType values: 'bar', 'line', 'area', 'pie'. "
+                        "You may include up to 4 concise KPI tiles in 'kpis' and up to 12 data points in 'data'. "
+                        "After the ```chart block, add 1-2 short takeaway bullets."
+                    ),
+                ]
+            )
         return "\n".join(lines)
 
 
