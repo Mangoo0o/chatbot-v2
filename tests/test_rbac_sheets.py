@@ -705,6 +705,71 @@ def test_service_gap_clients_period_deltas_median_and_memoization() -> None:
     assert "clients_with_0_entries=2: Macmac, Cynthia, Reyes, Juan" in prompt
     assert "MoM Delta: 2025-04->2025-05: +1 (+100.0%)" in prompt
     assert "median=30.0" in prompt
+    assert "[Per-Client Consolidated Dossiers" in prompt
+    assert "[Executive Rankings & Extremes]:" in prompt
+    assert "Highest Utilized Column/Service: (A) Medical" in prompt
+    assert "Age Brackets by Sex:" in prompt
+
+
+def test_category_sex_crosstab_month_range_and_exact_date_filters() -> None:
+    """Verifies Province x Sex cross-tab, multi-month range filtering (April to May 2025), and exact day filtering."""
+    from app.sheet_analytics import extract_query_time_filter
+
+    range_tf = extract_query_time_filter("show records from April to June 2025")
+    assert range_tf.year == "2025"
+    assert range_tf.months == (4, 5, 6)
+
+    exact_tf = extract_query_time_filter("who was seen on May 2, 2025")
+    assert exact_tf.exact_date is not None
+    assert exact_tf.exact_date.isoformat() == "2025-05-02"
+
+    service = SheetService()
+    workbooks = [
+        {
+            "mentionKey": "Form_4_Residential",
+            "workbookTitle": "Form 4 - Residential",
+            "tabsSummary": "Sheet1",
+            "tabNames": ["Sheet1"],
+            "rowCount": 3,
+            "headers": ["Date Rendered", "Name", "SEX", "Province", "(A) Medical"],
+            "rows": [
+                {
+                    "Date Rendered": "04/15/2025",
+                    "Name": "Ambrocio, Geryme",
+                    "SEX": "Male",
+                    "Province": "La Union",
+                    "(A) Medical": "1",
+                },
+                {
+                    "Date Rendered": "05/02/2025",
+                    "Name": "Macmac, Cynthia",
+                    "SEX": "Female",
+                    "Province": "La Union",
+                    "(A) Medical": "1",
+                },
+                {
+                    "Date Rendered": "07/10/2025",
+                    "Name": "Reyes, Juan",
+                    "SEX": "Male",
+                    "Province": "Pangasinan",
+                    "(A) Medical": "1",
+                },
+            ],
+            "sharedUrl": "https://docs.google.com/spreadsheets/d/1testClinicalSheetId_0000000000000000000001/edit",
+            "spreadsheetId": "1testClinicalSheetId_0000000000000000000001",
+            "connectionState": "Connected",
+            "accessScope": "admin",
+            "lastSyncedAt": "16:25",
+        }
+    ]
+    service.set_cached_workbooks(workbooks)
+    prompt = service.build_system_instruction(
+        role="admin",
+        query="show province breakdown by sex from April to May 2025 in @Form_4_Residential",
+    )
+    assert "Province by Sex: La Union (Male=1, Female=1, Total=2)" in prompt
+    assert "Filtered (Year=2025, Months=04,05 via 'Date Rendered'): 2 of 3 rows" in prompt
+
 
 
 
