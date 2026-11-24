@@ -93,7 +93,7 @@ export default function App() {
   const [currentUser, setCurrentUser] = useState<AuthSessionUser | null>(null);
   const [authChecked, setAuthChecked] = useState<boolean>(false);
   const [isAuthOpen, setIsAuthOpen] = useState<boolean>(false);
-  const [modelTier, setModelTier] = useState<ModelTier>('hydrogen');
+  const [modelTier] = useState<ModelTier>('instant');
   const [thinkingLevel, setThinkingLevel] = useState<ThinkingLevel>('low');
   const [clinicalMode, setClinicalMode] = useState<ClinicalMode>('consult');
   const [workbooks, setWorkbooks] = useState<GoogleSheetWorkbookConfig[]>([]);
@@ -961,31 +961,6 @@ export default function App() {
       }
       sendActions={
         <HStack gap={1} vAlign="center">
-          <DropdownMenu
-            button={{
-              label: activeModelConfig.shortLabel,
-              variant: 'ghost',
-              size: 'sm',
-            }}
-            menuWidth={260}>
-            {(Object.keys(MODEL_TIER_CONFIG) as ModelTier[]).map(tierKey => {
-              const cfg = MODEL_TIER_CONFIG[tierKey];
-              return (
-                <DropdownMenuItem
-                  key={tierKey}
-                  label={cfg.fullLabel}
-                  description={cfg.description}
-                  icon={
-                    tierKey === 'pro' || tierKey === 'neon'
-                      ? BeakerIcon
-                      : SparklesIcon
-                  }
-                  onClick={() => setModelTier(tierKey)}
-                />
-              );
-            })}
-          </DropdownMenu>
-
           <DropdownMenu
             button={{
               label: `Thinking: ${THINKING_LEVEL_CONFIG[thinkingLevel].label}`,

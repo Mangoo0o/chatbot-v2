@@ -30,7 +30,12 @@ ALLOWED_GEMINI_MODELS = frozenset(
 )
 ALLOWED_THINKING_LEVELS = frozenset({"low", "medium", "high"})
 FALLBACK_OVERLOAD_MODEL = "gemini-3.5-flash-lite"
-OVERLOAD_COOLDOWN_SECONDS = 120.0
+FAILOVER_MODEL_CHAIN = (
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-4-hydrogen",
+)
+OVERLOAD_COOLDOWN_SECONDS = 45.0
 
 OnStreamComplete = Callable[[str, str | None], None]
 
@@ -46,7 +51,7 @@ class ChatStreamRequestContext:
     prompt: str
     role: str
     conversation_id: str
-    model_name: str = "gemini-4-hydrogen"
+    model_name: str = "gemini-3.5-flash-lite"
     thinking_level: str | None = None
     previous_interaction_id: str | None = None
     context_tabs: list[str] = field(default_factory=list)
@@ -412,6 +417,9 @@ def _is_transient_overload_error(exc: Exception) -> bool:
         return True
     return type(exc).__name__ in {
         "APITimeoutError",
+        "ContinuationTimeoutError",
+        "TimeoutError",
+        "ReadTimeout",
         "InternalServerError",
         "ServerError",
     }
@@ -466,84 +474,72 @@ def _run_gemini_with_failover(
     resolved: ChatStreamRequestContext,
     system_instruction: str,
 ) -> Iterator[tuple[str | None, str | None]]:
-    """Streams from primary Gemini model with instant fast-path and overload cooldown failover."""
+    """Streams from primary Gemini model with multi-model failover on 429/503/timeout."""
     primary_model = (
         resolved.model_name
         if resolved.model_name in ALLOWED_GEMINI_MODELS
         else settings.gemini_model
     )
     has_models_api = hasattr(client, "models")
-    if primary_model == FALLBACK_OVERLOAD_MODEL and has_models_api:
-        yield from _stream_fast_generate_content(
-            client, resolved, system_instruction, model_name=primary_model
-        )
-        return
 
-    if (
-        primary_model != FALLBACK_OVERLOAD_MODEL
-        and _is_model_in_cooldown(primary_model)
-        and has_models_api
-    ):
-        yield from _stream_fast_generate_content(
-            client,
-            resolved,
-            system_instruction,
-            model_name=FALLBACK_OVERLOAD_MODEL,
-        )
-        return
+    raw_chain: list[str] = [primary_model]
+    for fallback_candidate in FAILOVER_MODEL_CHAIN:
+        if fallback_candidate not in raw_chain:
+            raw_chain.append(fallback_candidate)
 
-    use_fast_low_thinking = (
-        has_models_api
-        and (resolved.thinking_level or "").strip().lower() == "low"
-        and primary_model in {"gemini-4-hydrogen", "gemini-4-neon"}
-    )
+    # Prefer models not currently in cooldown, but always keep at least the chain available
+    active_chain = [m for m in raw_chain if not _is_model_in_cooldown(m)]
+    candidates = active_chain if active_chain else raw_chain[:2]
 
-    emitted_any = False
-    try:
-        primary_iter = (
-            _stream_fast_generate_content(
-                client, resolved, system_instruction, model_name=primary_model
+    last_exc: Exception | None = None
+    for idx, candidate_model in enumerate(candidates):
+        is_primary = candidate_model == primary_model
+        use_fast_path = has_models_api and (
+            candidate_model == FALLBACK_OVERLOAD_MODEL
+            or (
+                (resolved.thinking_level or "").strip().lower() == "low"
+                and candidate_model in {"gemini-4-hydrogen", "gemini-4-neon"}
             )
-            if use_fast_low_thinking
-            else _stream_gemini_interaction(
-                client, resolved, system_instruction, model_override=primary_model
-            )
+            or not is_primary
         )
-        for visible_text, maybe_id in primary_iter:
-            if visible_text:
-                emitted_any = True
-            yield visible_text, maybe_id
-        return
-    except Exception as exc:
-        if (
-            emitted_any
-            or not _is_transient_overload_error(exc)
-            or primary_model == FALLBACK_OVERLOAD_MODEL
-        ):
+        emitted_any = False
+        try:
+            stream_iter = (
+                _stream_fast_generate_content(
+                    client, resolved, system_instruction, model_name=candidate_model
+                )
+                if use_fast_path
+                else _stream_gemini_interaction(
+                    client,
+                    resolved,
+                    system_instruction,
+                    model_override=candidate_model,
+                    include_previous_id=is_primary,
+                )
+            )
+            for visible_text, maybe_id in stream_iter:
+                if visible_text:
+                    emitted_any = True
+                yield visible_text, maybe_id
+            return
+        except Exception as exc:
+            last_exc = exc
+            if emitted_any or not _is_transient_overload_error(exc):
+                raise
+            _mark_model_cooldown(candidate_model)
+            has_next = idx + 1 < len(candidates)
+            if has_next:
+                logger.warning(
+                    "Model %s hit transient %s; failing over to %s",
+                    candidate_model,
+                    type(exc).__name__,
+                    candidates[idx + 1],
+                )
+                continue
             raise
-        _mark_model_cooldown(primary_model)
-        logger.warning(
-            "Primary model %s hit transient %s; failing over to %s",
-            primary_model,
-            type(exc).__name__,
-            FALLBACK_OVERLOAD_MODEL,
-        )
 
-    if has_models_api:
-        yield from _stream_fast_generate_content(
-            client,
-            resolved,
-            system_instruction,
-            model_name=FALLBACK_OVERLOAD_MODEL,
-        )
-    else:
-        yield from _stream_gemini_interaction(
-            client,
-            resolved,
-            system_instruction,
-            model_override=FALLBACK_OVERLOAD_MODEL,
-            include_previous_id=False,
-        )
+    if last_exc is not None:
+        raise last_exc
 
 
 def generate_chat_sse_stream(
