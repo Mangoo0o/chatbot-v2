@@ -18,6 +18,11 @@ from sqlalchemy.orm import Session
 from app.models import VerifiedKnowledge
 from app.semantic_rag import (
     char_trigram_vector,
+    compute_bm25_score,
+    cosine_similarity,
+    get_batch_dense_embeddings,
+    get_query_dense_embedding,
+    phonetic_name_skeleton,
     sparse_cosine_similarity,
     tokenize_with_concepts,
 )
@@ -87,8 +92,13 @@ class _QueryMatchContext:
 
     cleaned_query: str
     terms: frozenset[str]
+    phonetic_terms: frozenset[str]
+    q_counts: Counter[str]
     vector: dict[str, float]
     trigrams: dict[str, float]
+    dense_vec: tuple[float, ...]
+    idf: dict[str, float]
+    avg_doc_len: float
     active_wb_keys: frozenset[str]
 
 
@@ -219,8 +229,9 @@ def filter_knowledge_for_role(
 def _score_entry_against_context(
     ctx: _QueryMatchContext,
     item: VerifiedKnowledgeItem,
+    item_dense: tuple[float, ...] = (),
 ) -> float:
-    """Computes hybrid lexical, concept-vector, and trigram relevance score."""
+    """Computes hybrid BM25F, concept-vector, phonetic/trigram, and optional dense relevance score."""
     if not ctx.terms and not ctx.vector:
         return 0.0
 
@@ -238,12 +249,39 @@ def _score_entry_against_context(
     ):
         score += 18.0
 
-    score += len(ctx.terms & _norm_token_set(title_l)) * 3.5
-    score += len(ctx.terms & _norm_token_set(pattern_l)) * 3.0
-    score += len(ctx.terms & _norm_token_set(answer_l)) * 1.25
+    title_terms = _norm_token_set(title_l)
+    pattern_terms = _norm_token_set(pattern_l)
+    answer_terms = _norm_token_set(answer_l)
+
+    score += len(ctx.terms & title_terms) * 3.5
+    score += len(ctx.terms & pattern_terms) * 3.0
+    score += len(ctx.terms & answer_terms) * 1.25
+
+    if ctx.phonetic_terms:
+        doc_phonetics = {
+            phonetic_name_skeleton(t)
+            for t in (title_terms | pattern_terms)
+            if len(t) >= 4
+        }
+        phon_hits = len(ctx.phonetic_terms & doc_phonetics)
+        if phon_hits and not (ctx.terms & (title_terms | pattern_terms)):
+            score += phon_hits * 2.0
+
+    doc_tokens = tokenize_with_concepts(
+        f"{item.title} {item.title} {item.question_pattern} {item.question_pattern} {item.verified_answer}"
+    )
+    doc_tf = Counter(doc_tokens)
+    bm25 = compute_bm25_score(
+        ctx.q_counts,
+        doc_tf,
+        float(sum(doc_tf.values())) or 1.0,
+        ctx.avg_doc_len,
+        ctx.idf,
+    )
+    score += bm25 * 1.6
 
     doc_vec = _l2_unit_vector(tokenize_with_concepts(combined_doc))
-    score += sparse_cosine_similarity(ctx.vector, doc_vec) * 18.0
+    score += sparse_cosine_similarity(ctx.vector, doc_vec) * 16.0
 
     key_text = (
         f"{item.title} {item.question_pattern}".strip()
@@ -253,6 +291,11 @@ def _score_entry_against_context(
         sparse_cosine_similarity(ctx.trigrams, char_trigram_vector(key_text))
         * 8.0
     )
+
+    if ctx.dense_vec and item_dense:
+        d_sim = cosine_similarity(ctx.dense_vec, item_dense)
+        if d_sim >= 0.45:
+            score += d_sim * 10.0
 
     wb_scope = item.workbook_scope.strip().lower().lstrip("@")
     if wb_scope and wb_scope in ctx.active_wb_keys and score >= 2.0:
@@ -397,17 +440,63 @@ class KnowledgeService:
         if not candidates:
             return []
 
+        q_tokens = tokenize_with_concepts(cleaned_query)
+        q_terms = frozenset(_norm_token_set(cleaned_query))
+        if not q_terms and not q_tokens:
+            return []
+        df_counts: Counter[str] = Counter()
+        total_dl = 0.0
+        for cand in candidates:
+            c_toks = tokenize_with_concepts(
+                f"{cand.title} {cand.title} {cand.question_pattern} {cand.question_pattern} {cand.verified_answer}"
+            )
+            total_dl += float(len(c_toks)) or 1.0
+            for ut in set(c_toks):
+                df_counts[ut] += 1
+        n_cands = max(1, len(candidates))
+        cand_idf = {
+            tok: math.log(1.0 + (n_cands - df + 0.5) / (df + 0.5))
+            for tok, df in df_counts.items()
+        }
+
+        q_dense = get_query_dense_embedding(cleaned_query)
+        cand_dense_vecs = (
+            get_batch_dense_embeddings(
+                [
+                    (
+                        f"{c.title} {c.question_pattern}".strip()
+                        or c.verified_answer[:160]
+                    )[:512]
+                    for c in candidates
+                ]
+            )
+            if q_dense
+            else ()
+        )
         match_ctx = _QueryMatchContext(
             cleaned_query=cleaned_query,
-            terms=frozenset(_norm_token_set(cleaned_query)),
-            vector=_l2_unit_vector(tokenize_with_concepts(cleaned_query)),
+            terms=q_terms,
+            phonetic_terms=frozenset(
+                phonetic_name_skeleton(t) for t in q_terms if len(t) >= 4
+            ),
+            q_counts=Counter(q_tokens),
+            vector=_l2_unit_vector(q_tokens),
             trigrams=char_trigram_vector(cleaned_query),
+            dense_vec=q_dense,
+            idf=cand_idf,
+            avg_doc_len=(total_dl / n_cands) if total_dl > 0 else 1.0,
             active_wb_keys=lowered_wb_keys,
         )
         scored = [
             (score, item)
-            for item in candidates
-            if (score := _score_entry_against_context(match_ctx, item))
+            for idx, item in enumerate(candidates)
+            if (
+                score := _score_entry_against_context(
+                    match_ctx,
+                    item,
+                    cand_dense_vecs[idx] if idx < len(cand_dense_vecs) else (),
+                )
+            )
             >= min_score
         ]
         scored.sort(key=lambda pair: (-pair[0], pair[1].id))

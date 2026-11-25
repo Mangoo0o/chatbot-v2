@@ -125,6 +125,12 @@ _SHEET_INTENT_RE = re.compile(
             "search", "find", "audit", "filter", "registry", "sync",
             "chart", "graph", "plot", "dashboard", "visualize", "visualization",
             "breakdown", "distribution", "statistics", "stats", "metrics",
+            "forecast", "forecasts", "predict", "prediction", "projected",
+            "projection", "risk", "at risk", "dropout", "disengagement",
+            "anomaly", "anomalies", "outlier", "outliers", "discrepancy",
+            "reconcile", "reconciliation", "funnel", "duplicate", "duplicates",
+            "correlation", "association", "cramers", "co-occurrence",
+            "stockout", "expiring", "burn rate", "extendee", "extendees",
         )
     )
     + r")\b",
@@ -146,7 +152,7 @@ _CHART_INTENT_RE = re.compile(
 )
 
 _CROSS_SHEET_INTENT_RE = re.compile(
-    r"\b(?:all\s+sheets|all\s+workbooks|every\s+sheet|across\s+all|compare\s+sheets|connected\s+sheets)\b",
+    r"\b(?:all\s+sheets|all\s+workbooks|every\s+sheet|across\s+all|compare\s+sheets|connected\s+sheets|reconcile|reconciliation|continuum|funnel|across\s+databases)\b",
     re.IGNORECASE,
 )
 
@@ -170,7 +176,7 @@ _PURE_KNOWLEDGE_INTENT_RE = re.compile(
 )
 
 _DATA_OPERATION_INTENT_RE = re.compile(
-    r"\b(?:how\s+many|count|total|list\s+rows|show\s+rows|availed|chart|graph|plot|visualize|table|2024|2025|2026|male|female|average|median|dorm\s+stay|duration)\b",
+    r"\b(?:how\s+many|count|total|list\s+rows|show\s+rows|availed|chart|graph|plot|visualize|table|2024|2025|2026|male|female|average|median|dorm\s+stay|duration|forecast|predict|projection|risk|dropout|anomaly|outlier|reconcile|reconciliation|funnel|correlation|stockout|expiring)\b",
     re.IGNORECASE,
 )
 
@@ -283,14 +289,11 @@ def _is_restricted_column(col_name: str) -> bool:
 
 @functools.lru_cache(maxsize=2048)
 def _is_restricted_tab_name(tab_name: str) -> bool:
-    norm_tab = _normalize_col_key(tab_name)
+    norm_tab = _NON_ALNUM_COL_RE.sub("_", (tab_name or "").strip().lower()).strip("_")
     if not norm_tab:
         return False
-    segments = set(norm_tab.split("_"))
-    return any(
-        kw in segments or norm_tab.startswith(f"{kw}_")
-        for kw in RESTRICTED_TAB_KEYWORDS
-    )
+    padded = f"_{norm_tab}_"
+    return any(f"_{kw}_" in padded for kw in RESTRICTED_TAB_KEYWORDS)
 
 
 def _extract_row_access_role(row: dict[str, Any]) -> str:
@@ -891,7 +894,7 @@ class SheetService:
         if time_filter.is_active and headers:
             date_cols = WorkbookSchema.from_headers(headers).date_cols
 
-        terms = SheetService._extract_query_terms(query)
+        terms = SheetService._extract_query_terms(query)[:32]
         if not terms and not (time_filter.is_active and date_cols):
             return [(idx + 1, row) for idx, row in enumerate(rows[:5])]
 
@@ -900,9 +903,9 @@ class SheetService:
             for t in tokenize_with_concepts(query)
             if not t.startswith("concept:") and "_" not in t and t not in terms
         )
-        term_trigrams: tuple[tuple[str, dict[str, float]], ...] = tuple(
-            (t, char_trigram_vector(t)) for t in terms if len(t) >= 4
-        )
+        term_trigrams = tuple(
+            (t, char_trigram_vector(t)) for t in dict.fromkeys(terms) if len(t) >= 4
+        )[:24]
 
         scored: list[tuple[float, int, dict[str, str]]] = []
         for idx, row in enumerate(rows):
@@ -1287,8 +1290,8 @@ class SheetService:
                 )
             )
             catalog = ", ".join(
-                f"@{wb.get('mentionKey', 'Sheet')} "
-                f"({wb.get('workbookTitle', 'Workbook')}, {len(wb.get('rows', []))} rows)"
+                f"@{sanitize_prompt_label(wb.get('mentionKey', 'Sheet'), 48) or 'Sheet'} "
+                f"({sanitize_prompt_label(wb.get('workbookTitle', 'Workbook'), 64) or 'Workbook'}, {len(wb.get('rows', []))} rows)"
                 for wb in safe_workbooks
             ) or "none for this role"
             non_sheet_lines = [

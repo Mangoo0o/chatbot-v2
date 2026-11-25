@@ -12,6 +12,23 @@ from statistics import median
 import threading
 from typing import Any, Sequence
 
+from app.ml_clinical_risk import (
+    build_anomaly_and_kmg_audit_lines,
+    build_disengagement_risk_lines,
+)
+from app.ml_forecasting import (
+    build_forecast_chart_series,
+    build_graduation_and_bed_forecast_lines,
+    build_pharmacy_inventory_forecast_lines,
+    build_time_series_forecast_lines,
+)
+from app.ml_pipeline_stats import (
+    build_continuum_funnel_and_reconciliation_lines,
+    build_multivariate_driver_and_cooccurrence_lines,
+    find_fuzzy_duplicate_clients,
+)
+from app.ml_types import SheetAnalyticsAdapters, sanitize_cell_label
+
 _MONTH_NAME_TO_NUM: dict[str, int] = {
     "january": 1,
     "jan": 1,
@@ -225,9 +242,9 @@ _BASE_WORKBOOK_PROFILE_CACHE: dict[tuple[Any, ...], tuple[str, ...]] = {}
 _BASE_WORKBOOK_PROFILE_LOCK = threading.Lock()
 
 
-def sanitize_prompt_label(value: Any) -> str:
-    """Collapses control newlines and repeated whitespace for safe single-line prompt labels."""
-    return _WHITESPACE_RE.sub(" ", str(value or "")).strip()
+def sanitize_prompt_label(value: Any, max_len: int = 0) -> str:
+    """Strips control chars/newlines, collapses whitespace, and optionally bounds length for safe single-line prompt labels."""
+    return sanitize_cell_label(value, max_len=max_len)
 
 
 @dataclass(frozen=True, slots=True)
@@ -966,7 +983,7 @@ def _collect_scope_clients(
         return {}
     scope_clients: dict[str, str] = {}
     for r in rows:
-        raw_n = str(r.get(name_col, "")).strip()
+        raw_n = sanitize_prompt_label(r.get(name_col, ""), 64)
         if is_non_empty_entry(raw_n):
             scope_clients.setdefault(_normalize_client_name(raw_n), raw_n)
     return scope_clients
@@ -1020,8 +1037,8 @@ def _build_category_and_age_sex_crosstab_lines(
         val_clients: dict[str, set[str]] = defaultdict(set)
         non_numeric_count = 0
         for r in rows:
-            rv = str(r.get(col, "")).strip()
-            if not is_non_empty_entry(rv) or len(rv) > 48:
+            rv = sanitize_prompt_label(r.get(col, ""), 48)
+            if not is_non_empty_entry(rv):
                 continue
             if _try_parse_float(rv) is None:
                 non_numeric_count += 1
@@ -1225,10 +1242,9 @@ def _build_tab_crosstab_lines(
             )
         for c_col in extra_cat_cols:
             c_freq = Counter(
-                str(r.get(c_col, "")).strip()
+                sanitize_prompt_label(r.get(c_col, ""), 40)
                 for r in t_list
                 if is_non_empty_entry(str(r.get(c_col, "")))
-                and len(str(r.get(c_col, "")).strip()) <= 40
             )
             if 1 <= len(c_freq) <= 12:
                 top_c = sorted(c_freq.items(), key=lambda kv: (-kv[1], kv[0]))[:6]
@@ -1236,7 +1252,7 @@ def _build_tab_crosstab_lines(
                 parts.append(
                     f"{short_c}=(" + ", ".join(f"{k}:{v}" for k, v in top_c) + ")"
                 )
-        out.append(f"    - Tab '{t_name}': " + " | ".join(parts))
+        out.append(f"    - Tab '{sanitize_prompt_label(t_name, 48)}': " + " | ".join(parts))
     return out
 
 
@@ -1252,7 +1268,7 @@ def _build_client_dossiers(
     client_rows: dict[str, list[dict[str, str]]] = defaultdict(list)
     display_names: dict[str, str] = {}
     for r in rows:
-        raw_n = str(r.get(name_col, "")).strip()
+        raw_n = sanitize_prompt_label(r.get(name_col, ""), 64)
         if not is_non_empty_entry(raw_n):
             continue
         norm_n = _normalize_client_name(raw_n)
@@ -1300,12 +1316,12 @@ def _build_client_dossiers(
         if schema.sex_col and is_non_empty_entry(str(first_r.get(schema.sex_col, ""))):
             meta_parts.append(f"sex={_normalize_sex(str(first_r.get(schema.sex_col, '')))}")
         if age_col and is_non_empty_entry(str(first_r.get(age_col, ""))):
-            meta_parts.append(f"age={str(first_r.get(age_col, '')).strip()}")
+            meta_parts.append(f"age={sanitize_prompt_label(first_r.get(age_col, ''), 16)}")
         if loc_col and is_non_empty_entry(str(first_r.get(loc_col, ""))):
-            meta_parts.append(f"loc={str(first_r.get(loc_col, '')).strip()[:28]}")
+            meta_parts.append(f"loc={sanitize_prompt_label(first_r.get(loc_col, ''), 28)}")
         if phase_col and is_non_empty_entry(str(first_r.get(phase_col, ""))):
             phases = Counter(
-                str(r.get(phase_col, "")).strip()
+                sanitize_prompt_label(r.get(phase_col, ""), 28)
                 for r in c_rows
                 if is_non_empty_entry(str(r.get(phase_col, "")))
             )
@@ -1316,7 +1332,7 @@ def _build_client_dossiers(
                     "phase=" + "/".join(f"{k}:{v}" for k, v in phases.most_common(3))
                 )
         if schema.admitted_col and is_non_empty_entry(str(first_r.get(schema.admitted_col, ""))):
-            meta_parts.append(f"admitted={str(first_r.get(schema.admitted_col, '')).strip()}")
+            meta_parts.append(f"admitted={sanitize_prompt_label(first_r.get(schema.admitted_col, ''), 24)}")
         if schema.stay_col:
             best_stay_val: float | None = None
             best_stay_lbl: str | None = None
@@ -1389,7 +1405,7 @@ def _build_executive_rankings(
         ):
             continue
         c_freq = Counter(
-            str(r.get(col, "")).strip()
+            sanitize_prompt_label(r.get(col, ""), 48)
             for r in rows
             if is_non_empty_entry(str(r.get(col, "")))
         )
@@ -1416,11 +1432,17 @@ def _build_query_value_filter_lines(
     if len(cleaned_q) < 3 or not rows:
         return []
 
-    query_tokens = [
-        t
-        for t in _NON_ALNUM_RE.split(cleaned_q)
-        if len(t) >= 4 and t not in _IGNORE_QUERY_TERMS
-    ]
+    query_tokens = list(
+        dict.fromkeys(
+            t
+            for t in _NON_ALNUM_RE.split(cleaned_q)
+            if len(t) >= 4 and t not in _IGNORE_QUERY_TERMS
+        )
+    )[:20]
+    compiled_query_tokens = tuple(
+        (q_tok, re.compile(rf"\b{re.escape(q_tok)}\b", re.IGNORECASE))
+        for q_tok in query_tokens
+    )
 
     matched_filters: list[tuple[str, str, list[dict[str, str]]]] = []
     seen_col_filters: set[tuple[str, str]] = set()
@@ -1431,8 +1453,8 @@ def _build_query_value_filter_lines(
         val_buckets: dict[str, list[dict[str, str]]] = defaultdict(list)
         display_val: dict[str, str] = {}
         for r in rows:
-            raw_v = str(r.get(col, "")).strip()
-            if not is_non_empty_entry(raw_v) or len(raw_v) < 2 or len(raw_v) > 120:
+            raw_v = sanitize_prompt_label(r.get(col, ""), 120)
+            if not is_non_empty_entry(raw_v) or len(raw_v) < 2:
                 continue
             low_v = raw_v.lower()
             val_buckets[low_v].append(r)
@@ -1455,10 +1477,9 @@ def _build_query_value_filter_lines(
                 seen_col_filters.add((col, low_v))
                 matched_filters.append((col, f"== '{display_val[low_v]}'", bucket))
 
-        for q_tok in query_tokens:
+        for q_tok, tok_re in compiled_query_tokens:
             if any(col == c and q_tok in lv for c, lv in seen_col_filters):
                 continue
-            tok_re = re.compile(rf"\b{re.escape(q_tok)}\b", re.IGNORECASE)
             sub_rows = [
                 r
                 for low_v, b_rows in val_buckets.items()
@@ -1592,6 +1613,7 @@ def _profile_date_rollups(
             + ", ".join(f"{ym}={c}" for ym, c in sorted(ym_counts.items()))
             + (f" | MoM Delta: {m_deltas}" if m_deltas else "")
         )
+    lines.extend(build_time_series_forecast_lines(ym_counts, quarter_counts))
     return lines
 
 
@@ -1660,7 +1682,7 @@ def _profile_client_attendance(
 
     footprints: dict[str, ClientFootprint] = {}
     for r in rows:
-        raw_n = str(r.get(primary_name, "")).strip()
+        raw_n = sanitize_prompt_label(r.get(primary_name, ""), 64)
         if not is_non_empty_entry(raw_n):
             continue
         norm_n = _normalize_client_name(raw_n)
@@ -1669,7 +1691,7 @@ def _profile_client_attendance(
             fp = ClientFootprint(display_name=raw_n)
             footprints[norm_n] = fp
         fp.total_rows += 1
-        tab_v = str(r.get("_Tab", "")).strip()
+        tab_v = sanitize_prompt_label(r.get("_Tab", ""), 40)
         if tab_v:
             fp.tabs.add(tab_v)
         if schema.stay_col:
@@ -1708,10 +1730,21 @@ def _profile_client_attendance(
             detail += f" in {'/'.join(sorted(fp.tabs))}"
         readout_parts.append(f"{fp.display_name} ({detail})")
 
-    return total_unique, [
+    out_lines = [
         f"  Unique Clients in '{short_n}': {total_unique} unique clients across {total_named} rows",
         "  Client Attendance / Record Counts: " + ", ".join(readout_parts),
     ]
+    fuzzy_dups = find_fuzzy_duplicate_clients(
+        {k: fp.display_name for k, fp in footprints.items()}
+    )
+    if fuzzy_dups:
+        dup_str = "; ".join(
+            f"'{a}' <-> '{b}' ({sim * 100:.0f}%)" for a, b, sim in fuzzy_dups
+        )
+        out_lines.append(
+            f"  Fuzzy Name Resolution Alerts ({len(fuzzy_dups)} probable spelling variant(s)): {dup_str}"
+        )
+    return total_unique, out_lines
 
 
 def _profile_single_column(
@@ -1726,7 +1759,7 @@ def _profile_single_column(
     non_empty = 0
 
     for r in rows:
-        raw = str(r.get(col, "")).strip()
+        raw = sanitize_prompt_label(r.get(col, ""), 120)
         if not is_non_empty_entry(raw):
             continue
         non_empty += 1
@@ -1900,8 +1933,8 @@ def _profile_csm_sqd_ratings(
     if section_col:
         sec_rows: dict[str, list[dict[str, str]]] = defaultdict(list)
         for r in rows:
-            s_val = str(r.get(section_col, "")).strip()
-            if is_non_empty_entry(s_val) and len(s_val) <= 48:
+            s_val = sanitize_prompt_label(r.get(section_col, ""), 48)
+            if is_non_empty_entry(s_val):
                 sec_rows[s_val].append(r)
         if 1 <= len(sec_rows) <= 20:
             active_sqd_cols = [
@@ -1937,20 +1970,65 @@ def _profile_csm_sqd_ratings(
     return out
 
 
+def _get_ml_adapters() -> SheetAnalyticsAdapters:
+    return SheetAnalyticsAdapters(
+        parse_date=parse_full_date,
+        parse_float=_try_parse_float,
+        norm_name=_normalize_client_name,
+        norm_sex=_normalize_sex,
+        non_empty=is_non_empty_entry,
+        compact_label=compact_header_label,
+        is_helper_col=_is_non_service_helper_column,
+        is_summary_row=is_summary_total_row,
+        find_name_cols=_find_name_columns,
+        match_db=match_institutional_database,
+        cat_hints=_CAT_COL_HINTS,
+    )
+
+
 def _profile_all_columns(
     rows: list[dict[str, str]],
     schema: WorkbookSchema,
 ) -> list[str]:
-    """Profiles 100% of active columns (dates/quarters/deltas, cohorts, clients/dossiers, rankings, SubCART CSM SQD0-SQD8, age brackets, categories, numerics)."""
+    """Profiles 100% of active columns plus ML forecasts, risk scores, anomalies, and statistical drivers."""
     if not rows:
         return []
+    adapters = _get_ml_adapters()
+    core_cols = (schema.primary_name, schema.primary_date, schema.admitted_col)
+
     lines = _profile_date_rollups(rows, schema.primary_date)
     lines.extend(_profile_admission_cohorts(rows, schema))
+    lines.extend(
+        build_graduation_and_bed_forecast_lines(
+            rows, schema.headers, core_cols, adapters
+        )
+    )
+    lines.extend(
+        build_pharmacy_inventory_forecast_lines(
+            rows, schema.headers, schema.primary_date, adapters
+        )
+    )
     total_unique_clients, client_lines = _profile_client_attendance(rows, schema)
     lines.extend(client_lines)
+    lines.extend(
+        build_disengagement_risk_lines(
+            rows, schema.headers, (schema.primary_name, schema.primary_date), adapters
+        )
+    )
     lines.extend(_build_client_dossiers(rows, schema))
     lines.extend(_build_executive_rankings(rows, schema))
     lines.extend(_profile_csm_sqd_ratings(rows, schema))
+    lines.extend(
+        build_anomaly_and_kmg_audit_lines(rows, schema.headers, core_cols, adapters)
+    )
+    lines.extend(
+        build_multivariate_driver_and_cooccurrence_lines(
+            rows,
+            schema.headers,
+            (schema.sex_col, schema.primary_name, schema.date_cols),
+            adapters,
+        )
+    )
 
     empty_cols: list[str] = []
     for col in schema.headers:
@@ -1972,24 +2050,57 @@ def _profile_all_columns(
     return lines
 
 
+_CROSS_WB_SUMMARY_CACHE: dict[tuple[Any, ...], tuple[str, ...]] = {}
+
+
 def _build_cross_workbook_client_summary(
     safe_workbooks: list[dict[str, Any]],
 ) -> list[str]:
-    """Deduplicates client names across all connected workbooks in scope and identifies multi-workbook clients."""
-    if len(safe_workbooks) <= 1:
+    """Deduplicates client names across connected workbooks, resolves fuzzy duplicates, and audits Care Continuum reconciliation."""
+    if not safe_workbooks:
         return []
+    sig = tuple(
+        (
+            wb.get("spreadsheetId", ""),
+            wb.get("workbookTitle", ""),
+            wb.get("lastSyncedAt", ""),
+            wb.get("accessScope", ""),
+            len(wb.get("rows") or ()),
+        )
+        for wb in safe_workbooks
+    )
+    with _BASE_WORKBOOK_PROFILE_LOCK:
+        cached = _CROSS_WB_SUMMARY_CACHE.get(sig)
+    if cached is not None:
+        return list(cached)
+
+    continuum_lines = build_continuum_funnel_and_reconciliation_lines(
+        safe_workbooks, _get_ml_adapters()
+    )
+    if len(safe_workbooks) <= 1:
+        res = (
+            ["\n=== INSTITUTIONAL PIPELINE & TURNAROUND ANALYTICS ===", *continuum_lines]
+            if continuum_lines
+            else []
+        )
+        with _BASE_WORKBOOK_PROFILE_LOCK:
+            if len(_CROSS_WB_SUMMARY_CACHE) >= 32:
+                _CROSS_WB_SUMMARY_CACHE.clear()
+            _CROSS_WB_SUMMARY_CACHE[sig] = tuple(res)
+        return res
+
     global_clients: dict[str, ClientFootprint] = {}
     for wb in safe_workbooks:
-        title = wb.get("workbookTitle", "Untitled")
+        title = sanitize_prompt_label(wb.get("workbookTitle", "Untitled"), 64) or "Untitled"
         headers: list[str] = wb.get("headers", [])
-        name_cols = _find_name_columns(headers)
-        if not name_cols:
+        schema = WorkbookSchema.from_headers(headers)
+        if not schema.primary_name:
             continue
-        p_name = name_cols[0]
+        p_name = schema.primary_name
         for r in wb.get("rows", []):
-            if is_summary_total_row(r, headers):
+            if is_summary_total_row(r, headers) or is_unencoded_template_row(r, schema):
                 continue
-            raw_n = str(r.get(p_name, "")).strip()
+            raw_n = sanitize_prompt_label(r.get(p_name, ""), 64)
             if not is_non_empty_entry(raw_n):
                 continue
             norm_n = _normalize_client_name(raw_n)
@@ -2000,7 +2111,7 @@ def _build_cross_workbook_client_summary(
             fp.total_rows += 1
             fp.workbooks[title] += 1
 
-    if not global_clients:
+    if not global_clients and not continuum_lines:
         return []
 
     multi_wb = sorted(
@@ -2008,7 +2119,7 @@ def _build_cross_workbook_client_summary(
         key=lambda fp: (-len(fp.workbooks), -fp.total_rows),
     )
     lines = [
-        f"\n=== CROSS-WORKBOOK GLOBAL CLIENT DEDUPLICATION ({len(safe_workbooks)} Workbooks) ===",
+        f"\n=== CROSS-WORKBOOK GLOBAL CLIENT DEDUPLICATION & PIPELINE RECONCILIATION ({len(safe_workbooks)} Workbooks) ===",
         f"  Global Unique Clients Across All Connected Workbooks in Scope: {len(global_clients)}",
     ]
     if multi_wb:
@@ -2021,6 +2132,11 @@ def _build_cross_workbook_client_summary(
         lines.append(
             f"  Clients Appearing in Multiple Workbooks ({len(multi_wb)}): {overlap_str}"
         )
+    lines.extend(continuum_lines)
+    with _BASE_WORKBOOK_PROFILE_LOCK:
+        if len(_CROSS_WB_SUMMARY_CACHE) >= 32:
+            _CROSS_WB_SUMMARY_CACHE.clear()
+        _CROSS_WB_SUMMARY_CACHE[sig] = tuple(lines)
     return lines
 
 
@@ -2149,6 +2265,11 @@ def build_chart_candidates_context(
             ym_data = [{"label": k, "value": v} for k, v in sorted(ym_c.items())]
             out.append(
                 f"  Verified Monthly Series JSON: {json.dumps(ym_data, ensure_ascii=False)}"
+            )
+        forecast_pts = build_forecast_chart_series(ym_c)
+        if forecast_pts:
+            out.append(
+                f"  Verified Monthly Holt Forecast Series JSON: {json.dumps(forecast_pts, ensure_ascii=False)}"
             )
     return out
 
