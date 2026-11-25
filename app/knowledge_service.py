@@ -15,6 +15,7 @@ from typing import Any
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.ml_feedback_service import ml_feedback_service
 from app.models import VerifiedKnowledge
 from app.semantic_rag import (
     char_trigram_vector,
@@ -300,6 +301,9 @@ def _score_entry_against_context(
     wb_scope = item.workbook_scope.strip().lower().lstrip("@")
     if wb_scope and wb_scope in ctx.active_wb_keys and score >= 2.0:
         score += 3.0
+
+    if score >= 2.0:
+        score = max(0.0, score + ml_feedback_service.get_knowledge_bandit_bonus(item.id))
 
     return round(score, 2)
 

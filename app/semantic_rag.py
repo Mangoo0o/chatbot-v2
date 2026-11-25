@@ -129,9 +129,34 @@ _CONCEPT_SYNONYM_GROUPS: tuple[tuple[frozenset[str], tuple[str, ...]], ...] = (
             {
                 "complaint", "reklamo", "feedback", "survey", "satisfaction",
                 "courteous", "palakasan", "arta", "csm", "sqd", "likert",
+                "cc1", "cc2", "cc3", "usefulness", "helpfulness", "visibility",
             }
         ),
-        ("csm", "client", "satisfaction", "sqd", "arta", "2023"),
+        ("csm", "client", "satisfaction", "sqd", "arta", "2023", "cc1", "cc2", "cc3"),
+    ),
+    (
+        frozenset(
+            {
+                "rara", "discharged", "turnover", "occupancy",
+                "capacity", "106", "kama", "bed", "beds", "sud", "psychometrician",
+            }
+        ),
+        (
+            "terminologies", "discharged", "rara", "occupancy", "rate",
+            "authorized", "bed", "capacity", "106",
+        ),
+    ),
+    (
+        frozenset(
+            {
+                "disposition", "intra", "inter", "tranche", "capitation", "680",
+                "empanelment", "enlistment", "moa", "remote", "indigent",
+            }
+        ),
+        (
+            "terminologies", "pcsu", "yakap", "tranche", "680", "enlistment",
+            "disposition", "referral", "remote", "collection", "moa", "indigent",
+        ),
     ),
     (
         frozenset(

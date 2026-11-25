@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass, field
+from collections.abc import Sequence
+from dataclasses import dataclass
 import json
 import logging
 import re
@@ -49,7 +50,10 @@ FAILOVER_MODEL_CHAIN = (
 )
 OVERLOAD_COOLDOWN_SECONDS = 45.0
 
-OnStreamComplete = Callable[[str, str | None], None]
+OnStreamComplete = Callable[[str, str | None], str | None]
+OnRetrievalTrace = Callable[
+    [tuple[str, ...], tuple[str, ...], tuple[str, ...]], None
+]
 
 _CLIENT_CACHE: dict[str, genai.Client] = {}
 _CLIENT_CACHE_LOCK = threading.Lock()
@@ -66,11 +70,14 @@ class ChatStreamRequestContext:
     model_name: str = "gemini-3.5-flash-lite"
     thinking_level: str | None = None
     previous_interaction_id: str | None = None
-    context_tabs: list[str] = field(default_factory=list)
+    context_tabs: Sequence[str] = ()
     recent_history: tuple[tuple[str, str], ...] = ()
     verify_mode: bool = False
     previous_answer: str = ""
+    implicit_feedback_flagged: bool = False
+    implicit_self_audit_hint: str = ""
     on_knowledge_used: Callable[[list[str]], None] | None = None
+    on_retrieval_trace: OnRetrievalTrace | None = None
     on_complete: OnStreamComplete | None = None
 
 
@@ -802,10 +809,16 @@ def generate_chat_sse_stream(
     )
     system_instruction = prompt_result.prompt
     matched_knowledge_ids = list(prompt_result.matched_knowledge_ids)
+    matched_corpus_ids = prompt_result.matched_corpus_ids
     is_verified_admin = (resolved.role or "").strip().lower() == "admin"
     if resolved.verify_mode and is_verified_admin:
         system_instruction += _build_verify_audit_suffix(
             resolved.previous_answer
+        )
+    elif resolved.implicit_self_audit_hint:
+        system_instruction += (
+            "\n\n[IMPLICIT USER DISSATISFACTION DETECTED — SELF-AUDIT REQUIRED]:\n"
+            f"{resolved.implicit_self_audit_hint}"
         )
     accumulated_text: list[str] = []
     used_live_gemini = False
@@ -874,13 +887,36 @@ def generate_chat_sse_stream(
             logger.debug("Knowledge usage telemetry skipped: %s", exc)
 
     full_text = "".join(accumulated_text)
-    if resolved.on_complete is not None:
-        resolved.on_complete(full_text, latest_interaction_id)
+    if resolved.on_retrieval_trace is not None:
+        try:
+            resolved.on_retrieval_trace(
+                matched_corpus_ids,
+                prompt_result.matched_knowledge_ids,
+                prompt_result.active_workbook_keys,
+            )
+        except Exception as exc:
+            logger.debug("Retrieval trace preparation skipped: %s", exc)
 
-    yield format_sse_event(
-        {
-            "type": "done",
-            "conversation_id": resolved.conversation_id,
-            "interaction_id": latest_interaction_id,
-        }
-    )
+    persisted_message_id: str | None = None
+    if resolved.on_complete is not None:
+        try:
+            persisted_message_id = resolved.on_complete(
+                full_text, latest_interaction_id
+            )
+        except Exception as exc:
+            logger.error(
+                "Assistant turn persistence failed for %s: %s",
+                resolved.conversation_id,
+                type(exc).__name__,
+            )
+
+    done_payload: dict[str, Any] = {
+        "type": "done",
+        "conversation_id": resolved.conversation_id,
+        "interaction_id": latest_interaction_id,
+    }
+    if persisted_message_id:
+        done_payload["message_id"] = persisted_message_id
+    if resolved.implicit_feedback_flagged:
+        done_payload["implicit_feedback_flagged"] = True
+    yield format_sse_event(done_payload)

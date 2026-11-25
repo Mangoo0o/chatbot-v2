@@ -8,7 +8,9 @@ import uuid
 from sqlalchemy import (
     Boolean,
     DateTime,
+    Float,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
@@ -115,7 +117,7 @@ class Conversation(Base):
         "Message",
         back_populates="conversation",
         cascade="all, delete-orphan",
-        order_by="Message.created_at",
+        order_by="Message.created_at, Message.id",
     )
 
 
@@ -135,6 +137,9 @@ class Message(Base):
     text: Mapped[str] = mapped_column(Text, nullable=False)
     role_at_turn: Mapped[str] = mapped_column(
         String(32), default="admin", nullable=False
+    )
+    trace_metadata_json: Mapped[str] = mapped_column(
+        Text, default="{}", nullable=False
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utc_now, nullable=False
@@ -182,6 +187,97 @@ class VerifiedKnowledge(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utc_now, nullable=False
     )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now, onupdate=_utc_now, nullable=False
+    )
+
+
+class MessageFeedback(Base):
+    """Explicit thumb ratings and implicit ML trigger-word dissatisfaction signals per assistant turn."""
+
+    __tablename__ = "message_feedback"
+    __table_args__ = (
+        UniqueConstraint(
+            "message_id",
+            "user_id",
+            "signal_source",
+            name="uq_feedback_msg_user_source",
+        ),
+        Index(
+            "ix_message_feedback_status_source",
+            "review_status",
+            "signal_source",
+            "rating",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=_uuid_str)
+    message_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("messages.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    conversation_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("conversations.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    user_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    user_role: Mapped[str] = mapped_column(
+        String(32), default="user", index=True, nullable=False
+    )
+    rating: Mapped[str] = mapped_column(String(16), index=True, nullable=False)
+    signal_source: Mapped[str] = mapped_column(
+        String(24), default="explicit", index=True, nullable=False
+    )
+    reason_tag: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    comment: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    trigger_confidence: Mapped[int] = mapped_column(
+        Integer, default=100, nullable=False
+    )
+    question_text: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    answer_text: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    workbook_scope: Mapped[str] = mapped_column(
+        String(128), default="", index=True, nullable=False
+    )
+    matched_corpus_ids_json: Mapped[str] = mapped_column(
+        Text, default="[]", nullable=False
+    )
+    matched_knowledge_ids_json: Mapped[str] = mapped_column(
+        Text, default="[]", nullable=False
+    )
+    review_status: Mapped[str] = mapped_column(
+        String(24), default="open", index=True, nullable=False
+    )
+    sgd_trained_state: Mapped[str] = mapped_column(
+        String(16), default="", nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now, onupdate=_utc_now, nullable=False
+    )
+
+
+class FeedbackTriggerModelState(Base):
+    """Singleton persisted Online L2-Regularized Logistic SGD state for trigger-word detection."""
+
+    __tablename__ = "feedback_trigger_model"
+
+    id: Mapped[str] = mapped_column(
+        String(32), primary_key=True, default="singleton"
+    )
+    weights_json: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
+    bias: Mapped[float] = mapped_column(Float, default=-1.15, nullable=False)
+    sample_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utc_now, onupdate=_utc_now, nullable=False
     )

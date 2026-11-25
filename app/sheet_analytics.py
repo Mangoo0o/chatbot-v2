@@ -28,6 +28,11 @@ from app.ml_pipeline_stats import (
     find_fuzzy_duplicate_clients,
 )
 from app.ml_types import SheetAnalyticsAdapters, sanitize_cell_label
+from app.trc_terminologies import (
+    SUBCART_SQD_TERMINOLOGIES,
+    build_db_specific_analytics_lines,
+    build_db_terminology_profile_lines,
+)
 
 _MONTH_NAME_TO_NUM: dict[str, int] = {
     "january": 1,
@@ -123,45 +128,6 @@ _SECTION_HEADER_RE = re.compile(
     re.IGNORECASE,
 )
 _MENTION_RE = re.compile(r"@[a-zA-Z0-9_-]+")
-
-SUBCART_SQD_TERMINOLOGIES: dict[str, tuple[str, str]] = {
-    "SQD0": (
-        "Overall Satisfaction",
-        "Overall satisfaction with the service availed.",
-    ),
-    "SQD1": (
-        "Responsiveness",
-        "the willingness to help, assist, and provide prompt service to citizens/ clients.",
-    ),
-    "SQD2": (
-        "Reliability",
-        "the provision of what is needed and what was promised, following the policy and standard, with zero to minimal error rate.",
-    ),
-    "SQD3": (
-        "Access and Facilities",
-        "the convenience of location, ample amenities for comfortable transactions, use of clear signages and modes of technology.",
-    ),
-    "SQD4": (
-        "Communication",
-        "the act of keeping citizens and clients informed in a language they can easily understand, as well as listening to their feedback.",
-    ),
-    "SQD5": (
-        "Cost",
-        "the satisfaction with timeliness of the billing, billing process/es, preferred methods of payments, reasonable payment period, value for money, the acceptable range of cost, and qualitative information on the cost of each service.",
-    ),
-    "SQD6": (
-        "Integrity",
-        "the assurance that there is honesty, justice, fairness, and trust in each service while dealing with the citizens/ clients.",
-    ),
-    "SQD7": (
-        "Assurance",
-        "the capability of frontline staff to perform their duties, products, and service knowledge, understand citizen/ client needs, helpfulness, and good work relationships.",
-    ),
-    "SQD8": (
-        "Outcome",
-        "the extent of achieving outcomes or realizing the intended benefits of government services.",
-    ),
-}
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 
 _EMPTY_SENTINELS = frozenset(
@@ -400,28 +366,28 @@ _INSTITUTIONAL_DATABASE_DIRECTORY: tuple[InstitutionalDatabaseSpec, ...] = (
         canonical_name="Form 1 – ER",
         entity_terminology="Clients (DDE, OPD, ACP, ABIP, ER) & Patients (Res, MedDetox)",
         pipeline_stage="Registrations of PWUDs (ER, Admission, MedDetox)",
-        description="Tracking tool used by nurses to monitor admissions, registrations, Emergency Room (ER) cases, and MedDetox patients.",
-        data_scope="All clients from DDE, OPD, ACP, ABIP, and ER cases; patients from Res and MedDetox; assessing Nurse-on-Duty (NOD) and Medical Doctor; and medical interventions administered in MedDetox.",
+        description="Tracking tool used by nurses to monitor admissions, registrations, Emergency Room (ER) cases, dispositions (Managed vs. Referred: Intra-referral / Inter-referral), and MedDetox patients.",
+        data_scope="All clients from DDE, OPD, ACP, ABIP, and ER cases; patients from Res and MedDetox; ER Disposition (Managed vs. Referred: Intra-referral internal to TRC or Inter-referral external facility); assessing Nurse-on-Duty (NOD) and Medical Doctor; and medical interventions administered in MedDetox.",
         process="Following HIMS registration and enrollment, clients undergo intake, vital signs monitoring, and a brief ER interview; NOD and Medical Doctor determine whether to admit or defer.",
         access="Nurses and the Statistician.",
         request_protocol="Medical Doctors may request information as needed.",
         connections="Feeds master PWUDs Dashboard and advances PWUDs to Services (Form 3 OPD/AP or Form 4 Residential); consolidated by the Statistician into Form 5 (Patient Navigation).",
         title_patterns=("form 1", "form_1", "form1", "er admission"),
-        header_signatures=("nurse-on-duty", "meddetox", "vital signs"),
+        header_signatures=("nurse-on-duty", "meddetox", "vital signs", "disposition", "intra-referral", "inter-referral"),
     ),
     InstitutionalDatabaseSpec(
         db_number=4,
-        canonical_name="Form 2 – KONSULTA",
-        entity_terminology="Clients (PWUDs & Non-PWUDs in Primary Care)",
-        pipeline_stage="Services (Primary Care Services Unit / PCSU)",
-        description="Official census database used by the Primary Care Services Unit (PCSU).",
-        data_scope="All PCSU clients and availed services (PhilHealth Mental Health Package, Dental Package, First Patient Encounter / FPE checkups, follow-up checkups, and MedDetox for methamphetamine-related cases), classified by client type (PWUDs vs. Non-PWUDs), affiliation (Government, Private, Individual), and PhilHealth enlistment status (Enlisted in the Center, For Transfer, For Enrollment, No PhilHealth).",
+        canonical_name="Form 2 – KONSULTA (PCSU / YAKAP)",
+        entity_terminology="Clients (PWUDs & Non-PWUDs with valid PhilHealth PIN in Primary Care)",
+        pipeline_stage="Services (Primary Care Services Unit / PCSU — YAKAP)",
+        description="Official census database used by the Primary Care Services Unit (PCSU) under the Yaman ng Kalusugan Program (YAKAP).",
+        data_scope="All PCSU clients (with valid PhilHealth Identification Number / PIN) and availed services (PhilHealth Mental Health Package, Dental Package, First Patient Encounter / FPE checkups charging First Tranche 40% = PhP 680.00, follow-up checkups claiming Second Tranche 60%, and MedDetox for methamphetamine-related cases), classified by client type (PWUDs vs. Non-PWUDs), affiliation / designated YAKAP provider (Government, Private, Individual), and YAKAP/PhilHealth enlistment status (Enlisted in the Center, For Enlistment, For Enrollment, For Transfer, No PhilHealth).",
         process="Once a client is navigated to PCSU, PCSU administrative staff encode the client's information into Form 2.",
         access="PCSU personnel and the Statistician.",
         request_protocol="Medical Doctors may request information as needed.",
         connections="Receives Non-PWUDs directly from Pre-TRC and cross-referrals from Form 3/Form 4; links when needed to Internal Monitoring (YAKAP Enlistment / PWUDs List & Pharmacy Dashboard) and Social Services (Social Classification).",
         title_patterns=("form 2", "form_2", "form2", "konsulta", "pcsu"),
-        header_signatures=("first patient encounter", "fpe", "mental health package", "enlisted in the center"),
+        header_signatures=("first patient encounter", "fpe", "mental health package", "enlisted in the center", "for enlistment", "first tranche", "follow-up checkup"),
     ),
     InstitutionalDatabaseSpec(
         db_number=5,
@@ -468,16 +434,16 @@ _INSTITUTIONAL_DATABASE_DIRECTORY: tuple[InstitutionalDatabaseSpec, ...] = (
     InstitutionalDatabaseSpec(
         db_number=8,
         canonical_name="Form 6 – DFW v2",
-        entity_terminology="Clients & Patients (DFW vs. Non-DFW Drug Testing)",
+        entity_terminology="Clients & Patients (DFW MOA vs. Non-DFW Walk-in Drug Testing)",
         pipeline_stage="Services (Laboratory Section & Drug-Free Workplace)",
         description="Daily census report for the Laboratory Section and the Drug-Free Workplace (DFW) initiative.",
-        data_scope="All clients and patients undergoing drug testing, categorized as DFW (client's agency, association, or private affiliation) or Non-DFW (PWUD, employment applicant, or TRC On-the-Job Trainee / OJT).",
+        data_scope="All clients and patients undergoing drug testing, categorized as DFW Clients (covered by an existing Memorandum of Agreement / MOA or partnership with TRC, via in-house or Remote Collection at the stakeholder's workplace/site) or Non-DFW Clients (walk-in clients for pre-employment, TRC On-the-Job Training / OJT requirements, or personal purposes).",
         process="Laboratory Section staff accomplish Form 6 at the end of each workday.",
         access="Laboratory Section staff and the Statistician.",
         request_protocol="Personnel involved in direct patient care and the Billing Section may request information, subject to the approval of the Patient Navigation Head and the Statistician.",
         connections="Receives Non-PWUDs directly from Pre-TRC and cross-referrals from Form 3 (OPD/ACP/ABIP) and Form 4 (Residential); links to Social Classification when needed.",
         title_patterns=("form 6", "form_6", "form6", "dfw", "drug-free workplace", "laboratory"),
-        header_signatures=("non-dfw", "employment applicant", "ojt"),
+        header_signatures=("non-dfw", "employment applicant", "ojt", "remote collection", "moa"),
     ),
     InstitutionalDatabaseSpec(
         db_number=9,
@@ -622,18 +588,7 @@ def _build_institutional_database_match_lines(
         f"    - Data Request Protocol: {spec.request_protocol}",
         f"    - Database Workflow Connections: {spec.connections}",
     ]
-    if spec.db_number == 2:
-        lines.extend(
-            [
-                "  [SubCART Monitoring Sheet Reference Terminologies & CSM Rating Rule (Terminologies.docx)]:",
-                "    - Rating Scale: 5 = Strongly Agree | 4 = Agree | 3 = Neither Agree nor Disagree | 2 = Disagree | 1 = Strongly Disagree",
-                "    - CSM Rating Formula: CSM Rating is computed by adding all total number of clients rated 5 and 4 divided by the total number of clients in the given period.",
-                *(
-                    f"    - {code} {title}: {defn}"
-                    for code, (title, defn) in SUBCART_SQD_TERMINOLOGIES.items()
-                ),
-            ]
-        )
+    lines.extend(build_db_terminology_profile_lines(spec.db_number))
     return lines
 
 
@@ -642,13 +597,12 @@ def compact_header_label(raw_header: str, max_len: int = 42) -> str:
     """Collapses multi-line Google Sheet instruction headers into a concise column name."""
     lines = [ln.strip() for ln in (raw_header or "").splitlines() if ln.strip()]
     first_line = lines[0] if lines else ""
-    cleaned = _WHITESPACE_RE.sub(" ", first_line).strip()
-    cleaned = _ASTERISK_TRIM_RE.sub("", cleaned).strip()
+    cleaned = sanitize_cell_label(first_line).strip("*").strip()
     if cleaned.lower() in {"services", "service"} and len(lines) > 1:
         for extra_ln in lines[1:]:
             m_code = _SERVICE_CODE_LINE_RE.search(extra_ln)
             if m_code:
-                code_part = _WHITESPACE_RE.sub(" ", extra_ln[m_code.start() :]).strip()
+                code_part = sanitize_cell_label(extra_ln[m_code.start() :])
                 cleaned = f"{cleaned} {code_part}"
                 break
     if len(cleaned) <= max_len:
@@ -669,7 +623,7 @@ def _is_non_service_helper_column(col: str) -> bool:
 
 def _parse_stay_days(raw: str) -> tuple[float | None, str | None]:
     """Parses Dorm Stay values in plain days ('13') or Months+Days ('9M 1D'), ignoring 1899 epoch artifacts (>240M)."""
-    text = (raw or "").strip()
+    text = sanitize_cell_label(raw, 64)
     if not text:
         return None, None
     num = _try_parse_float(text)
@@ -681,7 +635,7 @@ def _parse_stay_days(raw: str) -> tuple[float | None, str | None]:
         days = int(m_md.group(2) or 0)
         if 0 <= months <= 240 and 0 <= days <= 365:
             approx_days = float(months * 30 + days)
-            return approx_days, _WHITESPACE_RE.sub(" ", text.upper())
+            return approx_days, text.upper()
     return None, None
 
 
@@ -719,7 +673,7 @@ def _normalize_client_name(raw: str) -> str:
     """Normalizes client names across minor spacing and suffix punctuation variations."""
     cleaned = _WHITESPACE_RE.sub(" ", (raw or "").strip()).lower()
     cleaned = _COMMA_SPACE_RE.sub(", ", cleaned)
-    return _TRAILING_DOT_RE.sub("", cleaned).strip()
+    return cleaned.rstrip(".").strip()
 
 
 def is_summary_total_row(row: dict[str, str], headers: tuple[str, ...] | list[str]) -> bool:
@@ -883,12 +837,13 @@ def _find_name_columns(headers: list[str]) -> list[str]:
 
 
 def _normalize_sex(raw: str) -> str:
-    val = (raw or "").strip().lower()
+    clean = sanitize_prompt_label(raw, 24)
+    val = clean.lower()
     if val in {"m", "male", "boy", "men"}:
         return "Male"
     if val in {"f", "female", "girl", "women"}:
         return "Female"
-    return raw.strip().title() if raw.strip() else "Unspecified"
+    return clean.title() if clean else "Unspecified"
 
 
 def extract_query_time_filter(
@@ -1426,6 +1381,7 @@ def _build_query_value_filter_lines(
     schema: WorkbookSchema,
     query: str,
     time_filter: TimeFilter | None = None,
+    db_spec: InstitutionalDatabaseSpec | None = None,
 ) -> list[str]:
     """Detects exact cell values, partial phrases, and multi-column AND intersections from the user's query."""
     cleaned_q = _MENTION_RE.sub("", (query or "")).strip().lower()
@@ -1502,7 +1458,7 @@ def _build_query_value_filter_lines(
         out.append(
             f"    * Filter `{short_col} {pred_label}`: {len(subset)} matching rows (out of {len(rows)})"
         )
-        out.extend(_profile_all_columns(subset, schema))
+        out.extend(_profile_all_columns(subset, schema, db_spec=db_spec))
 
     distinct_col_filters: list[tuple[str, str, list[dict[str, str]]]] = []
     used_cols: set[str] = set()
@@ -1546,7 +1502,7 @@ def _build_query_value_filter_lines(
             f"\n    * Compound AND Filter (`{compound_desc}`): {len(compound_rows)} matching rows (out of {len(rows)})"
         )
         if compound_rows:
-            out.extend(_profile_all_columns(compound_rows, schema))
+            out.extend(_profile_all_columns(compound_rows, schema, db_spec=db_spec))
 
     return out
 
@@ -1989,14 +1945,24 @@ def _get_ml_adapters() -> SheetAnalyticsAdapters:
 def _profile_all_columns(
     rows: list[dict[str, str]],
     schema: WorkbookSchema,
+    db_spec: InstitutionalDatabaseSpec | None = None,
 ) -> list[str]:
-    """Profiles 100% of active columns plus ML forecasts, risk scores, anomalies, and statistical drivers."""
+    """Profiles 100% of active columns plus ML forecasts, occupancy/tranche rules, risk scores, anomalies, and statistical drivers."""
     if not rows:
         return []
     adapters = _get_ml_adapters()
     core_cols = (schema.primary_name, schema.primary_date, schema.admitted_col)
 
     lines = _profile_date_rollups(rows, schema.primary_date)
+    lines.extend(
+        build_db_specific_analytics_lines(
+            db_spec.db_number if db_spec else None,
+            rows,
+            schema.headers,
+            (schema.primary_name, schema.primary_date, schema.sex_col),
+            adapters,
+        )
+    )
     lines.extend(_profile_admission_cohorts(rows, schema))
     lines.extend(
         build_graduation_and_bed_forecast_lines(
@@ -2055,19 +2021,31 @@ _CROSS_WB_SUMMARY_CACHE: dict[tuple[Any, ...], tuple[str, ...]] = {}
 
 def _build_cross_workbook_client_summary(
     safe_workbooks: list[dict[str, Any]],
+    *,
+    role: str = "",
 ) -> list[str]:
     """Deduplicates client names across connected workbooks, resolves fuzzy duplicates, and audits Care Continuum reconciliation."""
     if not safe_workbooks:
         return []
-    sig = tuple(
-        (
-            wb.get("spreadsheetId", ""),
-            wb.get("workbookTitle", ""),
-            wb.get("lastSyncedAt", ""),
-            wb.get("accessScope", ""),
-            len(wb.get("rows") or ()),
-        )
-        for wb in safe_workbooks
+    norm_role = (role or "").strip().lower()
+    sig = (
+        norm_role,
+        tuple(
+            (
+                wb.get("spreadsheetId", ""),
+                wb.get("workbookTitle", ""),
+                wb.get("mentionKey", ""),
+                wb.get("lastSyncedAt", ""),
+                wb.get("accessScope", ""),
+                tuple(wb.get("tabNames") or ()),
+                tuple(wb.get("headers") or ()),
+                _compute_rows_content_digest(
+                    list(wb.get("rows") or []),
+                    tuple(wb.get("headers") or ()),
+                ),
+            )
+            for wb in safe_workbooks
+        ),
     )
     with _BASE_WORKBOOK_PROFILE_LOCK:
         cached = _CROSS_WB_SUMMARY_CACHE.get(sig)
@@ -2180,9 +2158,10 @@ def build_chart_candidates_context(
             if s_name in sex_c:
                 kpis.append({"label": s_name, "value": f"{sex_c[s_name]:,}"})
 
+    safe_wb_title = sanitize_prompt_label(wb.get("workbookTitle", "Sheet"), 64) or "Sheet"
     out = [
         "\n[PYTHON PRE-VERIFIED CHART DATA CANDIDATES (USE THESE EXACT NUMBERS IN YOUR ```chart JSON)]:",
-        f"  Scope: {wb.get('workbookTitle', 'Sheet')} — {scope_label}",
+        f"  Scope: {safe_wb_title} — {scope_label}",
         f"  Verified KPIs JSON: {json.dumps(kpis[:4], ensure_ascii=False)}",
     ]
 
@@ -2228,10 +2207,10 @@ def build_chart_candidates_context(
         ):
             continue
         c_freq = Counter(
-            str(r.get(col, "")).strip()
+            val
             for r in rows
-            if is_non_empty_entry(str(r.get(col, "")))
-            and len(str(r.get(col, "")).strip()) <= 40
+            for val in (sanitize_prompt_label(r.get(col, ""), 40),)
+            if is_non_empty_entry(val)
         )
         if 1 <= len(c_freq) <= 12:
             cat_data = [
@@ -2246,7 +2225,7 @@ def build_chart_candidates_context(
                 break
 
     tab_counts = Counter(
-        str(r.get("_Tab", "")).strip() or "Primary Tab" for r in rows
+        sanitize_prompt_label(r.get("_Tab", ""), 48) or "Primary Tab" for r in rows
     )
     if len(tab_counts) > 1:
         tab_data = [{"label": k, "value": v} for k, v in tab_counts.items()]
@@ -2298,8 +2277,10 @@ def _get_cached_base_workbook_lines(
         norm_role,
         wb.get("spreadsheetId", ""),
         wb.get("workbookTitle", ""),
+        wb.get("mentionKey", ""),
         wb.get("lastSyncedAt", ""),
         wb.get("accessScope", ""),
+        tuple(wb.get("tabNames") or ()),
         len(rows),
         schema.headers,
         _compute_rows_content_digest(rows, schema.headers),
@@ -2312,7 +2293,7 @@ def _get_cached_base_workbook_lines(
     base_lines: list[str] = []
     tab_rows: dict[str, list[dict[str, str]]] = defaultdict(list)
     for r in rows:
-        tab_rows[str(r.get("_Tab", "")).strip() or "Primary Tab"].append(r)
+        tab_rows[sanitize_prompt_label(r.get("_Tab", ""), 48) or "Primary Tab"].append(r)
     if len(tab_rows) > 1:
         tab_summaries = [
             f"{t_name}: {len(t_list)} rows"
@@ -2327,7 +2308,13 @@ def _get_cached_base_workbook_lines(
         base_lines.extend(_build_tab_crosstab_lines(tab_rows, schema))
 
     base_lines.append(f"\n  [Overall All-Rows Profile ({len(rows)} rows)]:")
-    base_lines.extend(_profile_all_columns(rows, schema))
+    spec = match_institutional_database(
+        workbook_title=str(wb.get("workbookTitle", "")),
+        mention_key=str(wb.get("mentionKey", "")),
+        headers=schema.headers,
+        tab_names=wb.get("tabNames", ()),
+    )
+    base_lines.extend(_profile_all_columns(rows, schema, db_spec=spec))
 
     if schema.sex_col:
         base_lines.extend(
@@ -2353,11 +2340,22 @@ _YEAR_COMPARE_INTENT_RE = re.compile(
 def _build_compact_workbook_summary_lines(
     rows: list[dict[str, str]],
     schema: WorkbookSchema,
+    db_spec: InstitutionalDatabaseSpec | None = None,
 ) -> list[str]:
-    """Produces a compact multi-workbook summary (dates, unique clients, sex split, and CSM/SQD) to stay well within Free-Tier token budgets."""
+    """Produces a compact multi-workbook summary (dates, unique clients, sex split, occupancy/PCSU, and CSM/SQD) to stay well within Free-Tier token budgets."""
     if not rows:
         return []
+    adapters = _get_ml_adapters()
     lines = _profile_date_rollups(rows, schema.primary_date)
+    lines.extend(
+        build_db_specific_analytics_lines(
+            db_spec.db_number if db_spec else None,
+            rows,
+            schema.headers,
+            (schema.primary_name, schema.primary_date, schema.sex_col),
+            adapters,
+        )
+    )
     if schema.primary_name:
         uniq_clients = _collect_scope_clients(rows, schema.primary_name)
         if uniq_clients:
@@ -2475,7 +2473,7 @@ def build_static_workbook_analytics_prefix(
             "NEVER count or sum manually from the row table."
         ),
     ]
-    lines.extend(_build_cross_workbook_client_summary(safe_workbooks))
+    lines.extend(_build_cross_workbook_client_summary(safe_workbooks, role=role))
 
     for item in items:
         wb = item.workbook
@@ -2492,9 +2490,17 @@ def build_static_workbook_analytics_prefix(
         lines.extend(_build_institutional_database_match_lines(wb, item.schema))
         if not item.active_rows:
             continue
+        spec = match_institutional_database(
+            workbook_title=str(wb.get("workbookTitle", "")),
+            mention_key=str(wb.get("mentionKey", "")),
+            headers=item.schema.headers,
+            tab_names=wb.get("tabNames", ()),
+        )
         if multi_compact:
             lines.extend(
-                _build_compact_workbook_summary_lines(item.active_rows, item.schema)
+                _build_compact_workbook_summary_lines(
+                    item.active_rows, item.schema, db_spec=spec
+                )
             )
         else:
             lines.extend(
@@ -2558,11 +2564,18 @@ def _build_single_workbook_dynamic_lines(
     if not rows:
         return []
 
+    spec = match_institutional_database(
+        workbook_title=str(item.workbook.get("workbookTitle", "")),
+        mention_key=str(item.workbook.get("mentionKey", "")),
+        headers=schema.headers,
+        tab_names=item.workbook.get("tabNames", ()),
+    )
     wb_lines = _build_query_value_filter_lines(
         rows,
         schema,
         query=combined_value_query,
         time_filter=query_time_filter,
+        db_spec=spec,
     )
     time_filters = _collect_workbook_time_filters(
         rows,
@@ -2582,10 +2595,14 @@ def _build_single_workbook_dynamic_lines(
             continue
         if multi_compact:
             wb_lines.extend(
-                _build_compact_workbook_summary_lines(filtered_rows, schema)
+                _build_compact_workbook_summary_lines(
+                    filtered_rows, schema, db_spec=spec
+                )
             )
         else:
-            wb_lines.extend(_profile_all_columns(filtered_rows, schema))
+            wb_lines.extend(
+                _profile_all_columns(filtered_rows, schema, db_spec=spec)
+            )
             if schema.sex_col:
                 wb_lines.extend(
                     _build_sex_crosstab_lines(

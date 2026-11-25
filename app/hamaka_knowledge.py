@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import threading
 
+from app.ml_feedback_service import ml_feedback_service
 from app.semantic_rag import (
     has_semantic_domain_intent,
     rank_corpus_sections_semantically,
@@ -203,13 +204,85 @@ C. Directory of the 14 Institutional Databases, Census Forms & Monitoring Tools:
   12. CCF Monitoring: Tracking database for program graduates and Client Casefile Folder (CCF) status. Scope: Program graduates, discharge dates, and dates of CCF submission, review, and certification of completeness. Process: Regularly updated by HIMS as casefiles move through review and certification. Access: HIMS personnel. Request Protocol: Case Managers and HIMS personnel.
   13. Pharmacy Dashboard: Inventory and dispensing database for the Pharmacy Unit under PCSU. Scope: Medicine inventory, drug categories, expiration dates, and dispensing logs. Process: Managed and updated regularly by Pharmacy Unit and PCSU personnel. Access: Pharmacy Unit and PCSU personnel. Request Protocol: BCOS, Accounting Section, and Budget Section.
   14. Case Managers Decking: Assignment database tracking enrolled clients/patients and their designated Case Managers. Scope: Enrolled clients/patients and assigned Case Manager. Process: Case Management team assigns a designated CM following enrollment and logs it. Access: Case Managers. Request Protocol: Personnel involved in direct patient care.
-D. Quick Reference Acronyms (24 Official Terms):
-  - ABIP = Alcohol Brief Intervention Program | ACP = Aftercare Program | BCOS = Billing and Cash Operations Section | CART = Committee on Anti-Red Tape | CCF = Client Casefile Folder | CM = Case Manager | CSM = Client Satisfaction Measurement | DDE = Drug Dependency Examination | DFW = Drug-Free Workplace | ER = Emergency Room | FPE = First Patient Encounter | HIMS = Health Information Management Section | MAIFIP = Medical Assistance to Indigent and Financially Incapacitated Patients | MedDetox = Medical Detoxification | MSWS = Medical Social Welfare Section | NOD = Nurse-on-Duty | OJT = On-the-Job Trainee | OPD = Outpatient Program | PACD = Public Assistance and Complaints Desk | PCSU = Primary Care Services Unit | PHU = Public Health Unit | PWUD = Person Who Uses Drugs | Res = Residential Program | TRC = Treatment and Rehabilitation Center."""
+D. Quick Reference Acronyms:
+  - ABIP = Alcohol Brief Intervention Program | ACP = Aftercare Program | BCOS = Billing and Cash Operations Section | CART = Committee on Anti-Red Tape | CCF = Client Casefile Folder | CM = Case Manager | CSM = Client Satisfaction Measurement | DDE = Drug Dependency Examination | DFW = Drug-Free Workplace | ER = Emergency Room | FPE = First Patient Encounter | HIMS = Health Information Management Section | MAIFIP = Medical Assistance to Indigent and Financially Incapacitated Patients | MedDetox = Medical Detoxification | MOA = Memorandum of Agreement | MSWS = Medical Social Welfare Section | NOD = Nurse-on-Duty | OJT = On-the-Job Trainee | OPD = Outpatient Program | PACD = Public Assistance and Complaints Desk | PCSU = Primary Care Services Unit | PHU = Public Health Unit | PIN = PhilHealth Identification Number | PWUD = Person Who Uses Drugs | RARA = Released Against Rehabilitation Advice | Res = Residential Program | SUD = Substance Use Disorder | TRC = Treatment and Rehabilitation Center | YAKAP = Yaman ng Kalusugan Program.
+
+IX. TRC REFERENCE MANUAL: TERMINOLOGIES, DISCHARGED CLASSIFICATIONS, OCCUPANCY RATE & FORM DEFINITIONS (Terminologies.docx):
+- Discharged (7 Official Exit Classifications):
+  1. RARA (Released Against Rehabilitation Advice): PWUDs who leave the program prematurely due to external reasons (emergencies, family issues, personal/humanitarian concerns).
+  2. Early Release: PWUDs released early due to medical or psychiatric complications/comorbidities, possibly referred to other facilities.
+  3. Turned Over as per Court Order: PWUDs released and transferred to other agencies in compliance with a court mandate.
+  4. Graduate: PWUDs who successfully completed their treatment program.
+  5. Escape: PWUDs who left the center without authorization.
+  6. Death: PWUDs who passed away due to illness, accident, suicide, or other causes while enrolled.
+  7. Non-compliance: PWUDs unable to comply with the requirements of the outpatient treatment program.
+- Occupancy Rate & Authorized Bed Capacity:
+  - Formula: Occupancy Rate = [Total Daily Census for the Rating Period / (Authorized Bed Capacity x Number of Days in the Rating Period)] x 100
+  - Authorized Capacity: TRC currently has 106 authorized beds (100 for males and 6 for females).
+- Core Clinical Roles & Definitions:
+  - Case Manager: Trained professional (typically a psychometrician or social worker) who assesses needs, coordinates care across providers, and connects the patient/family with recovery resources.
+  - Drug Dependency Examination (DDE): Medical evaluation conducted by a DOH-Accredited Physician to determine the extent of substance use.
+  - Non-PWUD Clients: Individuals availing TRC services who are not Persons Who Use Drugs.
+  - Substance Use Disorder (SUD): Complex medical condition characterized by uncontrolled substance use despite harmful consequences.
+- SubCART Citizen's Charter Metrics: CC1 = Awareness of TRC Citizen's Charter | CC2 = Visibility of TRC Citizen's Charter | CC3 = Usefulness of TRC Citizen's Charter.
+- Form 1 – Emergency Room (ER): Emergency Case = condition requiring immediate clinical attention; Disposition = Managed (TRC directly provided medical assistance) vs. Referred — Intra-referral (referred internally to another unit within TRC) or Inter-referral (referred externally to/from an outside healthcare facility).
+- Form 2 – Primary Care Services Unit (PCSU / YAKAP): Client = individual with a valid PhilHealth Identification Number (PIN) availing primary care at TRC; Affiliation = designated YAKAP provider; First Patient Encounter (FPE) = mandatory initial primary care visit charging First Tranche (initial 40% capitation payment worth PhP 680.00); Follow-up Checkup = subsequent consultation claiming Second Tranche (remaining 60% annual capitation payment); YAKAP Enlistment (Empanelment under Yaman ng Kalusugan Program) statuses: For Enlistment (active eligible PhilHealth member ready to be linked to a provider), For Enrollment (needs foundational PhilHealth registration), and For Transfer (moving registration from current YAKAP clinic to another accredited facility).
+- Form 6 – Drug-Free Workplace (DFW) v2: DFW Clients = covered by an existing Memorandum of Agreement (MOA) or partnership with TRC (in-house or Remote Collection, where TRC personnel travel to the stakeholder's workplace/site for specimen collection); Non-DFW Clients = walk-in clients for pre-employment, OJT, or personal purposes.
+- Social Classification: Indigent = clients experiencing extreme poverty and lacking financial means to secure basic life necessities."""
 
 _ABOUT_KEYWORDS: frozenset[str] = frozenset(
     {
         "hamaka",
         "amaka",
+        "terminologies",
+        "terminology",
+        "rara",
+        "released against rehabilitation advice",
+        "early release",
+        "turned over",
+        "court order",
+        "non-compliance",
+        "non compliance",
+        "discharged",
+        "occupancy",
+        "occupancy rate",
+        "bed capacity",
+        "authorized bed",
+        "authorized beds",
+        "authorized capacity",
+        "106 beds",
+        "cc1",
+        "cc2",
+        "cc3",
+        "emergency case",
+        "disposition",
+        "intra-referral",
+        "inter-referral",
+        "intra referral",
+        "inter referral",
+        "first tranche",
+        "second tranche",
+        "tranche",
+        "capitation",
+        "680",
+        "empanelment",
+        "yaman ng kalusugan",
+        "for enlistment",
+        "for enrollment",
+        "for transfer",
+        "philhealth identification number",
+        "philhealth pin",
+        "moa",
+        "memorandum of agreement",
+        "non-dfw",
+        "dfw clients",
+        "remote collection",
+        "indigent",
+        "non-pwud",
+        "sud",
+        "substance use disorder",
+        "psychometrician",
+        "doh-accredited physician",
         "trclu",
         "trc",
         "dap",
@@ -552,7 +625,7 @@ def _parse_corpus_entries(raw: object) -> tuple[CorpusSection, ...]:
 
 
 def _load_reference_corpus() -> tuple[CorpusSection, ...]:
-    """Thread-safely loads and caches the 59-section TRCLU reference document corpus."""
+    """Thread-safely loads and caches the 67-section TRCLU reference document corpus."""
     global _CORPUS_CACHE
     with _CORPUS_LOCK:
         if _CORPUS_CACHE is not None:
@@ -599,19 +672,19 @@ def _score_corpus_section(sec: CorpusSection, tokens: list[str]) -> int:
     return score
 
 
-def retrieve_reference_context(
+def retrieve_reference_context_with_ids(
     query: str,
     max_sections: int = 3,
     max_chars_per_section: int = 5500,
-) -> str:
-    """Retrieves highest-scoring full-text sections from reference_corpus.json using Hybrid Semantic Vector RAG."""
+) -> tuple[str, tuple[str, ...]]:
+    """Retrieves highest-scoring reference sections adjusted by Bayesian Bandit feedback weights."""
     tokens = [
         t
         for t in re.split(r"[^a-z0-9_-]+", query.strip().lower())
         if len(t) >= 2 and t not in _STOPWORDS
     ]
     if not tokens:
-        return ""
+        return "", ()
     corpus = _load_reference_corpus()
     lexical_scores = [_score_corpus_section(sec, tokens) for sec in corpus]
     scored = rank_corpus_sections_semantically(
@@ -621,18 +694,46 @@ def retrieve_reference_context(
         min_combined_score=8.0,
     )
     if not scored:
-        return ""
+        return "", ()
+    reranked = sorted(
+        (
+            (
+                score * ml_feedback_service.get_corpus_bandit_multiplier(sec.id),
+                idx,
+                sec,
+            )
+            for score, idx, sec in scored
+        ),
+        key=lambda item: (-item[0], item[1]),
+    )
+    top_hits = reranked[:max_sections]
     blocks = [
         "[DETAILED EXCERPTS FROM OFFICIAL DOH-TRCLU REFERENCE DOCUMENTS (data_references/)]:"
     ]
-    for _score, _idx, sec in scored[:max_sections]:
+    matched_ids: list[str] = []
+    for _score, _idx, sec in top_hits:
+        if sec.id:
+            matched_ids.append(sec.id)
         body = (
             f"{sec.content[:max_chars_per_section]}\n...[truncated]"
             if len(sec.content) > max_chars_per_section
             else sec.content
         )
         blocks.append(f"\n--- Source: {sec.source} | {sec.title} ---\n{body}")
-    return "\n".join(blocks)
+    return "\n".join(blocks), tuple(matched_ids)
+
+
+def retrieve_reference_context(
+    query: str,
+    max_sections: int = 3,
+    max_chars_per_section: int = 5500,
+) -> str:
+    """Retrieves highest-scoring full-text sections from reference_corpus.json using Hybrid Semantic Vector RAG."""
+    return retrieve_reference_context_with_ids(
+        query=query,
+        max_sections=max_sections,
+        max_chars_per_section=max_chars_per_section,
+    )[0]
 
 
 def build_hamaka_knowledge_context(

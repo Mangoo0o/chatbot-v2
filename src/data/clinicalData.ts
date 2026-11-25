@@ -110,12 +110,55 @@ export interface KnowledgeConflictCandidate {
   similarity: number;
 }
 
+export type FeedbackReasonTag =
+  | 'wrong_count'
+  | 'wrong_sheet'
+  | 'wrong_definition'
+  | 'incomplete'
+  | 'too_verbose';
+
+export interface FeedbackQueueItem extends Record<string, unknown> {
+  id: string;
+  message_id: string;
+  conversation_id: string;
+  user_role: UserRole;
+  rating: 'up' | 'down';
+  signal_source: 'explicit' | 'implicit_trigger';
+  reason_tag: string;
+  comment: string;
+  trigger_confidence: number;
+  question_text: string;
+  answer_text: string;
+  workbook_scope: string;
+  matched_corpus_ids: string[];
+  matched_knowledge_ids: string[];
+  review_status: 'open' | 'resolved' | 'dismissed';
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface FeedbackModelSummary {
+  total: number;
+  total_likes: number;
+  explicit_dislikes: number;
+  implicit_triggers: number;
+  open_triage_count: number;
+  satisfaction_rate: number;
+  sgd_training_samples: number;
+  top_learned_triggers: Array<{feature: string; weight: number}>;
+  corpus_bandit_weights: Array<{section_id: string; multiplier: number}>;
+}
+
 export interface ChatTurn {
   id: string;
+  clientKey?: string;
   sender: 'user' | 'assistant';
   text: string;
   timestamp: string;
   roleAtTurn: UserRole;
+  userFeedback?: 'up' | 'down' | null;
+  userReasonTag?: string;
+  implicitFlagged?: boolean;
   sheetCitation?: {
     title: string;
     tabName: string;

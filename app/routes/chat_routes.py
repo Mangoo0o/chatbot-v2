@@ -3,20 +3,31 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import json
+import logging
 import re
+import threading
+import time
 from typing import Any
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, selectinload
 
 from app.auth import get_current_user, get_effective_role
 from app.database import get_db
 from app.gemini_service import ChatStreamRequestContext, generate_chat_sse_stream
 from app.knowledge_service import knowledge_service
-from app.models import Conversation, Message, User
+from app.ml_feedback_service import (
+    TurnRetrievalTrace,
+    classify_implicit_dissatisfaction,
+    ml_feedback_service,
+)
+from app.ml_types import sanitize_cell_label
+from app.models import Conversation, Message, MessageFeedback, User
 from app.routes.admin_routes import (
     SheetLinksResponse,
     refresh_sheet_links_from_google,
@@ -24,7 +35,43 @@ from app.routes.admin_routes import (
 )
 from app.sheets_service import sheet_service
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/chat", tags=["chat"])
+
+_ROLE_PRIVILEGE_RANK: dict[str, int] = {"user": 1, "staff": 2, "admin": 3}
+_STREAM_RATE_LOCK = threading.Lock()
+_STREAM_RATE_BUCKETS: dict[str, list[float]] = {}
+
+
+def reset_chat_stream_rate_limits() -> None:
+    """Clears per-user chat stream rate-limit buckets (used in tests)."""
+    with _STREAM_RATE_LOCK:
+        _STREAM_RATE_BUCKETS.clear()
+
+
+def _enforce_stream_rate_limit(
+    user_id: str,
+    *,
+    max_streams: int = 30,
+    window_sec: float = 60.0,
+) -> None:
+    now = time.monotonic()
+    cutoff = now - window_sec
+    with _STREAM_RATE_LOCK:
+        history = [ts for ts in _STREAM_RATE_BUCKETS.get(user_id, []) if ts > cutoff]
+        if len(history) >= max_streams:
+            _STREAM_RATE_BUCKETS[user_id] = history
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Too many chat requests in a short window. Please wait a moment.",
+            )
+        history.append(now)
+        _STREAM_RATE_BUCKETS[user_id] = history
+
+
+def _utc_iso(dt: datetime) -> str:
+    aware = dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    return aware.astimezone(timezone.utc).isoformat()
 
 
 class ChatStreamRequest(BaseModel):
@@ -41,13 +88,16 @@ class ChatStreamRequest(BaseModel):
 
 
 class ChatMessageOut(BaseModel):
-    """Serialized chat turn message."""
+    """Serialized chat turn message with persisted feedback state."""
 
     id: str
     sender: str
     text: str
     timestamp: str
     roleAtTurn: str
+    userFeedback: str | None = None
+    userReasonTag: str = ""
+    implicitFlagged: bool = False
 
 
 class ChatThreadOut(BaseModel):
@@ -96,12 +146,42 @@ def list_permitted_sheets(
     return SheetLinksResponse(workbooks=workbooks)
 
 
+def _load_thread_feedback_maps(
+    db: Session,
+    user_id: str,
+    conv_ids: list[str],
+) -> tuple[dict[str, str], dict[str, str], set[str]]:
+    """Batch-loads explicit thumb ratings, reason tags, and implicit flags by conversation IDs."""
+    if not conv_ids:
+        return {}, {}, set()
+    fb_rows = (
+        db.query(MessageFeedback)
+        .filter(
+            MessageFeedback.conversation_id.in_(conv_ids),
+            MessageFeedback.user_id == user_id,
+        )
+        .all()
+    )
+    explicit_map: dict[str, str] = {}
+    reason_map: dict[str, str] = {}
+    implicit_set: set[str] = set()
+    for fb in fb_rows:
+        if fb.signal_source == "explicit":
+            explicit_map[fb.message_id] = fb.rating
+            reason_map[fb.message_id] = fb.reason_tag or ""
+        elif fb.signal_source == "implicit_trigger" and fb.review_status != "dismissed":
+            implicit_set.add(fb.message_id)
+    return explicit_map, reason_map, implicit_set
+
+
 @router.get("/threads", response_model=ThreadListResponse)
 def list_threads(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> ThreadListResponse:
-    """Lists saved conversations strictly owned by the authenticated user."""
+    """Lists saved conversations strictly owned by and role-permitted for the authenticated user."""
+    effective_role = get_effective_role(current_user)
+    caller_rank = _ROLE_PRIVILEGE_RANK.get(effective_role, 1)
     conversations = (
         db.query(Conversation)
         .options(selectinload(Conversation.messages))
@@ -110,11 +190,15 @@ def list_threads(
         .limit(50)
         .all()
     )
+    conv_ids = [conv.id for conv in conversations]
+    explicit_map, reason_map, implicit_set = _load_thread_feedback_maps(
+        db, current_user.id, conv_ids
+    )
     threads = [
         ChatThreadOut(
             id=conv.id,
             title=conv.title,
-            updatedAt=conv.updated_at.isoformat(),
+            updatedAt=_utc_iso(conv.updated_at),
             status="success",
             statusLabel="Complete",
             messages=[
@@ -122,10 +206,14 @@ def list_threads(
                     id=msg.id,
                     sender=msg.sender,
                     text=msg.text,
-                    timestamp=msg.created_at.isoformat(),
+                    timestamp=_utc_iso(msg.created_at),
                     roleAtTurn=msg.role_at_turn,
+                    userFeedback=explicit_map.get(msg.id),
+                    userReasonTag=reason_map.get(msg.id, ""),
+                    implicitFlagged=(msg.id in implicit_set),
                 )
                 for msg in conv.messages
+                if _ROLE_PRIVILEGE_RANK.get(msg.role_at_turn, 3) <= caller_rank
             ],
         )
         for conv in conversations
@@ -157,30 +245,42 @@ def delete_thread(
 def _persist_assistant_turn(
     db_bind: Any,
     conv_id: str,
+    assistant_msg_id: str,
     effective_role: str,
     full_text: str,
     new_interaction_id: str | None,
-) -> None:
+    trace: TurnRetrievalTrace,
+) -> str | None:
+    """Persists the completed assistant reply and retrieval trace safely."""
     if not full_text.strip():
-        return
-    with Session(bind=db_bind) as write_db:
-        target_conv = (
-            write_db.query(Conversation)
-            .filter(Conversation.id == conv_id)
-            .first()
-        )
-        if target_conv:
+        return None
+    try:
+        with Session(bind=db_bind, expire_on_commit=False) as write_db:
+            target_conv = (
+                write_db.query(Conversation)
+                .filter(Conversation.id == conv_id)
+                .first()
+            )
+            if not target_conv:
+                return None
             if new_interaction_id:
                 target_conv.previous_interaction_id = new_interaction_id
             target_conv.updated_at = datetime.now(timezone.utc)
             assistant_msg = Message(
+                id=assistant_msg_id,
                 conversation_id=conv_id,
                 sender="assistant",
                 text=full_text,
                 role_at_turn=effective_role,
+                trace_metadata_json=trace.to_json(),
             )
             write_db.add(assistant_msg)
             write_db.commit()
+        ml_feedback_service.record_turn_trace(assistant_msg_id, trace)
+        return assistant_msg_id
+    except SQLAlchemyError as exc:
+        logger.error("Failed to persist assistant turn %s: %s", conv_id, type(exc).__name__)
+        return None
 
 
 def _resolve_or_create_conversation(
@@ -220,7 +320,7 @@ def _resolve_connected_target_keys(
     context_tabs: list[str],
     role: str,
 ) -> set[str]:
-    """Resolves @mentions and context_tabs strictly against known connected workbooks."""
+    """Resolves @mentions and context_tabs strictly to canonical workbook `mentionKey`s."""
     inline_mentions = re.findall(r"(?<![\w.])@([a-zA-Z0-9_-]+)", message or "")
     raw_targets = {
         key.strip().lower()
@@ -229,13 +329,151 @@ def _resolve_connected_target_keys(
     }
     if not raw_targets:
         return set()
-    known_keys: set[str] = set()
+    resolved: set[str] = set()
     for wb in sheet_service.get_workbooks_for_role(role=role):
-        for field_name in ("mentionKey", "workbookTitle"):
-            val = str(wb.get(field_name, "")).strip().lower()
-            if val:
-                known_keys.add(val)
-    return raw_targets & known_keys
+        m_key = str(wb.get("mentionKey", "")).strip()
+        w_title = str(wb.get("workbookTitle", "")).strip()
+        if m_key and (
+            m_key.lower() in raw_targets
+            or (w_title and w_title.lower() in raw_targets)
+        ):
+            resolved.add(m_key)
+    return resolved
+
+
+def _upsert_implicit_feedback_row(
+    db: Session,
+    conv_id: str,
+    last_assistant: Message,
+    user_id: str,
+    effective_role: str,
+    comment_note: str,
+    confidence: int,
+    prev_question: str,
+    trace: TurnRetrievalTrace,
+) -> None:
+    """Upserts an `implicit_trigger` feedback record without reopening Admin-triaged rows."""
+    for _attempt in range(2):
+        existing = (
+            db.query(MessageFeedback)
+            .filter(
+                MessageFeedback.message_id == last_assistant.id,
+                MessageFeedback.user_id == user_id,
+                MessageFeedback.signal_source == "implicit_trigger",
+            )
+            .first()
+        )
+        if existing is None:
+            db.add(
+                MessageFeedback(
+                    message_id=last_assistant.id,
+                    conversation_id=conv_id,
+                    user_id=user_id,
+                    user_role=effective_role,
+                    rating="down",
+                    signal_source="implicit_trigger",
+                    reason_tag="implicit_dissatisfaction",
+                    comment=comment_note,
+                    trigger_confidence=confidence,
+                    question_text=sanitize_cell_label(prev_question, 2000),
+                    answer_text=sanitize_cell_label(str(last_assistant.text or ""), 4000),
+                    workbook_scope=trace.workbook_scope,
+                    matched_corpus_ids_json=json.dumps(list(trace.matched_corpus_ids)),
+                    matched_knowledge_ids_json=json.dumps(list(trace.matched_knowledge_ids)),
+                    review_status="open",
+                )
+            )
+        else:
+            existing.comment = comment_note
+            existing.trigger_confidence = confidence
+            if existing.review_status not in {"resolved", "dismissed"}:
+                existing.review_status = "open"
+        try:
+            db.commit()
+            return
+        except IntegrityError:
+            db.rollback()
+
+
+def _detect_and_record_implicit_feedback(
+    db: Session,
+    conv_id: str,
+    prior_msgs: list[Message],
+    current_user: User,
+    effective_role: str,
+    followup_message: str,
+) -> tuple[bool, str]:
+    """Detects implicit dissatisfaction on the immediately preceding assistant turn and logs it."""
+    if not prior_msgs or prior_msgs[-1].sender != "assistant":
+        return False, ""
+    last_assistant = prior_msgs[-1]
+    if last_assistant.role_at_turn != effective_role:
+        return False, ""
+
+    prev_question = ""
+    for idx in range(len(prior_msgs) - 2, -1, -1):
+        if prior_msgs[idx].sender == "user":
+            prev_question = str(prior_msgs[idx].text or "")
+            break
+
+    trig = classify_implicit_dissatisfaction(
+        followup_message=followup_message,
+        previous_question=prev_question,
+        previous_answer=last_assistant.text,
+    )
+    if not trig.triggered:
+        return False, ""
+
+    if getattr(current_user, "approval_status", "approved") == "approved":
+        ram_trace = ml_feedback_service.get_turn_trace(last_assistant.id)
+        trace = (
+            ram_trace
+            if (
+                ram_trace.workbook_scope
+                or ram_trace.matched_corpus_ids
+                or ram_trace.matched_knowledge_ids
+            )
+            else TurnRetrievalTrace.from_json(last_assistant.trace_metadata_json)
+        )
+        safe_followup = sanitize_cell_label(followup_message, 240)
+        comment_note = f"Trigger ({trig.trigger_phrase}): {safe_followup}"
+        _upsert_implicit_feedback_row(
+            db=db,
+            conv_id=conv_id,
+            last_assistant=last_assistant,
+            user_id=current_user.id,
+            effective_role=effective_role,
+            comment_note=comment_note,
+            confidence=trig.confidence,
+            prev_question=prev_question,
+            trace=trace,
+        )
+        ml_feedback_service.sync_from_db(db)
+    return True, trig.self_audit_hint
+
+
+def _prepare_chat_caches_and_sheets(
+    db: Session,
+    message: str,
+    context_tabs: list[str],
+    effective_role: str,
+    is_admin_force_sync: bool,
+) -> set[str]:
+    if not sheet_service.get_cached_workbooks():
+        sync_memory_cache_from_db(db)
+    if not knowledge_service.is_hydrated():
+        knowledge_service.sync_from_db(db)
+    if not ml_feedback_service.is_hydrated():
+        ml_feedback_service.sync_from_db(db)
+
+    mentioned_sheets = _resolve_connected_target_keys(
+        message, context_tabs, effective_role
+    )
+    if is_admin_force_sync:
+        refresh_sheet_links_from_google(db, target_keys=mentioned_sheets or None)
+    elif mentioned_sheets and sheet_service.cache_age_seconds() > 30.0:
+        refresh_sheet_links_from_google(db, target_keys=mentioned_sheets)
+    return mentioned_sheets
 
 
 @router.post("/stream")
@@ -245,26 +483,15 @@ def stream_chat(
     current_user: User = Depends(get_current_user),
 ) -> StreamingResponse:
     """Streams a Gemini 3.8 Flash response over SSE with hidden thinking and RBAC filtering."""
-    if not sheet_service.get_cached_workbooks():
-        sync_memory_cache_from_db(db)
-    if not knowledge_service.is_hydrated():
-        knowledge_service.sync_from_db(db)
-
+    _enforce_stream_rate_limit(current_user.id)
     effective_role = get_effective_role(current_user)
     is_admin_verify = effective_role == "admin" and payload.verify_mode
     is_admin_force_sync = effective_role == "admin" and (
         payload.force_sync or payload.verify_mode
     )
-
-    mentioned_sheets = _resolve_connected_target_keys(
-        payload.message, payload.context_tabs, effective_role
+    mentioned_sheets = _prepare_chat_caches_and_sheets(
+        db, payload.message, payload.context_tabs, effective_role, is_admin_force_sync
     )
-    if is_admin_force_sync:
-        refresh_sheet_links_from_google(
-            db, target_keys=mentioned_sheets or None
-        )
-    elif mentioned_sheets and sheet_service.cache_age_seconds() > 30.0:
-        refresh_sheet_links_from_google(db, target_keys=mentioned_sheets)
 
     thread_id = payload.thread_id.strip() or f"thread-{uuid.uuid4()}"
     conv = _resolve_or_create_conversation(
@@ -273,53 +500,94 @@ def stream_chat(
         thread_id=thread_id,
         message=payload.message,
     )
-
-    role_changed = any(
-        msg.role_at_turn != effective_role for msg in (conv.messages or [])
-    )
-    prev_interaction_id = (
-        None
-        if (role_changed or is_admin_verify)
-        else conv.previous_interaction_id
-    )
+    conv_id = conv.id
+    prior_msgs = list(conv.messages or [])
+    role_changed = any(msg.role_at_turn != effective_role for msg in prior_msgs)
+    saved_prev_int_id = conv.previous_interaction_id
     safe_history = tuple(
         (msg.sender, msg.text)
-        for msg in (conv.messages or [])
+        for msg in prior_msgs
         if msg.role_at_turn == effective_role
     )[-6:]
 
-    stored_user_text = (
-        f"[Double-check] {payload.message}"
+    implicit_flagged, implicit_hint = (
+        (False, "")
         if is_admin_verify
-        else payload.message
+        else _detect_and_record_implicit_feedback(
+            db, conv_id, prior_msgs, current_user, effective_role, payload.message
+        )
     )
-    user_msg = Message(
-        conversation_id=conv.id,
-        sender="user",
-        text=stored_user_text,
-        role_at_turn=effective_role,
+    prev_interaction_id = (
+        None
+        if (role_changed or is_admin_verify or implicit_flagged)
+        else saved_prev_int_id
     )
-    db.add(user_msg)
-    db.commit()
 
-    conv_id = conv.id
+    stored_user_text = (
+        f"[Double-check] {payload.message}" if is_admin_verify else payload.message
+    )
+    db.add(
+        Message(
+            conversation_id=conv_id,
+            sender="user",
+            text=stored_user_text,
+            role_at_turn=effective_role,
+        )
+    )
+    db.commit()
     db_bind = db.get_bind()
+    db.close()
+
+    explicit_wb = sorted(mentioned_sheets)[0] if mentioned_sheets else ""
+    assistant_msg_id = str(uuid.uuid4())
+    trace_holder: list[TurnRetrievalTrace] = [
+        TurnRetrievalTrace(workbook_scope=explicit_wb)
+    ]
+
+    def _capture_trace(
+        c_ids: tuple[str, ...],
+        k_ids: tuple[str, ...],
+        wb_keys: tuple[str, ...],
+    ) -> None:
+        resolved_wb = explicit_wb or (wb_keys[0] if len(wb_keys) == 1 else "")
+        trace_holder[0] = TurnRetrievalTrace(
+            workbook_scope=resolved_wb,
+            matched_corpus_ids=c_ids,
+            matched_knowledge_ids=k_ids,
+        )
+
+    effective_thinking = (
+        "high"
+        if is_admin_verify
+        else (
+            "medium"
+            if (implicit_flagged and payload.thinking_level == "low")
+            else payload.thinking_level
+        )
+    )
     stream_ctx = ChatStreamRequestContext(
         prompt=payload.message,
         role=effective_role,
         conversation_id=conv_id,
         model_name="gemini-3.8-flash" if is_admin_verify else payload.model,
-        thinking_level="high" if is_admin_verify else payload.thinking_level,
+        thinking_level=effective_thinking,
         previous_interaction_id=prev_interaction_id,
-        context_tabs=payload.context_tabs,
+        context_tabs=tuple(payload.context_tabs),
         recent_history=safe_history,
         verify_mode=is_admin_verify,
         previous_answer=payload.previous_answer if is_admin_verify else "",
-        on_knowledge_used=lambda ids: knowledge_service.record_usage(
-            db_bind, ids
-        ),
+        implicit_feedback_flagged=implicit_flagged,
+        implicit_self_audit_hint=implicit_hint,
+        on_knowledge_used=lambda ids: knowledge_service.record_usage(db_bind, ids),
+        on_retrieval_trace=_capture_trace,
         on_complete=lambda text, int_id: _persist_assistant_turn(
-            db_bind, conv_id, effective_role, text, int_id
+            db_bind,
+            conv_id,
+            assistant_msg_id,
+            effective_role,
+            text,
+            int_id,
+            trace_holder[0],
         ),
     )
 

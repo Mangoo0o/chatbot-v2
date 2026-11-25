@@ -92,6 +92,14 @@ def ensure_schema_migrations(target_engine: Engine) -> None:
                 "ON users (approval_status, role)"
             )
         )
+        if inspector.has_table("messages"):
+            msg_cols = {col["name"] for col in inspector.get_columns("messages")}
+            if "trace_metadata_json" not in msg_cols:
+                conn.execute(
+                    text(
+                        "ALTER TABLE messages ADD COLUMN trace_metadata_json TEXT NOT NULL DEFAULT '{}'"
+                    )
+                )
         if inspector.has_table("verified_knowledge"):
             conn.execute(
                 text(
@@ -99,6 +107,26 @@ def ensure_schema_migrations(target_engine: Engine) -> None:
                     "ON verified_knowledge (is_active, access_scope, workbook_scope)"
                 )
             )
+        if inspector.has_table("message_feedback"):
+            fb_cols = {
+                col["name"] for col in inspector.get_columns("message_feedback")
+            }
+            if "sgd_trained_state" not in fb_cols:
+                conn.execute(
+                    text(
+                        "ALTER TABLE message_feedback ADD COLUMN sgd_trained_state VARCHAR(16) NOT NULL DEFAULT ''"
+                    )
+                )
+            fb_indexes = {
+                idx["name"] for idx in inspector.get_indexes("message_feedback")
+            }
+            if "ix_message_feedback_status_source" not in fb_indexes:
+                conn.execute(
+                    text(
+                        "CREATE INDEX IF NOT EXISTS ix_message_feedback_status_source "
+                        "ON message_feedback (review_status, signal_source, rating)"
+                    )
+                )
 
 
 def get_db() -> Generator[Session, None, None]:

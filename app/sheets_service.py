@@ -26,8 +26,10 @@ from app.hamaka_knowledge import (
     build_hamaka_knowledge_context,
     is_about_hamaka_query,
     retrieve_reference_context,
+    retrieve_reference_context_with_ids,
 )
 from app.knowledge_service import knowledge_service
+from app.ml_feedback_service import ml_feedback_service
 from app.semantic_rag import (
     char_trigram_vector,
     score_sheet_row_semantically,
@@ -55,10 +57,12 @@ _MAX_CELL_PREVIEW_CHARS = 60
 
 @dataclass(frozen=True, slots=True)
 class PromptBuildResult:
-    """Immutable system instruction output paired with matched VerifiedKnowledge IDs."""
+    """Immutable system instruction output paired with matched VerifiedKnowledge and CorpusSection IDs."""
 
     prompt: str
     matched_knowledge_ids: tuple[str, ...] = ()
+    matched_corpus_ids: tuple[str, ...] = ()
+    active_workbook_keys: tuple[str, ...] = ()
 
 RESTRICTED_COLUMN_NAMES = frozenset(
     {
@@ -157,31 +161,39 @@ _CROSS_SHEET_INTENT_RE = re.compile(
 )
 
 _PURE_KNOWLEDGE_INTENT_RE = re.compile(
+    r"(?:"
     r"\b(?:"
     + "|".join(
         re.escape(kw)
         for kw in (
             "difference between", "official difference", "what is the meaning",
-            "what is hamaka", "who created", "who made", "who built", "objectives",
-            "rationale", "vision", "mission", "core values", "mandate",
-            "pricelist", "how much", "fee", "fees", "citizen's charter", "citizens charter",
+            "meaning of", "what is hamaka", "who created", "who made", "who built",
+            "objectives", "rationale", "vision", "mission", "core values", "mandate",
+            "pricelist", "citizen's charter", "citizens charter",
             "request protocol", "who has access", "access permissions",
             "system workflow", "how the databases connect", "how do the databases connect",
             "define sqd", "likert", "csm rating formula", "how is csm",
             "opcr", "manual book ii", "kmg guideline", "arta mc", "acronyms",
+            "released against rehabilitation advice",
+            "discharged classifications", "discharge classifications",
+            "occupancy rate formula", "authorized bed capacity", "authorized capacity",
         )
     )
-    + r")\b",
+    + r")\b"
+    r"|\bwhat\s+does\s+[a-z0-9\s_-]{2,45}\s+mean\b"
+    r"|\b(?:what\s+(?:is|are)(?:\s+the)?|define)\s+(?:rara|early\s+release|intra[\s-]+referral|inter[\s-]+referral|first\s+tranche|second\s+tranche|yakap(?:\s+enlistment)?|empanelment|for\s+enlistment|for\s+enrollment|for\s+transfer|remote\s+collection|indigent|cc[123])\b"
+    r"|\bhow\s+much\s+is\s+(?:the\s+)?(?:first|second)\s+tranche\b"
+    r")",
     re.IGNORECASE,
 )
 
 _DATA_OPERATION_INTENT_RE = re.compile(
-    r"\b(?:how\s+many|count|total|list\s+rows|show\s+rows|availed|chart|graph|plot|visualize|table|2024|2025|2026|male|female|average|median|dorm\s+stay|duration|forecast|predict|projection|risk|dropout|anomaly|outlier|reconcile|reconciliation|funnel|correlation|stockout|expiring)\b",
+    r"\b(?:how\s+many|count|total|compute|calculate|summarize|summary|list|show|find|which\s+(?:patients?|clients?)|in\s+form\s*[1-6]|did\s+form\s*[1-6]|in\s+the\s+sheet|availed|chart|graph|plot|visualize|table|2024|2025|2026|male|female|average|median|dorm\s+stay|duration|forecast|predict|projection|risk|dropout|anomaly|outlier|reconcile|reconciliation|funnel|correlation|stockout|expiring)\b",
     re.IGNORECASE,
 )
 
 _EXPLICIT_POLICY_IN_SHEET_RE = re.compile(
-    r"\b(?:hamaka|objective|objectives|rationale|pricelist|fee|fees|how\s+much|opcr|charter|manual|book\s+ii|kmg|arta|workflow|access\s+permission|request\s+protocol|who\s+has\s+access|acronym|mandate|vision|mission)\b",
+    r"\b(?:hamaka|objective|objectives|rationale|pricelist|fee|fees|how\s+much|opcr|charter|manual|book\s+ii|kmg|arta|workflow|access\s+permissions?|request\s+protocol|who\s+has\s+access|acronyms?|mandate|vision|mission|terminolog(?:y|ies)|rara|early\s+release|escape|non[\s-]+compliance|discharged?|occupancy|bed\s+capacity|authorized\s+beds?|tranche|capitation|fpe|first\s+patient\s+encounter|follow[\s-]*up|yakap|empanelment|enlistment|for\s+enrollment|for\s+transfer|disposition|intra[\s-]+referral|inter[\s-]+referral|remote\s+collection|non[\s-]+dfw|moa|indigent|cc[123]|sqd[0-8]?|csm|likert)\b",
     re.IGNORECASE,
 )
 
@@ -970,9 +982,7 @@ class SheetService:
             block.append("Columns: " + " | ".join(compact_headers))
         for row_num, row in selected:
             vals = [
-                _WHITESPACE_RE.sub(" ", str(row.get(h, "")).strip())[
-                    :_MAX_CELL_PREVIEW_CHARS
-                ]
+                sanitize_prompt_label(row.get(h, ""), _MAX_CELL_PREVIEW_CHARS)
                 for h in active_headers
             ]
             block.append(f"R{row_num}: " + " | ".join(vals))
@@ -1251,6 +1261,7 @@ class SheetService:
 
         is_pure_knowledge = bool(
             not requested_targets
+            and not explicit_title_matched
             and not self._is_chart_request(query)
             and _PURE_KNOWLEDGE_INTENT_RE.search(query or "")
             and not _DATA_OPERATION_INTENT_RE.search(query or "")
@@ -1294,6 +1305,14 @@ class SheetService:
                 f"({sanitize_prompt_label(wb.get('workbookTitle', 'Workbook'), 64) or 'Workbook'}, {len(wb.get('rows', []))} rows)"
                 for wb in safe_workbooks
             ) or "none for this role"
+            detailed_text, corpus_ids = (
+                retrieve_reference_context_with_ids(query) if query else ("", ())
+            )
+            fb_lines = ml_feedback_service.build_dynamic_feedback_learning_lines(
+                query=query,
+                role=role,
+                active_workbook_keys=active_wb_keys,
+            )
             non_sheet_lines = [
                 HAMAKA_IDENTITY_LINE,
                 f"Current Role: {role_label}",
@@ -1315,12 +1334,14 @@ class SheetService:
                 f"Connected sheets (only mention if asked): {catalog}",
                 *pinned_lines,
                 "",
-                build_hamaka_knowledge_context(query),
+                build_hamaka_knowledge_context(query, detailed=detailed_text),
                 *dynamic_kb_lines,
+                *fb_lines,
             ]
             return PromptBuildResult(
                 prompt="\n".join(non_sheet_lines),
                 matched_knowledge_ids=(*pinned_ids, *dynamic_ids),
+                matched_corpus_ids=corpus_ids,
             )
 
         # === STATIC PREFIX (byte-for-byte identical per role + workbook snapshot -> Gemini implicit cache) ===
@@ -1371,6 +1392,13 @@ class SheetService:
             )
         )
         lines.extend(dynamic_kb_lines)
+        lines.extend(
+            ml_feedback_service.build_dynamic_feedback_learning_lines(
+                query=f"{query} {effective_fallback}".strip(),
+                role=role,
+                active_workbook_keys=active_wb_keys,
+            )
+        )
         if self._is_chart_request(query):
             lines.extend(
                 build_chart_candidates_context(
@@ -1382,20 +1410,24 @@ class SheetService:
             lines.extend(self._build_chart_protocol_lines())
 
         # Attach HAMAKA/policy reference manuals in the dynamic suffix so KB never busts the prefix cache.
-        needs_reference_kb = (
-            bool(_EXPLICIT_POLICY_IN_SHEET_RE.search(query or ""))
-            if (requested_targets or self._is_chart_request(query))
-            else (
-                is_about_hamaka_query(query)
-                or bool(retrieve_reference_context(query, max_sections=1))
-            )
-        )
-        if needs_reference_kb:
-            detailed_ref = retrieve_reference_context(
+        matched_corpus_ids: tuple[str, ...] = ()
+        detailed_ref = ""
+        if requested_targets or self._is_chart_request(query):
+            include_ref_kb = bool(_EXPLICIT_POLICY_IN_SHEET_RE.search(query or ""))
+        else:
+            detailed_ref, matched_corpus_ids = retrieve_reference_context_with_ids(
                 query,
-                max_sections=1 if requested_targets else 2,
-                max_chars_per_section=2500 if requested_targets else 4000,
+                max_sections=2,
+                max_chars_per_section=4000,
             )
+            include_ref_kb = is_about_hamaka_query(query) or bool(detailed_ref)
+        if include_ref_kb:
+            if not detailed_ref and not matched_corpus_ids:
+                detailed_ref, matched_corpus_ids = retrieve_reference_context_with_ids(
+                    query,
+                    max_sections=1 if requested_targets else 2,
+                    max_chars_per_section=2500 if requested_targets else 4000,
+                )
             lines.append("")
             lines.append(
                 build_hamaka_knowledge_context(query, detailed=detailed_ref)
@@ -1403,6 +1435,8 @@ class SheetService:
         return PromptBuildResult(
             prompt="\n".join(lines),
             matched_knowledge_ids=(*pinned_ids, *dynamic_ids),
+            matched_corpus_ids=matched_corpus_ids,
+            active_workbook_keys=tuple(sorted(active_wb_keys)),
         )
 
 

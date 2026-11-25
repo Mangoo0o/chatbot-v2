@@ -14,10 +14,12 @@ from fastapi.staticfiles import StaticFiles
 from app.auth import seed_initial_admin
 from app.database import Base, SessionLocal, engine, ensure_schema_migrations
 from app.knowledge_service import knowledge_service
+from app.ml_feedback_service import ml_feedback_service
 from app.routes.admin_routes import router as admin_router
 from app.routes.admin_routes import sync_memory_cache_from_db
 from app.routes.auth_routes import router as auth_router
 from app.routes.chat_routes import router as chat_router
+from app.routes.feedback_routes import router as feedback_router
 from app.routes.knowledge_routes import router as knowledge_router
 from app.sheets_service import sheet_service
 
@@ -42,6 +44,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         seed_initial_admin(db)
         sync_memory_cache_from_db(db)
         knowledge_service.sync_from_db(db)
+        ml_feedback_service.sync_from_db(db)
     yield
 
 
@@ -68,6 +71,7 @@ app.add_middleware(
 app.include_router(auth_router)
 app.include_router(admin_router)
 app.include_router(knowledge_router)
+app.include_router(feedback_router)
 app.include_router(chat_router)
 
 

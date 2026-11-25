@@ -1,5 +1,6 @@
-import {useEffect, useMemo, useRef, useState} from 'react';
+import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {AppShell} from '@astryxdesign/core/AppShell';
+import {useAnnounce} from '@astryxdesign/core/hooks';
 import {
   Layout,
   LayoutContent,
@@ -63,6 +64,7 @@ import {
   type ThinkingLevel,
   type UserRole,
 } from './data/clinicalData';
+import {useFeedbackRatings} from './hooks/useFeedbackRatings';
 import {MedAxisSidebar} from './components/MedAxisSidebar';
 import {GovernanceDialog} from './components/GovernanceDialog';
 import {AuthDialog, type AuthSessionUser} from './components/AuthDialog';
@@ -147,6 +149,20 @@ export default function App() {
   }, [activeThreadId]);
 
   const role: UserRole = currentUser?.role ?? 'user';
+  const announce = useAnnounce();
+  const handleRefreshKnowledge = useCallback(() => {
+    setKnowledgeRefreshToken(prev => prev + 1);
+  }, []);
+  const {pendingRatingIds, rateAssistantTurn, cancelAllRatings} =
+    useFeedbackRatings({
+      currentUserId: currentUser?.id ?? null,
+      role,
+      isKnowledgeMemoryOpen,
+      threads,
+      setThreads,
+      onRefreshKnowledge: handleRefreshKnowledge,
+      announce,
+    });
 
   const cancelInFlightOperations = () => {
     if (abortControllerRef.current) {
@@ -410,6 +426,7 @@ export default function App() {
   }`;
 
   const handleLogout = async () => {
+    cancelAllRatings();
     try {
       await fetch('/api/auth/logout', {
         method: 'POST',
@@ -655,6 +672,9 @@ export default function App() {
 
     isSubmittingRef.current = true;
     try {
+    cancelInFlightOperations();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
 
     let activeUser = currentUser;
     if (!activeUser) {
@@ -662,11 +682,18 @@ export default function App() {
         const guestRes = await fetch('/api/auth/session', {
           method: 'POST',
           credentials: 'include',
+          signal: controller.signal,
         });
+        if (controller.signal.aborted) {
+          return;
+        }
         if (guestRes.ok) {
           const guestData = (await guestRes.json()) as {
             user: AuthSessionUser;
           };
+          if (controller.signal.aborted) {
+            return;
+          }
           activeUser = guestData.user;
           previousUserIdRef.current = guestData.user.id;
           setCurrentUser(guestData.user);
@@ -674,17 +701,15 @@ export default function App() {
           setIsAuthOpen(true);
           return;
         }
-      } catch {
-        setIsAuthOpen(true);
+      } catch (err) {
+        if (!(err instanceof DOMException && err.name === 'AbortError')) {
+          setIsAuthOpen(true);
+        }
         return;
       }
     }
 
     const effectiveRole = activeUser.role;
-
-    cancelInFlightOperations();
-    const controller = new AbortController();
-    abortControllerRef.current = controller;
 
     const nowIso = new Date().toISOString();
     const isVerify = Boolean(options?.verifyMode && effectiveRole === 'admin');
@@ -802,12 +827,14 @@ export default function App() {
         const decoder = new TextDecoder();
         let lineBuffer = '';
         let accumulated = '';
+        let currentAssistantTurnId = assistantTurnId;
         const assistantTimestamp = new Date().toISOString();
 
         const appendAssistantChunk = (chunkText: string) => {
           hasEmittedPartialChunk = true;
           accumulated += chunkText;
           const nextText = accumulated;
+          const turnIdSnapshot = currentAssistantTurnId;
           setThinkingLabel(null);
           setThreads(prev => {
             const hasThread = prev.some(t => t.id === targetThreadId);
@@ -822,7 +849,8 @@ export default function App() {
                   messages: [
                     userTurn,
                     {
-                      id: assistantTurnId,
+                      id: turnIdSnapshot,
+                      clientKey: assistantTurnId,
                       sender: 'assistant',
                       text: nextText,
                       timestamp: assistantTimestamp,
@@ -839,7 +867,7 @@ export default function App() {
                 return t;
               }
               const hasAssistantTurn = t.messages.some(
-                m => m.id === assistantTurnId,
+                m => m.id === turnIdSnapshot || m.clientKey === assistantTurnId,
               );
               if (!hasAssistantTurn) {
                 return {
@@ -849,7 +877,8 @@ export default function App() {
                   messages: [
                     ...t.messages,
                     {
-                      id: assistantTurnId,
+                      id: turnIdSnapshot,
+                      clientKey: assistantTurnId,
                       sender: 'assistant',
                       text: nextText,
                       timestamp: assistantTimestamp,
@@ -863,7 +892,9 @@ export default function App() {
                 status: 'success',
                 statusLabel: 'Complete',
                 messages: t.messages.map(m =>
-                  m.id === assistantTurnId ? {...m, text: nextText} : m,
+                  m.id === turnIdSnapshot || m.clientKey === assistantTurnId
+                    ? {...m, text: nextText}
+                    : m,
                 ),
               };
             });
@@ -871,6 +902,9 @@ export default function App() {
         };
 
         const processLine = (rawLine: string) => {
+          if (controller.signal.aborted) {
+            return;
+          }
           const line = rawLine.trim();
           if (!line.startsWith('data:')) {
             return;
@@ -884,6 +918,8 @@ export default function App() {
               type?: string;
               status?: string;
               content?: string;
+              message_id?: string;
+              implicit_feedback_flagged?: boolean;
             };
             if (payload.status === 'thinking') {
               setThinkingLabel('Consulting live Google Sheets…');
@@ -891,6 +927,59 @@ export default function App() {
             }
             if (payload.type === 'text' && typeof payload.content === 'string') {
               appendAssistantChunk(payload.content);
+              return;
+            }
+            if (payload.type === 'done') {
+              const serverMsgId =
+                typeof payload.message_id === 'string' && payload.message_id
+                  ? payload.message_id
+                  : null;
+              const flaggedPrior = Boolean(payload.implicit_feedback_flagged);
+              const oldTurnId = currentAssistantTurnId;
+              if (serverMsgId) {
+                currentAssistantTurnId = serverMsgId;
+              }
+              if (serverMsgId || flaggedPrior) {
+                setThreads(prev =>
+                  prev.map(t => {
+                    if (t.id !== targetThreadId) {
+                      return t;
+                    }
+                    let priorAssistantIdx = -1;
+                    const userTurnIdx = t.messages.findIndex(
+                      m => m.id === userTurn.id,
+                    );
+                    if (flaggedPrior && userTurnIdx > 0) {
+                      for (let idx = userTurnIdx - 1; idx >= 0; idx -= 1) {
+                        if (t.messages[idx]?.sender === 'assistant') {
+                          priorAssistantIdx = idx;
+                          break;
+                        }
+                      }
+                    }
+                    return {
+                      ...t,
+                      messages: t.messages.map((m, idx) => {
+                        let updated = m;
+                        if (
+                          serverMsgId &&
+                          (m.id === oldTurnId || m.clientKey === assistantTurnId)
+                        ) {
+                          updated = {
+                            ...updated,
+                            id: serverMsgId,
+                            clientKey: updated.clientKey ?? assistantTurnId,
+                          };
+                        }
+                        if (idx === priorAssistantIdx) {
+                          updated = {...updated, implicitFlagged: true};
+                        }
+                        return updated;
+                      }),
+                    };
+                  }),
+                );
+              }
             }
           } catch {
             // Ignore malformed SSE chunks
@@ -918,7 +1007,7 @@ export default function App() {
           reader.releaseLock();
         }
 
-        if (accumulated.trim().length > 0) {
+        if (controller.signal.aborted || accumulated.trim().length > 0) {
           setIsStreaming(false);
           setThinkingLabel(null);
           return;
@@ -935,6 +1024,12 @@ export default function App() {
         setThinkingLabel(null);
         return;
       }
+    }
+
+    if (controller.signal.aborted) {
+      setIsStreaming(false);
+      setThinkingLabel(null);
+      return;
     }
 
     const liveResult = queryLiveWorkbooksLocally(
@@ -1227,6 +1322,7 @@ export default function App() {
             ) : (
               <ChatThreadView
                 role={role}
+                isAuthenticated={currentUser != null}
                 isZeroStateLanding={isZeroStateLanding}
                 clinicalMode={clinicalMode}
                 onChangeClinicalMode={setClinicalMode}
@@ -1236,11 +1332,15 @@ export default function App() {
                 connectedSheetCount={workbooks.length}
                 totalLiveRows={totalLiveRows}
                 thinkingLabel={thinkingLabel}
+                pendingRatingIds={pendingRatingIds}
                 composer={renderComposer()}
                 onSubmitPrompt={promptText => {
                   void submitClinicalPrompt(promptText);
                 }}
                 onSelectCitation={setActiveMonograph}
+                onRateTurn={payload => {
+                  void rateAssistantTurn(payload);
+                }}
                 onAdminDoubleCheck={
                   role === 'admin'
                     ? ({question, previousAnswer, attachedTokens}) => {
@@ -1301,8 +1401,29 @@ export default function App() {
           }}
           draft={teachDraft}
           workbooks={workbooks}
-          onSaved={(_savedEntry, {reAnswerQuestion, workbookScope}) => {
-            setKnowledgeRefreshToken(prev => prev + 1);
+          onSaved={(
+            _savedEntry,
+            {reAnswerQuestion, workbookScope, sourceFeedbackId},
+          ) => {
+            const finalizeSave = async () => {
+              if (sourceFeedbackId) {
+                try {
+                  await fetch(
+                    `/api/admin/feedback/${encodeURIComponent(sourceFeedbackId)}`,
+                    {
+                      method: 'PATCH',
+                      credentials: 'include',
+                      headers: {'Content-Type': 'application/json'},
+                      body: JSON.stringify({review_status: 'resolved'}),
+                    },
+                  );
+                } catch {
+                  // Ignore transient resolution error
+                }
+              }
+              setKnowledgeRefreshToken(prev => prev + 1);
+            };
+            void finalizeSave();
             if (!isKnowledgeMemoryOpen) {
               void fetch('/api/admin/knowledge', {credentials: 'include'})
                 .then(res => (res.ok ? res.json() : null))

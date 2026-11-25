@@ -31,6 +31,7 @@ import type {
 export interface TeachCorrectionDraft {
   draftKey?: string;
   existingId?: string;
+  sourceFeedbackId?: string;
   title?: string;
   entryType?: 'fact' | 'rule';
   questionPattern: string;
@@ -51,7 +52,11 @@ export interface TeachCorrectionDialogProps {
   workbooks: GoogleSheetWorkbookConfig[];
   onSaved: (
     entry: VerifiedKnowledgeEntry,
-    options: {reAnswerQuestion?: string; workbookScope?: string},
+    options: {
+      reAnswerQuestion?: string;
+      workbookScope?: string;
+      sourceFeedbackId?: string;
+    },
   ) => void;
 }
 
@@ -329,6 +334,7 @@ function TeachCorrectionForm({
             ? questionPattern.trim()
             : undefined,
         workbookScope,
+        sourceFeedbackId: draft.sourceFeedbackId,
       });
     } catch (err) {
       if (!(err instanceof DOMException && err.name === 'AbortError')) {

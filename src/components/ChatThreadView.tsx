@@ -26,13 +26,15 @@ import { Token } from '@astryxdesign/core/Token';
 import { Icon, type IconType } from '@astryxdesign/core/Icon';
 import { ClickableCard } from '@astryxdesign/core/ClickableCard';
 import { Markdown } from '@astryxdesign/core/Markdown';
-import { Timestamp } from '@astryxdesign/core/Timestamp';
+import {Timestamp} from '@astryxdesign/core/Timestamp';
 import {Button} from '@astryxdesign/core/Button';
 import {
   AcademicCapIcon,
   BeakerIcon,
   ChevronRightIcon,
   ClipboardDocumentCheckIcon,
+  HandThumbDownIcon,
+  HandThumbUpIcon,
   HeartIcon,
   ShieldCheckIcon,
   TableCellsIcon,
@@ -41,6 +43,7 @@ import type {
   ChatTurn,
   ClinicalMode,
   ClinicalThread,
+  FeedbackReasonTag,
   ModeSuggestion,
   UserRole,
 } from '../data/clinicalData';
@@ -68,8 +71,20 @@ function getSuggestionIcon(
   }
 }
 
+const DISLIKE_REASON_OPTIONS: ReadonlyArray<{
+  tag: FeedbackReasonTag;
+  label: string;
+}> = [
+  {tag: 'wrong_count', label: 'Wrong Count'},
+  {tag: 'wrong_sheet', label: 'Wrong Sheet'},
+  {tag: 'wrong_definition', label: 'Wrong Definition'},
+  {tag: 'incomplete', label: 'Incomplete'},
+  {tag: 'too_verbose', label: 'Too Verbose'},
+];
+
 export interface ChatThreadViewProps {
   role: UserRole;
+  isAuthenticated: boolean;
   isZeroStateLanding: boolean;
   clinicalMode: ClinicalMode;
   onChangeClinicalMode: (nextMode: ClinicalMode) => void;
@@ -79,9 +94,15 @@ export interface ChatThreadViewProps {
   connectedSheetCount: number;
   totalLiveRows: number;
   thinkingLabel: string | null;
+  pendingRatingIds?: ReadonlySet<string>;
   composer: ReactNode;
   onSubmitPrompt: (prompt: string) => void;
   onSelectCitation: (citation: ChatTurn['sheetCitation'] | null) => void;
+  onRateTurn?: (payload: {
+    messageId: string;
+    rating: 'up' | 'down' | null;
+    reasonTag?: FeedbackReasonTag;
+  }) => void;
   onAdminDoubleCheck?: (payload: {
     question: string;
     previousAnswer: string;
@@ -96,6 +117,7 @@ export interface ChatThreadViewProps {
 
 export function ChatThreadView({
   role,
+  isAuthenticated,
   isZeroStateLanding,
   clinicalMode,
   onChangeClinicalMode,
@@ -105,9 +127,11 @@ export function ChatThreadView({
   connectedSheetCount,
   totalLiveRows,
   thinkingLabel,
+  pendingRatingIds,
   composer,
   onSubmitPrompt,
   onSelectCitation,
+  onRateTurn,
   onAdminDoubleCheck,
   onAdminCorrectAnswer,
 }: ChatThreadViewProps) {
@@ -202,7 +226,7 @@ export function ChatThreadView({
               const attachedTokens = precedingUserTurn?.attachedTokens ?? [];
 
               return (
-              <ChatMessage key={turn.id} sender={turn.sender}>
+              <ChatMessage key={turn.clientKey ?? turn.id} sender={turn.sender}>
                 {turn.attachedTokens && turn.attachedTokens.length > 0 ? (
                   <HStack gap={1} wrap="wrap">
                     {turn.attachedTokens.map(tok => (
@@ -250,44 +274,143 @@ export function ChatThreadView({
                   )}
                 </ChatMessageBubble>
 
-                {role === 'admin' &&
-                turn.sender === 'assistant' &&
-                !isStreaming &&
-                turn.text.trim().length > 0 &&
-                rawQuestion.trim().length > 0 ? (
-                  <HStack gap={1} vAlign="center" wrap="wrap">
-                    {onAdminDoubleCheck ? (
-                      <Button
-                        label="Double-check"
-                        variant="ghost"
-                        size="sm"
-                        icon={<Icon icon={ShieldCheckIcon} size="sm" />}
-                        onClick={() =>
-                          onAdminDoubleCheck({
-                            question: rawQuestion,
-                            previousAnswer: turn.text,
-                            attachedTokens,
-                          })
-                        }
-                      />
-                    ) : null}
-                    {onAdminCorrectAnswer ? (
-                      <Button
-                        label="Correct & Teach"
-                        variant="ghost"
-                        size="sm"
-                        icon={<Icon icon={AcademicCapIcon} size="sm" />}
-                        onClick={() =>
-                          onAdminCorrectAnswer({
-                            question: rawQuestion,
-                            wrongAnswer: turn.text,
-                            attachedTokens,
-                          })
-                        }
-                      />
-                    ) : null}
-                  </HStack>
-                ) : null}
+                {(() => {
+                  const isTurnStreaming =
+                    isStreaming && turnIdx === allTurns.length - 1;
+                  const hasReplyText =
+                    turn.sender === 'assistant' &&
+                    !isTurnStreaming &&
+                    turn.text.trim().length > 0;
+                  const canRateTurn =
+                    hasReplyText &&
+                    isAuthenticated &&
+                    onRateTurn != null &&
+                    !turn.id.startsWith('assistant-');
+                  const showAdminTools =
+                    hasReplyText &&
+                    role === 'admin' &&
+                    rawQuestion.trim().length > 0;
+
+                  if (
+                    !canRateTurn &&
+                    !showAdminTools &&
+                    !turn.implicitFlagged
+                  ) {
+                    return null;
+                  }
+
+                  const isRatingBusy = Boolean(pendingRatingIds?.has(turn.id));
+                  return (
+                    <VStack gap={1}>
+                      <HStack gap={1} vAlign="center" wrap="wrap">
+                        {canRateTurn ? (
+                          <>
+                            <ToggleButton
+                              label="Helpful answer"
+                              isIconOnly
+                              size="sm"
+                              isPressed={turn.userFeedback === 'up'}
+                              isDisabled={isRatingBusy}
+                              icon={<Icon icon={HandThumbUpIcon} size="sm" />}
+                              onPressedChange={nextPressed =>
+                                onRateTurn({
+                                  messageId: turn.id,
+                                  rating: nextPressed ? 'up' : null,
+                                })
+                              }
+                            />
+                            <ToggleButton
+                              label="Not helpful"
+                              isIconOnly
+                              size="sm"
+                              isPressed={turn.userFeedback === 'down'}
+                              isDisabled={isRatingBusy}
+                              icon={<Icon icon={HandThumbDownIcon} size="sm" />}
+                              onPressedChange={nextPressed =>
+                                onRateTurn({
+                                  messageId: turn.id,
+                                  rating: nextPressed ? 'down' : null,
+                                })
+                              }
+                            />
+                          </>
+                        ) : null}
+
+                        {turn.implicitFlagged ? (
+                          <Token
+                            label="Auto-rechecked"
+                            size="sm"
+                            color="orange"
+                          />
+                        ) : null}
+
+                        {showAdminTools && onAdminDoubleCheck ? (
+                          <Button
+                            label="Double-check"
+                            variant="ghost"
+                            size="sm"
+                            icon={<Icon icon={ShieldCheckIcon} size="sm" />}
+                            onClick={() =>
+                              onAdminDoubleCheck({
+                                question: rawQuestion,
+                                previousAnswer: turn.text,
+                                attachedTokens,
+                              })
+                            }
+                          />
+                        ) : null}
+                        {showAdminTools && onAdminCorrectAnswer ? (
+                          <Button
+                            label="Correct & Teach"
+                            variant="ghost"
+                            size="sm"
+                            icon={<Icon icon={AcademicCapIcon} size="sm" />}
+                            onClick={() =>
+                              onAdminCorrectAnswer({
+                                question: rawQuestion,
+                                wrongAnswer: turn.text,
+                                attachedTokens,
+                              })
+                            }
+                          />
+                        ) : null}
+                      </HStack>
+
+                      {canRateTurn && turn.userFeedback === 'down' ? (
+                        <HStack gap={1.5} vAlign="center" wrap="wrap">
+                          <Text type="supporting" color="secondary">
+                            What went wrong?
+                          </Text>
+                          <ToggleButtonGroup
+                            label="Select issue with this answer"
+                            type="single"
+                            size="sm"
+                            isDisabled={isRatingBusy}
+                            value={turn.userReasonTag || ''}
+                            onChange={next => {
+                              const cleanTag =
+                                typeof next === 'string' && next
+                                  ? (next as FeedbackReasonTag)
+                                  : ('' as FeedbackReasonTag);
+                              onRateTurn({
+                                messageId: turn.id,
+                                rating: 'down',
+                                reasonTag: cleanTag,
+                              });
+                            }}>
+                            {DISLIKE_REASON_OPTIONS.map(opt => (
+                              <ToggleButton
+                                key={opt.tag}
+                                value={opt.tag}
+                                label={opt.label}
+                              />
+                            ))}
+                          </ToggleButtonGroup>
+                        </HStack>
+                      ) : null}
+                    </VStack>
+                  );
+                })()}
 
                 {turn.sheetCitation ? (
                   <ClickableCard
