@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 import copy
 import csv
@@ -142,16 +143,19 @@ _SHEET_INTENT_RE = re.compile(
 )
 
 _CHART_INTENT_RE = re.compile(
-    r"\b(?:"
+    r"(?:"
+    r"(?<!pwuds[\s-])(?<!pwud[\s-])(?<!pharmacy[\s-])\bdashboard\b"
+    r"|\b(?:"
     + "|".join(
         re.escape(kw)
         for kw in (
-            "chart", "graph", "plot", "dashboard", "visualize",
+            "chart", "graph", "plot", "visualize",
             "visualization", "bar chart", "pie chart", "line chart",
             "histogram", "diagram", "visual breakdown",
         )
     )
-    + r")\b",
+    + r")\b"
+    r")",
     re.IGNORECASE,
 )
 
@@ -214,6 +218,40 @@ _FOLLOWUP_INTENT_RE = re.compile(
         )
     )
     + r")\b",
+    re.IGNORECASE,
+)
+
+_EXPANDED_FORMAT_INTENT_RE = re.compile(
+    r"(?:"
+    r"(?<!pwuds[\s-])(?<!pwud[\s-])(?<!price[\s-])\blist\b"
+    r"|\b(?:write|generate|create|draft|prepare|give\s+me|make)\s+"
+    r"(?:(?:a|an|the)\s+)?(?:[a-z]+\s+){0,2}reports?\b"
+    r"|\b(?:full|detailed|comprehensive|executive)\s+reports?\b"
+    r"|\bas\s+a\s+report\b"
+    r"|\b(?:[2-9]|\d{2,}|two|three|four|five|six|seven|eight|nine|ten"
+    r"|several|multiple|many|a\s+few)\s+sentences?\b"
+    r"|\b(?:"
+    + "|".join(
+        re.escape(kw)
+        for kw in (
+            "table", "tabular", "bullet", "bullets", "bulleted",
+            "numbered", "enumerate", "enumerated", "chart", "graph",
+            "plot", "visualize", "visualization", "diagram",
+            "step by step", "step-by-step", "steps", "in detail",
+            "detailed", "elaborate", "explain fully", "explain more",
+            "explain further", "tell me more", "give me more",
+            "more detail", "more details", "full detail", "full details",
+            "more info", "more information", "comprehensive", "thorough",
+            "in depth", "in-depth", "full breakdown", "breakdown",
+            "break down", "break it down", "break that down",
+            "full summary", "detailed summary", "executive summary",
+            "show all", "show me all", "compare all", "dossier", "dossiers",
+            "paragraph", "paragraphs", "longer answer", "longer explanation",
+            "longer response", "expand",
+        )
+    )
+    + r")\b"
+    r")",
     re.IGNORECASE,
 )
 
@@ -636,14 +674,19 @@ def discover_public_sheet_tabs(
 
 _DIRECT_STYLE_RULES: tuple[str, ...] = (
     (
-        "STYLE (STRICT): Be straightforward and concise. Start immediately with the direct answer "
-        "in 1–2 sentences or clean bullets. NEVER start with 'Based on...', 'According to...', "
+        "STYLE (STRICT — ONE SENTENCE BY DEFAULT): Answer every question in ONE clear, "
+        "complete sentence as much as possible, stating exact numbers, names, fees, or facts "
+        "directly inline. Do NOT use bulleted lists, numbered lists, tables, headings, or "
+        "multiple paragraphs UNLESS the user explicitly asks for a list, table, chart, breakdown, "
+        "steps, or detailed explanation. NEVER start with 'Based on...', 'According to...', "
         "'Per the...', 'From the...', 'Here are...', or 'Sure,'."
     ),
     (
-        "Example — BAD: 'Based on the DOH-TRCLU 2026 Pricelist, here are the fees: ... "
+        "Example — BAD: 'Based on the DOH-TRCLU 2026 Pricelist, here are the fees:\n"
+        "- **Formal Rehabilitation:** ₱17,500.00 / month\n"
         "Please let me know if you need anything else.' "
-        "| GOOD: '- **Formal Rehabilitation:** ₱17,500.00 / month ...'"
+        "| GOOD: 'Formal Rehabilitation costs ₱17,500.00 per month "
+        "(inclusive of psychotherapeutic activities, admission kit, utilities, and board and lodging).'"
     ),
     (
         "NEVER add closing filler like 'Please let me know if you need...', 'Feel free to ask...', "
@@ -655,8 +698,7 @@ _DIRECT_STYLE_RULES: tuple[str, ...] = (
     ),
     (
         "Never repeat an earlier assistant response verbatim. If the user repeats a question in "
-        "the same conversation, rephrase naturally and give a clearer breakdown or additional "
-        "relevant details."
+        "the same conversation, rephrase the answer naturally in one fresh sentence unless they ask for more detail."
     ),
 )
 
@@ -985,7 +1027,7 @@ class SheetService:
         cls,
         query: str,
         safe_workbooks: list[dict[str, Any]],
-        context_tabs: list[str] | None = None,
+        context_tabs: Sequence[str] | None = None,
     ) -> bool:
         """Assesses whether a query references connected Google Sheets or can skip loading sheet rows."""
         if not query or not query.strip():
@@ -1069,7 +1111,30 @@ class SheetService:
     @staticmethod
     def _is_chart_request(query: str) -> bool:
         """Detects when the user asks for a chart, graph, plot, or visual dashboard."""
-        return bool(_CHART_INTENT_RE.search(query or ""))
+        normalized = _WHITESPACE_RE.sub(" ", (query or "").strip())
+        return bool(_CHART_INTENT_RE.search(normalized))
+
+    @classmethod
+    def wants_expanded_format(cls, query: str) -> bool:
+        """Returns True only when the user explicitly requests a list, table, chart, steps, or detailed breakdown."""
+        normalized = _WHITESPACE_RE.sub(" ", (query or "").strip())
+        return bool(
+            _EXPANDED_FORMAT_INTENT_RE.search(normalized)
+            or _CHART_INTENT_RE.search(normalized)
+        )
+
+    @classmethod
+    def _build_response_format_directive(cls, query: str) -> str:
+        """Builds a dynamic 1-line format directive enforcing single-sentence answers unless the user asks otherwise."""
+        if cls.wants_expanded_format(query):
+            return (
+                "[RESPONSE FORMAT DIRECTIVE]: The user explicitly asked for a structured or "
+                "detailed format — provide the requested list, table, chart, or breakdown concisely without filler."
+            )
+        return (
+            "[RESPONSE FORMAT DIRECTIVE]: Answer in ONE clear, complete sentence with the exact "
+            "answer inline — no bullets, numbered lists, markdown tables, or extra commentary."
+        )
 
     @staticmethod
     def _render_workbook_table_block(
@@ -1283,14 +1348,14 @@ class SheetService:
                 '(e.g. "₱17,500.00") with commas and two decimals, while keeping numeric values in "data" as plain numbers. '
                 'For counts, use "valueFormat": "number" and format KPI counts with commas (e.g. "1,194"). '
                 "You may include up to 4 concise KPI tiles in 'kpis' and up to 12 data points in 'data'. "
-                "After the ```chart block, add 1-2 short takeaway bullets."
+                "After the ```chart block, add ONE concise takeaway sentence (no bullets unless requested)."
             ),
         ]
 
     def build_system_instruction(
         self,
         role: str,
-        context_tabs: list[str] | None = None,
+        context_tabs: Sequence[str] | None = None,
         query: str = "",
         recent_history: tuple[tuple[str, str], ...] = (),
     ) -> str:
@@ -1305,7 +1370,7 @@ class SheetService:
     def build_system_instruction_with_metadata(
         self,
         role: str,
-        context_tabs: list[str] | None = None,
+        context_tabs: Sequence[str] | None = None,
         query: str = "",
         recent_history: tuple[tuple[str, str], ...] = (),
     ) -> PromptBuildResult:
@@ -1478,6 +1543,8 @@ class SheetService:
                 build_hamaka_knowledge_context(query, detailed=detailed_text),
                 *dynamic_kb_lines,
                 *fb_lines,
+                "",
+                self._build_response_format_directive(query),
             ]
             return PromptBuildResult(
                 prompt="\n".join(non_sheet_lines),
@@ -1573,6 +1640,8 @@ class SheetService:
             lines.append(
                 build_hamaka_knowledge_context(query, detailed=detailed_ref)
             )
+        lines.append("")
+        lines.append(self._build_response_format_directive(query))
         return PromptBuildResult(
             prompt="\n".join(lines),
             matched_knowledge_ids=(*pinned_ids, *dynamic_ids),

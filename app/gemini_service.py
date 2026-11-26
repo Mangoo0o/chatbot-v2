@@ -298,17 +298,17 @@ def _build_local_chart_answer(
     top_summary = ", ".join(
         f"**{d['label']}** ({d['value']:,})" for d in data_points[:4]
     )
+    record_noun = "record" if len(rows) == 1 else "records"
     return (
         f"```chart\n{chart_json}\n```\n"
-        f"- **Top Breakdown ({wb_title}):** {top_summary}.\n"
-        f"- **Total Active Records:** {len(rows):,}."
+        f"{wb_title} has {len(rows):,} active {record_noun}, led by {top_summary}."
     )
 
 
 def _build_local_sheet_answer(
     prompt: str,
     role: str,
-    context_tabs: list[str] | None = None,
+    context_tabs: Sequence[str] | None = None,
     recent_history: tuple[tuple[str, str], ...] = (),
 ) -> str:
     """Synthesizes a concise, clean response from RBAC-filtered Google Sheet rows when offline (never dumping raw prompt analytics)."""
@@ -366,6 +366,7 @@ def _build_local_sheet_answer(
 
     summary_lines: list[str] = []
     matched_entries: list[str] = []
+    total_matches = 0
 
     for wb in workbooks:
         wb_title = sanitize_cell_label(wb.get("workbookTitle", "Workbook"), 64) or "Workbook"
@@ -392,33 +393,55 @@ def _build_local_sheet_answer(
             )
             if score > 0:
                 wb_matches += 1
+                total_matches += 1
                 if len(matched_entries) < 8:
                     pairs = [
                         f"**{compact_header_label(k, 28)}**: {safe_v}"
-                        for k, v in list(row.items())[:8]
+                        for k, v in row.items()
                         if (safe_v := sanitize_cell_label(v, 60))
-                    ]
+                    ][:8]
+                    detail_text = " · ".join(pairs) if pairs else "Matched row"
                     matched_entries.append(
-                        f"- **{wb_title}** (Row {idx + 1}): " + " · ".join(pairs)
+                        f"**{wb_title}** (Row {idx + 1}): {detail_text}"
                     )
         if not terms or wb_matches > 0 or len(workbooks) == 1:
             summary_lines.append(
-                f"- **{wb_title}** (`@{mention}`) — {len(rows)} active row(s), {len(headers)} column(s) (`{tabs_summary}`)"
+                f"**{wb_title}** (`@{mention}`) — {len(rows)} active row(s), "
+                f"{len(headers)} column(s) (`{tabs_summary}`)"
             )
 
+    wants_list = sheet_service.wants_expanded_format(prompt or "")
     response_parts: list[str] = []
     if matched_entries:
-        response_parts.append("**Matching Records:**")
-        response_parts.extend(matched_entries)
+        if wants_list:
+            response_parts.append("**Matching Records:**")
+            response_parts.extend(f"- {entry}" for entry in matched_entries)
+        else:
+            extra_count = max(total_matches - 1, 0)
+            extra = (
+                f" ({extra_count} additional matching record(s) available if you ask to list them)"
+                if extra_count > 0
+                else ""
+            )
+            sentence = f"{matched_entries[0]}{extra}"
+            if not sentence.endswith((".", "!", "?", "…")):
+                sentence += "."
+            response_parts.append(sentence)
     elif summary_lines:
-        response_parts.append("**Workbook Summary:**")
-        response_parts.extend(summary_lines[:5])
-        response_parts.append(
-            "\nNo exact row match found for those terms. Try specifying a name, column value, or `@Workbook` mention."
-        )
+        if wants_list:
+            response_parts.append("**Workbook Summary:**")
+            response_parts.extend(f"- {line}" for line in summary_lines[:5])
+            response_parts.append(
+                "\nNo exact row match was found for those terms."
+            )
+        else:
+            joined = "; ".join(summary_lines[:3])
+            response_parts.append(
+                f"No exact row match was found for those terms across {joined}."
+            )
     else:
         response_parts.append(
-            "No matching records found in the connected sheets. Try referencing a specific name or `@Workbook` token."
+            "No matching records were found in the connected sheets."
         )
     return "\n".join(response_parts)
 
@@ -429,7 +452,7 @@ def _resolve_stream_context(
     conversation_id: str,
     model_name: str,
     previous_interaction_id: str | None,
-    context_tabs: list[str] | None,
+    context_tabs: Sequence[str] | None,
     on_complete: OnStreamComplete | None,
 ) -> ChatStreamRequestContext:
     if isinstance(ctx_or_prompt, ChatStreamRequestContext):
@@ -440,8 +463,23 @@ def _resolve_stream_context(
         conversation_id=conversation_id,
         model_name=model_name,
         previous_interaction_id=previous_interaction_id,
-        context_tabs=context_tabs or [],
+        context_tabs=tuple(context_tabs or ()),
         on_complete=on_complete,
+    )
+
+
+def _build_repeat_question_input(ctx: ChatStreamRequestContext) -> str:
+    """Appends a non-verbatim rephrase note when the user repeats a prompt in the same thread."""
+    repeat_count = (
+        0 if ctx.verify_mode else _count_prior_same_user_prompts(ctx)
+    )
+    if repeat_count <= 0:
+        return ctx.prompt
+    return (
+        f"{ctx.prompt}\n\n"
+        f"[System note: The user has asked this question {repeat_count + 1} times in this thread. "
+        "Do NOT repeat your previous wording verbatim. Rephrase clearly in one fresh sentence "
+        "(or the requested format if they asked for a list, table, or detail) with no closing filler.]"
     )
 
 
@@ -457,17 +495,7 @@ def _stream_gemini_interaction(
         if ctx.model_name in ALLOWED_GEMINI_MODELS
         else settings.gemini_model
     )
-    repeat_count = (
-        0 if ctx.verify_mode else _count_prior_same_user_prompts(ctx)
-    )
-    effective_input = (
-        f"{ctx.prompt}\n\n"
-        f"[System note: The user has asked this question {repeat_count + 1} times in this thread. "
-        "Do NOT repeat your previous wording verbatim. Rephrase with fresh language, "
-        "present a clearer bulleted or numbered breakdown with concrete details, and ask what specific area they want to explore next.]"
-        if repeat_count > 0
-        else ctx.prompt
-    )
+    effective_input = _build_repeat_question_input(ctx)
     requested_thinking = (ctx.thinking_level or "").strip().lower()
     effective_thinking = (
         requested_thinking
@@ -551,17 +579,7 @@ def _build_generate_contents(ctx: ChatStreamRequestContext) -> list[dict[str, An
         role = "model" if sender == "assistant" else "user"
         contents.append({"role": role, "parts": [{"text": text}]})
 
-    repeat_count = (
-        0 if ctx.verify_mode else _count_prior_same_user_prompts(ctx)
-    )
-    user_text = ctx.prompt
-    if repeat_count > 0:
-        user_text = (
-            f"{ctx.prompt}\n\n"
-            f"[System note: The user has asked this question {repeat_count + 1} times in this thread. "
-            "Do NOT repeat your previous wording verbatim. Rephrase with fresh language, "
-            "present a clearer bulleted or numbered breakdown with concrete details, and ask what specific area they want to explore next.]"
-        )
+    user_text = _build_repeat_question_input(ctx)
     contents.append({"role": "user", "parts": [{"text": user_text}]})
     return contents
 
@@ -789,7 +807,7 @@ def generate_chat_sse_stream(
     conversation_id: str = "",
     model_name: str = "gemini-3.8-flash",
     previous_interaction_id: str | None = None,
-    context_tabs: list[str] | None = None,
+    context_tabs: Sequence[str] | None = None,
     on_complete: OnStreamComplete | None = None,
 ) -> Iterator[str]:
     """Yields SSE events: initial thinking status, visible text chunks only, and done event."""

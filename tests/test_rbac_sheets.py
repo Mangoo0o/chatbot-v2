@@ -343,6 +343,14 @@ def test_data_references_corpus_retrieval_and_error_handling(
     assert "17,500.00" in pricelist_prompt
     assert "NEVER start with 'Based on...'" in pricelist_prompt
     assert "NEVER add closing filler" in pricelist_prompt
+    assert "Answer in ONE clear, complete sentence" in pricelist_prompt
+
+    expanded_pricelist_prompt = service.build_system_instruction(
+        role="user",
+        query="List all 2026 Pricelist fees in a table",
+    )
+    assert "The user explicitly asked for a structured or detailed format" in expanded_pricelist_prompt
+    assert "Answer in ONE clear, complete sentence" not in expanded_pricelist_prompt
 
     # 2. CY 2026 OPCR DATRC Annex 6 detailed excerpt
     opcr_prompt = service.build_system_instruction(
@@ -1689,5 +1697,88 @@ def test_template_only_empty_cumulative_cap_digest_invalidation_and_compat_wrapp
     )
     assert "Graduated=1" in after_edit
     assert "Active=79" in after_edit
+
+
+def test_single_sentence_default_and_explicit_expanded_format_override() -> None:
+    """Verifies one-sentence default, expanded overrides, DB-name guards, and prefix cache invariance."""
+    service = SheetService()
+    workbooks = [
+        {
+            "mentionKey": "Form_4_Residential",
+            "workbookTitle": "Form 4 - Residential",
+            "tabsSummary": "Sheet1",
+            "tabNames": ["Sheet1"],
+            "rowCount": 2,
+            "headers": ["Date Rendered", "Name", "SEX", "(A) Medical"],
+            "rows": [
+                {
+                    "Date Rendered": "05/01/2025",
+                    "Name": "Ambrocio, Geryme",
+                    "SEX": "Male",
+                    "(A) Medical": "1",
+                },
+                {
+                    "Date Rendered": "05/02/2025",
+                    "Name": "Macmac, Cynthia",
+                    "SEX": "Female",
+                    "(A) Medical": "1",
+                },
+            ],
+            "sharedUrl": "https://docs.google.com/spreadsheets/d/1singleSentenceTest000001/edit",
+            "spreadsheetId": "1singleSentenceTest000001",
+            "connectionState": "Connected",
+            "accessScope": "admin",
+            "lastSyncedAt": "08:00",
+        }
+    ]
+    service.set_cached_workbooks(workbooks)
+
+    # 1. Standard sheet question enforces one-sentence response
+    concise_sheet_prompt = service.build_system_instruction(
+        role="admin",
+        query="How many patients are in @Form_4_Residential?",
+    )
+    assert "Answer in ONE clear, complete sentence" in concise_sheet_prompt
+    assert "The user explicitly asked for a structured or detailed format" not in concise_sheet_prompt
+
+    # 2. Explicit expansion overrides format while keeping static prefix byte-for-byte identical
+    expanded_sheet_prompt = service.build_system_instruction(
+        role="admin",
+        query="List all patients in @Form_4_Residential in a table",
+    )
+    assert "The user explicitly asked for a structured or detailed format" in expanded_sheet_prompt
+    assert "Answer in ONE clear, complete sentence" not in expanded_sheet_prompt
+
+    marker = "R2: 05/02/2025 | Macmac, Cynthia | Female | 1"
+    assert marker in concise_sheet_prompt and marker in expanded_sheet_prompt
+    assert concise_sheet_prompt.split(marker, 1)[0] == expanded_sheet_prompt.split(marker, 1)[0]
+
+    # 3. Chart request enables expanded format and single takeaway sentence rule
+    chart_prompt = service.build_system_instruction(
+        role="admin",
+        query="Show a bar chart of sex distribution in @Form_4_Residential",
+    )
+    assert "The user explicitly asked for a structured or detailed format" in chart_prompt
+    assert "ONE concise takeaway sentence (no bullets unless requested)" in chart_prompt
+
+    # 4. Expansion phrases trigger expanded mode; TRC DB names and duration queries do not false-positive
+    assert service.wants_expanded_format("Explain Formal Rehabilitation in 3 sentences") is True
+    assert service.wants_expanded_format("Explain Formal Rehabilitation in six sentences") is True
+    assert service.wants_expanded_format("Tell me more about HAMAKA") is True
+    assert service.wants_expanded_format("Generate a monthly report on May 2025 admissions") is True
+    assert service.wants_expanded_format("Show all patients in Male Dormitory") is True
+    assert service.wants_expanded_format("Give me a step-by-step breakdown") is True
+    assert service.wants_expanded_format("Give me a longer explanation") is True
+
+    assert service.wants_expanded_format("Who has access to PWUDs List?") is False
+    assert service.wants_expanded_format("Who has access to PWUDs  List?") is False
+    assert service.wants_expanded_format("Who has access to PWUDs Dashboard?") is False
+    assert service.wants_expanded_format("Who encodes Pharmacy Dashboard?") is False
+    assert service._is_chart_request("Who has access to PWUDs Dashboard?") is False
+    assert service._is_chart_request("Who encodes Pharmacy Dashboard?") is False
+    assert service.wants_expanded_format("Who encodes Report(ACP)?") is False
+    assert service.wants_expanded_format("What is the 2026 price list fee for DDE?") is False
+    assert service.wants_expanded_format("Which patients stayed longer than 365 days?") is False
+
 
 

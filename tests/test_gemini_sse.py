@@ -414,3 +414,79 @@ def test_sse_instant_flash_lite_stream_filters_thoughts_and_uses_history(
     text_output = "".join(e["content"] for e in parsed if e.get("type") == "text")
     assert text_output == "Instant clinical answer: 998 rows found."
     assert "SECRET_INSTANT_THOUGHT" not in text_output
+
+
+def test_local_fallback_and_repeat_prompt_respect_single_sentence_default() -> None:
+    """Verifies offline fallback, chart takeaway, and repeat note default to one sentence."""
+    workbooks = [
+        {
+            "mentionKey": "Form_4_Residential",
+            "workbookTitle": "Form 4 - Residential",
+            "tabsSummary": "Sheet1",
+            "tabNames": ["Sheet1"],
+            "rowCount": 10,
+            "headers": ["Name", "SEX", "Location"],
+            "rows": [
+                {"Name": "Ambrocio, Geryme Sr.", "SEX": "Male", "Location": "Male Dormitory"},
+                *[
+                    {"Name": f"Patient_{i}", "SEX": "Male", "Location": "Male Dormitory"}
+                    for i in range(2, 11)
+                ],
+            ],
+            "sharedUrl": "https://docs.google.com/spreadsheets/d/1localFallbackTest00001/edit",
+            "spreadsheetId": "1localFallbackTest00001",
+            "connectionState": "Connected",
+            "accessScope": "admin",
+            "lastSyncedAt": "08:00",
+        }
+    ]
+    sheet_service.set_cached_workbooks(workbooks)
+
+    concise = gemini_service._build_local_sheet_answer(
+        prompt="Who is in Male Dormitory in @Form_4_Residential?",
+        role="admin",
+    )
+    assert "**Matching Records:**" not in concise
+    assert "\n" not in concise
+    assert not concise.endswith("..")
+    assert "9 additional matching record(s)" in concise
+
+    expanded = gemini_service._build_local_sheet_answer(
+        prompt="List all patients in Male Dormitory in @Form_4_Residential",
+        role="admin",
+    )
+    assert "**Matching Records:**" in expanded
+    assert "Ambrocio, Geryme Sr." in expanded
+    assert "Patient_2" in expanded
+
+    expanded_no_match = gemini_service._build_local_sheet_answer(
+        prompt="List all patients named NonexistentPerson in @Form_4_Residential",
+        role="admin",
+    )
+    assert "**Workbook Summary:**" in expanded_no_match
+    assert "No exact row match was found for those terms." in expanded_no_match
+
+    chart_ans = gemini_service._build_local_chart_answer(
+        workbooks=workbooks,
+        prompt="Make a bar chart of sex",
+        history_text="",
+    )
+    assert "```chart" in chart_ans
+    after_fence = chart_ans.split("```")[-1].strip()
+    assert "\n" not in after_fence
+    assert not after_fence.startswith("-")
+
+    repeat_ctx = gemini_service.ChatStreamRequestContext(
+        prompt="How much is Formal Rehabilitation?",
+        role="user",
+        conversation_id="conv-repeat",
+        recent_history=(
+            ("user", "How much is Formal Rehabilitation?"),
+            ("assistant", "Formal Rehabilitation costs ₱17,500.00 per month."),
+        ),
+    )
+    contents = gemini_service._build_generate_contents(repeat_ctx)
+    last_text = contents[-1]["parts"][0]["text"]
+    assert "one fresh sentence" in last_text
+    assert "bulleted or numbered breakdown" not in last_text
+
