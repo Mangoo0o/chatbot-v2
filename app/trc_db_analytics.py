@@ -543,7 +543,9 @@ def build_social_classification_lines(
                 blank_people.append(disp)
         lines.append(
             f"    - MAIFIP Eligibility Rule: A client is eligible/charged to MAIFIP ONLY when '{flag_lbl}' = Yes. "
-            f"NEVER infer 'Yes' from Social Classification (even Indigent 100%) or from automated MAIFIP formula columns when '{flag_lbl}' is 'No' or Blank."
+            f"NEVER infer 'Yes' from Social Classification (even Indigent 100%) or from automated MAIFIP formula columns when '{flag_lbl}' is 'No' or Blank. "
+            f"When the user asks to list or check clients eligible for MAIFIP, output ONLY the clients with '{flag_lbl}' = Yes and OMIT 'No'/Blank clients "
+            f"(include 'No'/Blank clients ONLY if the user explicitly asks for ineligible/not-eligible clients or a full status breakdown)."
         )
         if yes_people:
             yes_sorted = sorted(yes_people)

@@ -886,6 +886,7 @@ def test_cross_workbook_maifip_eligibility_preserves_column_j_no_and_bridges_ent
     assert "No=3" in admin_prompt
     # 2. Deterministic per-client MAIFIP roster accurately puts Shoyo & Shimih under 'No', never under 'Yes'
     assert "MAIFIP Eligibility Rule:" in admin_prompt
+    assert "output ONLY the clients with 'Charge to MAIFIP?' = Yes and OMIT 'No'/Blank clients" in admin_prompt
     no_line = next(
         ln for ln in admin_prompt.splitlines() if "Clients with 'Charge to MAIFIP?' = No" in ln
     )
