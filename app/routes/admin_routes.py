@@ -140,8 +140,13 @@ def _serialize_sheet_link(link: SheetLink) -> dict[str, Any]:
 
 
 def sync_memory_cache_from_db(db: Session) -> list[dict[str, Any]]:
-    """Loads all persisted SheetLink rows from the DB into the in-memory RBAC cache."""
-    links = db.query(SheetLink).order_by(SheetLink.created_at.asc()).all()
+    """Loads fresh persisted SheetLink rows (bypassing stale ORM identity-map state) into the in-memory RBAC cache."""
+    links = (
+        db.query(SheetLink)
+        .populate_existing()
+        .order_by(SheetLink.created_at.asc())
+        .all()
+    )
     serialized = [_serialize_sheet_link(link) for link in links]
     sheet_service.set_cached_workbooks(serialized)
     return serialized
@@ -354,36 +359,47 @@ def refresh_sheet_links_from_google(
                 lid, fetched_data, err_name = fut.result()
                 results_by_id[lid] = (fetched_data, err_name)
 
-    for link in links_to_sync:
-        fetched, err_name = results_by_id.get(link.id, (None, "UnknownError"))
-        if fetched is not None:
-            resolved_title = (
-                str(fetched.get("workbookTitle") or "").strip()
-                or link.workbook_title
-            )
-            link.workbook_title = resolved_title
-            if is_placeholder_workbook_title(
-                link.mention_key, link.spreadsheet_id
-            ):
-                link.mention_key = sanitize_mention_key(resolved_title)
-            link.tabs_summary = fetched["tabsSummary"]
-            link.tabs_json = json.dumps(fetched["tabNames"])
-            link.row_count = fetched["rowCount"]
-            link.headers_json = json.dumps(fetched["headers"])
-            link.rows_json = json.dumps(fetched["rows"])
-            link.connection_state = "Connected"
-            link.last_synced_at = fetched["lastSyncedAt"]
-        else:
-            logger.warning(
-                "Live sync failed for sheet %s (%s): %s",
-                link.workbook_title,
-                link.spreadsheet_id,
-                err_name,
-            )
-            link.connection_state = "Attention"
+    with sheet_service._refresh_lock:
+        fresh_links = (
+            db.query(SheetLink)
+            .populate_existing()
+            .filter(SheetLink.id.in_(list(results_by_id.keys())))
+            .all()
+        )
+        any_succeeded = False
+        for link in fresh_links:
+            fetched, err_name = results_by_id.get(link.id, (None, "UnknownError"))
+            if fetched is not None:
+                any_succeeded = True
+                resolved_title = (
+                    str(fetched.get("workbookTitle") or "").strip()
+                    or link.workbook_title
+                )
+                link.workbook_title = resolved_title
+                if is_placeholder_workbook_title(
+                    link.mention_key, link.spreadsheet_id
+                ):
+                    link.mention_key = sanitize_mention_key(resolved_title)
+                link.tabs_summary = fetched["tabsSummary"]
+                link.tabs_json = json.dumps(fetched["tabNames"])
+                link.row_count = fetched["rowCount"]
+                link.headers_json = json.dumps(fetched["headers"])
+                link.rows_json = json.dumps(fetched["rows"])
+                link.connection_state = "Connected"
+                link.last_synced_at = fetched["lastSyncedAt"]
+            else:
+                logger.warning(
+                    "Live sync failed for sheet %s (%s): %s",
+                    link.workbook_title,
+                    link.spreadsheet_id,
+                    err_name,
+                )
+                link.connection_state = "Attention"
 
-    db.commit()
-    return sync_memory_cache_from_db(db)
+        db.commit()
+        if any_succeeded or not sheet_service.get_cached_workbook_count():
+            return sync_memory_cache_from_db(db)
+        return sheet_service.get_cached_workbooks()
 
 
 @router.post("/sheets/sync", response_model=SheetLinksResponse)

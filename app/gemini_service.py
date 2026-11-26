@@ -18,6 +18,7 @@ from google.genai import types
 from app.config import settings
 from app.ml_types import sanitize_cell_label
 from app.numeric_verifier import verify_numeric_grounding
+from app.query_router import is_simple_fast_thinking_query
 from app.sheet_analytics import (
     WorkbookSchema,
     compact_header_label,
@@ -560,6 +561,36 @@ def _build_interaction_input(
     ]
 
 
+def _resolve_effective_thinking_level(
+    ctx: ChatStreamRequestContext,
+    effective_model: str,
+    *,
+    fast_api: bool = False,
+) -> str:
+    """Selects adaptive thinking budget: honors explicit user medium/high requests, caps default simple lookups to low/MINIMAL."""
+    if ctx.verify_mode:
+        return "HIGH" if fast_api else "high"
+
+    requested_thinking = (ctx.thinking_level or "").strip().lower()
+    if requested_thinking in {"medium", "high"}:
+        return requested_thinking.upper() if fast_api else requested_thinking
+
+    if is_simple_fast_thinking_query(
+        ctx.prompt,
+        verify_mode=ctx.verify_mode,
+        implicit_flagged=ctx.implicit_feedback_flagged,
+    ):
+        return "MINIMAL" if fast_api else "low"
+
+    if requested_thinking in ALLOWED_THINKING_LEVELS:
+        return requested_thinking.upper() if fast_api else requested_thinking
+    if fast_api:
+        return "MINIMAL"
+    if effective_model == "gemini-4-hydrogen":
+        return "low"
+    return settings.gemini_thinking_level or "medium"
+
+
 def _stream_gemini_interaction(
     client: genai.Client,
     ctx: ChatStreamRequestContext,
@@ -574,15 +605,8 @@ def _stream_gemini_interaction(
     )
     use_prev_id = bool(include_previous_id and ctx.previous_interaction_id)
     effective_input = _build_interaction_input(ctx, use_previous_id=use_prev_id)
-    requested_thinking = (ctx.thinking_level or "").strip().lower()
-    effective_thinking = (
-        requested_thinking
-        if requested_thinking in ALLOWED_THINKING_LEVELS
-        else (
-            "low"
-            if effective_model == "gemini-4-hydrogen"
-            else (settings.gemini_thinking_level or "medium")
-        )
+    effective_thinking = _resolve_effective_thinking_level(
+        ctx, effective_model, fast_api=False
     )
     create_kwargs: dict[str, Any] = {
         "model": effective_model,
@@ -671,14 +695,14 @@ def _extract_visible_chunk_text(chunk: Any) -> str:
         content = getattr(candidate, "content", None)
         parts = getattr(content, "parts", None) or []
         for part in parts:
-            if getattr(part, "thought", False):
+            if _is_thought_part(part):
                 continue
             part_text = getattr(part, "text", None)
             if isinstance(part_text, str) and part_text:
                 parts_out.append(part_text)
     if candidates:
         return "".join(parts_out)
-    if getattr(chunk, "thought", False):
+    if _is_thought_part(chunk):
         return ""
     fallback = getattr(chunk, "text", None)
     return fallback if isinstance(fallback, str) else ""
@@ -691,11 +715,8 @@ def _stream_fast_generate_content(
     model_name: str = FALLBACK_OVERLOAD_MODEL,
 ) -> Iterator[tuple[str | None, str | None]]:
     """Streams ultra-low-latency visible tokens via models.generate_content_stream."""
-    requested_thinking = (ctx.thinking_level or "").strip().lower()
-    fast_thinking = (
-        requested_thinking.upper()
-        if requested_thinking in ALLOWED_THINKING_LEVELS
-        else "MINIMAL"
+    fast_thinking = _resolve_effective_thinking_level(
+        ctx, model_name, fast_api=True
     )
     config = types.GenerateContentConfig(
         system_instruction=system_instruction,
@@ -799,7 +820,6 @@ def _run_gemini_with_failover(
     if FALLBACK_OVERLOAD_MODEL not in candidates:
         candidates.insert(0, FALLBACK_OVERLOAD_MODEL)
 
-    is_chart_req = sheet_service.is_chart_request(resolved.prompt)
     last_exc: Exception | None = None
     for idx, candidate_model in enumerate(candidates):
         is_primary = candidate_model == primary_model
@@ -826,37 +846,42 @@ def _run_gemini_with_failover(
                     include_previous_id=is_primary,
                 )
             )
-            if is_chart_req:
-                # Buffer chart responses so a mid-JSON 503 ServerError cleanly fails over to the next model instead of emitting broken JSON
-                buffered_events: list[tuple[str | None, str | None]] = list(stream_iter)
-                for visible_text, maybe_id in buffered_events:
-                    if visible_text:
+            fence_buffer: list[str] = []
+            pending_ticks = ""
+            in_open_fence = False
+            for visible_text, maybe_id in stream_iter:
+                if maybe_id:
+                    yield None, maybe_id
+                if not visible_text:
+                    continue
+                chunk_text = pending_ticks + visible_text
+                pending_ticks = ""
+                if not in_open_fence and "```" not in chunk_text:
+                    # Hold trailing 1-2 backticks across chunks so a split opening ``` fence is still buffered atomically
+                    if chunk_text.endswith("``"):
+                        pending_ticks = "``"
+                        chunk_text = chunk_text[:-2]
+                    elif chunk_text.endswith("`"):
+                        pending_ticks = "`"
+                        chunk_text = chunk_text[:-1]
+                    if chunk_text:
                         emitted_any = True
-                    yield visible_text, maybe_id
-            else:
-                fence_buffer: list[str] = []
+                        yield chunk_text, None
+                    continue
+
+                fence_buffer.append(chunk_text)
+                joined_fence = "".join(fence_buffer)
+                if joined_fence.count("```") % 2 == 1:
+                    in_open_fence = True
+                    continue
                 in_open_fence = False
-                for visible_text, maybe_id in stream_iter:
-                    if maybe_id:
-                        yield None, maybe_id
-                    if not visible_text:
-                        continue
-                    if in_open_fence or "```" in visible_text:
-                        fence_buffer.append(visible_text)
-                        joined_fence = "".join(fence_buffer)
-                        if joined_fence.count("```") % 2 == 1:
-                            in_open_fence = True
-                            continue
-                        in_open_fence = False
-                        fence_buffer.clear()
-                        emitted_any = True
-                        yield joined_fence, None
-                    else:
-                        emitted_any = True
-                        yield visible_text, None
-                if fence_buffer:
-                    emitted_any = True
-                    yield "".join(fence_buffer), None
+                fence_buffer.clear()
+                emitted_any = True
+                yield joined_fence, None
+            tail = "".join(fence_buffer) + pending_ticks
+            if tail:
+                emitted_any = True
+                yield tail, None
             return
         except Exception as exc:
             last_exc = exc

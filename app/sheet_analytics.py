@@ -30,6 +30,7 @@ from app.ml_pipeline_stats import (
 )
 from app.ml_stats_math import wilson_score_ci
 from app.ml_types import SheetAnalyticsAdapters, sanitize_cell_label
+from app.query_router import SheetQueryIntent, normalize_column_stem
 from app.trc_db_analytics import build_subcart_cc_lines
 from app.trc_terminologies import (
     SUBCART_SQD_TERMINOLOGIES,
@@ -644,6 +645,25 @@ def match_institutional_database(
     return best_spec if best_score >= 4 else None
 
 
+def _build_compact_institutional_db_header(
+    wb: dict[str, Any],
+    schema: WorkbookSchema,
+) -> list[str]:
+    """Formats a 2-line Official Institutional DB badge for lean static prompt prefixes."""
+    spec = match_institutional_database(
+        workbook_title=str(wb.get("workbookTitle", "")),
+        mention_key=str(wb.get("mentionKey", "")),
+        headers=schema.headers,
+        tab_names=wb.get("tabNames", ()),
+    )
+    if spec is None:
+        return []
+    return [
+        f"  - Official Directory Match: Database #{spec.db_number} — {spec.canonical_name} ({spec.pipeline_stage})",
+        f"  - Official Entity Terminology: {spec.entity_terminology}",
+    ]
+
+
 def _build_institutional_database_match_lines(
     wb: dict[str, Any],
     schema: WorkbookSchema,
@@ -689,6 +709,29 @@ def compact_header_label(raw_header: str, max_len: int = 42) -> str:
     if len(cleaned) <= max_len:
         return cleaned or "Col"
     return f"{cleaned[: max_len - 1].rstrip()}…"
+
+
+_FORMULA_DATE_PART_HELPERS = frozenset(
+    {"day", "month", "year", "date rendered month"}
+)
+
+
+def _is_formula_helper_column(col: str) -> bool:
+    """Returns True only for duplicate formula echo cols '(Helper_N)' or date-part helpers, preserving Name/Remarks/Time of Duty/_Program_Block."""
+    low = _WHITESPACE_RE.sub(" ", (col or "").strip()).lower()
+    if "(helper_" in low or low in _FORMULA_DATE_PART_HELPERS:
+        return True
+    short_low = compact_header_label(col, 48).lower()
+    return short_low in _FORMULA_DATE_PART_HELPERS
+
+
+def _col_matches_query_terms(col: str, query_term_set: set[str]) -> bool:
+    """Matches column header tokens (including light singular/plural stems) against intent query terms."""
+    col_toks = [t for t in _NON_ALNUM_RE.split(col.lower()) if len(t) >= 3]
+    for tok in col_toks:
+        if tok in query_term_set or normalize_column_stem(tok) in query_term_set:
+            return True
+    return False
 
 
 def _is_non_service_helper_column(col: str) -> bool:
@@ -1527,6 +1570,9 @@ def _build_query_value_filter_lines(
     query: str,
     time_filter: TimeFilter | None = None,
     db_spec: InstitutionalDatabaseSpec | None = None,
+    *,
+    chat_mode: bool = False,
+    intent: SheetQueryIntent | None = None,
 ) -> list[str]:
     """Detects exact cell values, partial phrases, and multi-column AND intersections from the user's query."""
     cleaned_q = _MENTION_RE.sub("", (query or "")).strip().lower()
@@ -1551,6 +1597,8 @@ def _build_query_value_filter_lines(
 
     for col in schema.headers:
         if col == "_Tab" or col == schema.sex_col or col in schema.date_cols:
+            continue
+        if chat_mode and _is_formula_helper_column(col):
             continue
         val_buckets: dict[str, list[dict[str, str]]] = defaultdict(list)
         display_val: dict[str, str] = {}
@@ -1601,7 +1649,14 @@ def _build_query_value_filter_lines(
         out.append(
             f"    * Filter `{short_col} {pred_label}`: {len(subset)} matching rows (out of {len(rows)})"
         )
-        out.extend(_profile_all_columns(subset, schema, db_spec=db_spec))
+        if chat_mode:
+            out.extend(
+                _build_compact_subset_profile(
+                    subset, schema, db_spec=db_spec, intent=intent
+                )
+            )
+        else:
+            out.extend(_profile_all_columns(subset, schema, db_spec=db_spec))
 
     distinct_col_filters: list[tuple[str, str, list[dict[str, str]]]] = []
     used_cols: set[str] = set()
@@ -1645,7 +1700,14 @@ def _build_query_value_filter_lines(
             f"\n    * Compound AND Filter (`{compound_desc}`): {len(compound_rows)} matching rows (out of {len(rows)})"
         )
         if compound_rows:
-            out.extend(_profile_all_columns(compound_rows, schema, db_spec=db_spec))
+            if chat_mode:
+                out.extend(
+                    _build_compact_subset_profile(
+                        compound_rows, schema, db_spec=db_spec, intent=intent
+                    )
+                )
+            else:
+                out.extend(_profile_all_columns(compound_rows, schema, db_spec=db_spec))
 
     return out
 
@@ -1668,6 +1730,8 @@ def _format_period_deltas(counts: Counter[str]) -> str:
 def _profile_date_rollups(
     rows: list[dict[str, str]],
     primary_date: str | None,
+    *,
+    include_forecast: bool = True,
 ) -> list[str]:
     if not primary_date:
         return []
@@ -1712,8 +1776,26 @@ def _profile_date_rollups(
             + ", ".join(f"{ym}={c}" for ym, c in sorted(ym_counts.items()))
             + (f" | MoM Delta: {m_deltas}" if m_deltas else "")
         )
-    lines.extend(build_time_series_forecast_lines(ym_counts, quarter_counts))
+    if include_forecast:
+        lines.extend(build_time_series_forecast_lines(ym_counts, quarter_counts))
     return lines
+
+
+def _build_forecast_only_lines(
+    rows: list[dict[str, str]],
+    primary_date: str | None,
+) -> list[str]:
+    """Computes Holt-Winters time-series forecast lines on demand without repeating full date rollups."""
+    if not primary_date:
+        return []
+    quarter_counts: Counter[str] = Counter()
+    ym_counts: Counter[str] = Counter()
+    for r in rows:
+        yr, mo = parse_year_month(str(r.get(primary_date, "")))
+        if yr and mo:
+            quarter_counts[f"{yr}-Q{_month_to_quarter(mo)}"] += 1
+            ym_counts[f"{yr}-{mo:02d}"] += 1
+    return build_time_series_forecast_lines(ym_counts, quarter_counts)
 
 
 def _profile_admission_cohorts(
@@ -1774,6 +1856,8 @@ def _profile_admission_cohorts(
 def _profile_client_attendance(
     rows: list[dict[str, str]],
     schema: WorkbookSchema,
+    *,
+    include_fuzzy: bool = True,
 ) -> tuple[int, list[str]]:
     primary_name = schema.primary_name
     has_split = resolve_split_name_columns(schema.headers) is not None
@@ -1834,16 +1918,17 @@ def _profile_client_attendance(
         f"  Unique Clients in '{short_n}': {total_unique} unique clients across {total_named} rows",
         "  Client Attendance / Record Counts: " + ", ".join(readout_parts),
     ]
-    fuzzy_dups = find_fuzzy_duplicate_clients(
-        {k: fp.display_name for k, fp in footprints.items()}
-    )
-    if fuzzy_dups:
-        dup_str = "; ".join(
-            f"'{a}' <-> '{b}' ({sim * 100:.0f}%)" for a, b, sim in fuzzy_dups
+    if include_fuzzy:
+        fuzzy_dups = find_fuzzy_duplicate_clients(
+            {k: fp.display_name for k, fp in footprints.items()}
         )
-        out_lines.append(
-            f"  Fuzzy Name Resolution Alerts ({len(fuzzy_dups)} probable spelling variant(s)): {dup_str}"
-        )
+        if fuzzy_dups:
+            dup_str = "; ".join(
+                f"'{a}' <-> '{b}' ({sim * 100:.0f}%)" for a, b, sim in fuzzy_dups
+            )
+            out_lines.append(
+                f"  Fuzzy Name Resolution Alerts ({len(fuzzy_dups)} probable spelling variant(s)): {dup_str}"
+            )
     return total_unique, out_lines
 
 
@@ -2100,6 +2185,221 @@ def _get_ml_adapters() -> SheetAnalyticsAdapters:
         match_db=match_institutional_database,
         cat_hints=_CAT_COL_HINTS,
     )
+
+
+def _build_compact_subset_profile(
+    rows: list[dict[str, str]],
+    schema: WorkbookSchema,
+    *,
+    db_spec: InstitutionalDatabaseSpec | None = None,
+    intent: SheetQueryIntent | None = None,
+) -> list[str]:
+    """Produces a compact, high-signal profile for query-filtered subsets without re-running heavy ML engines."""
+    if not rows:
+        return []
+    lines: list[str] = []
+    lines.extend(_profile_date_rollups(rows, schema.primary_date, include_forecast=False))
+    has_person_name = bool(
+        schema.primary_name or resolve_split_name_columns(schema.headers) is not None
+    )
+    total_unique = 0
+    if has_person_name:
+        uniq = _collect_scope_clients(rows, schema.primary_name, schema.headers)
+        total_unique = len(uniq)
+        if uniq:
+            sample = ", ".join(list(uniq.values())[:10])
+            suffix = f" (e.g., {sample})" if len(uniq) <= 10 else ""
+            lines.append(
+                f"  Unique Clients: {total_unique} unique clients across {len(rows)} matching rows{suffix}"
+            )
+    if schema.sex_col:
+        sex_counts = Counter(
+            _normalize_sex(str(r.get(schema.sex_col, ""))) for r in rows
+        )
+        lines.append(
+            "  Total Rows by Sex: "
+            + ", ".join(
+                f"{k}={v} ({v / len(rows) * 100:.1f}%)"
+                for k, v in sorted(sex_counts.items())
+            )
+        )
+    if intent and intent.wants_db_specific and db_spec is not None:
+        lines.extend(
+            build_db_specific_analytics_lines(
+                db_spec.db_number,
+                rows,
+                schema.headers,
+                (schema.primary_name, schema.primary_date, schema.sex_col),
+                _get_ml_adapters(),
+            )
+        )
+    if intent and intent.query_terms:
+        q_set = set(intent.query_terms)
+        for col in schema.headers:
+            if col in {"_Tab", schema.sex_col} or col in schema.date_cols or _is_formula_helper_column(col):
+                continue
+            if _col_matches_query_terms(col, q_set):
+                col_line, is_empty = _profile_single_column(
+                    col, rows, schema, total_unique
+                )
+                if not is_empty and col_line:
+                    lines.append(col_line)
+    return lines
+
+
+def _profile_columns_for_intent(
+    wb: dict[str, Any],
+    rows: list[dict[str, str]],
+    schema: WorkbookSchema,
+    *,
+    db_spec: InstitutionalDatabaseSpec | None,
+    intent: SheetQueryIntent,
+    scope_label: str,
+    is_time_slice: bool = False,
+) -> list[str]:
+    """Selectively computes only the analytics modules and columns requested by `intent`."""
+    if not rows:
+        return []
+    adapters = _get_ml_adapters()
+    core_cols = (schema.primary_name, schema.primary_date, schema.admitted_col)
+    is_tiny_wb = len(rows) <= 10 and not is_time_slice
+    lines: list[str] = []
+
+    if not is_time_slice and (intent.wants_terminology or intent.wants_full_summary):
+        lines.extend(_build_institutional_database_match_lines(wb, schema))
+
+    if is_time_slice:
+        lines.extend(
+            _profile_date_rollups(
+                rows, schema.primary_date, include_forecast=intent.wants_forecast
+            )
+        )
+    elif intent.wants_forecast:
+        lines.extend(_build_forecast_only_lines(rows, schema.primary_date))
+
+    if intent.wants_db_specific or intent.wants_full_summary:
+        lines.extend(
+            build_db_specific_analytics_lines(
+                db_spec.db_number if db_spec else None,
+                rows,
+                schema.headers,
+                (schema.primary_name, schema.primary_date, schema.sex_col),
+                adapters,
+            )
+        )
+        lines.extend(_profile_csm_sqd_ratings(rows, schema))
+        if db_spec is None or db_spec.db_number != 2:
+            lines.extend(build_subcart_cc_lines(rows, schema.headers, adapters))
+
+    if intent.wants_dossiers or intent.wants_full_summary or is_tiny_wb:
+        lines.extend(_profile_admission_cohorts(rows, schema))
+
+    if intent.wants_forecast:
+        lines.extend(
+            build_graduation_and_bed_forecast_lines(
+                rows, schema.headers, core_cols, adapters
+            )
+        )
+        lines.extend(
+            build_pharmacy_inventory_forecast_lines(
+                rows, schema.headers, schema.primary_date, adapters
+            )
+        )
+
+    total_unique_clients = 0
+    if intent.wants_dossiers or intent.wants_full_summary or intent.wants_anomalies or is_time_slice:
+        total_unique_clients, client_lines = _profile_client_attendance(
+            rows,
+            schema,
+            include_fuzzy=(intent.wants_anomalies or intent.wants_cross_wb),
+        )
+        lines.extend(client_lines)
+    elif schema.primary_name or resolve_split_name_columns(schema.headers) is not None:
+        total_unique_clients = len(
+            _collect_scope_clients(rows, schema.primary_name, schema.headers)
+        )
+
+    if intent.wants_risk and not is_time_slice:
+        lines.extend(
+            build_disengagement_risk_lines(
+                rows,
+                schema.headers,
+                (schema.primary_name, schema.primary_date),
+                adapters,
+                db_number=db_spec.db_number if db_spec else None,
+            )
+        )
+
+    if not is_time_slice and (intent.wants_dossiers or intent.wants_full_summary):
+        lines.extend(_build_client_dossiers(rows, schema))
+
+    if not is_time_slice and (intent.wants_rankings or intent.wants_full_summary):
+        lines.extend(_build_executive_rankings(rows, schema))
+
+    if not is_time_slice and (
+        intent.wants_anomalies
+        or (db_spec is not None and db_spec.db_number == 2 and intent.wants_full_summary)
+    ):
+        lines.extend(
+            build_anomaly_and_kmg_audit_lines(rows, schema.headers, core_cols, adapters)
+        )
+
+    if intent.wants_correlations and not is_time_slice:
+        lines.extend(
+            build_multivariate_driver_and_cooccurrence_lines(
+                rows,
+                schema.headers,
+                (schema.sex_col, schema.primary_name, schema.date_cols),
+                adapters,
+            )
+        )
+
+    # Column profiling: full non-helper columns on explicit summary or micro-tables; query-pruned otherwise
+    if intent.wants_full_summary or is_tiny_wb:
+        cols_to_profile = [
+            col
+            for col in schema.headers
+            if col != "_Tab"
+            and (is_tiny_wb or not _is_formula_helper_column(col))
+        ]
+    elif intent.query_terms:
+        q_set = set(intent.query_terms)
+        cols_to_profile = [
+            col
+            for col in schema.headers
+            if col not in {"_Tab", schema.sex_col}
+            and col not in schema.date_cols
+            and not _is_formula_helper_column(col)
+            and _col_matches_query_terms(col, q_set)
+        ]
+    else:
+        cols_to_profile = []
+
+    empty_cols: list[str] = []
+    for col in cols_to_profile:
+        col_line, is_empty = _profile_single_column(
+            col, rows, schema, total_unique_clients
+        )
+        if is_empty and col_line:
+            empty_cols.append(col_line)
+        elif col_line:
+            lines.append(col_line)
+
+    if empty_cols and intent.wants_full_summary:
+        lines.append(
+            f"  Unfilled / Blank Columns ({len(empty_cols)}): "
+            + ", ".join(empty_cols[:15])
+        )
+
+    if schema.sex_col and (
+        intent.wants_sex_crosstab
+        or intent.wants_full_summary
+        or is_tiny_wb
+        or is_time_slice
+    ):
+        lines.extend(_build_sex_crosstab_lines(rows, schema, scope_label=scope_label))
+
+    return lines
 
 
 def _profile_all_columns(
@@ -2430,16 +2730,129 @@ def build_chart_candidates_context(
     return out
 
 
+_CHAT_STATIC_PROFILE_CACHE: dict[tuple[Any, ...], tuple[str, ...]] = {}
+
+
 def _compute_rows_content_digest(
     rows: list[dict[str, str]],
     headers: tuple[str, ...],
 ) -> int:
-    """Computes a full-table content digest across all active rows so any cell edit invalidates the memoized profile."""
+    """Computes a full-table content digest across all active rows so any cell edit invalidates memoized profiles."""
     acc = len(rows)
     for idx, r in enumerate(rows):
         row_sig = tuple(str(r.get(h, "")) for h in headers)
         acc = hash((acc, idx, row_sig))
     return acc
+
+
+def compute_rows_content_digest(
+    rows: list[dict[str, str]],
+    headers: tuple[str, ...],
+) -> int:
+    """Public helper for precomputing a workbook's full content digest once per sync."""
+    return _compute_rows_content_digest(rows, headers)
+
+
+def _get_cached_chat_static_workbook_lines(
+    wb: dict[str, Any],
+    rows: list[dict[str, str]],
+    schema: WorkbookSchema,
+    role: str = "",
+    *,
+    content_digest: int | None = None,
+) -> tuple[str, ...]:
+    """Memoizes the ultra-lean query-independent workbook digest for Gemini implicit prefix caching."""
+    norm_role = (role or "").strip().lower()
+    digest = (
+        content_digest
+        if type(content_digest) is int
+        else _compute_rows_content_digest(rows, schema.headers)
+    )
+    cache_key = (
+        norm_role,
+        wb.get("spreadsheetId", ""),
+        wb.get("workbookTitle", ""),
+        wb.get("mentionKey", ""),
+        wb.get("lastSyncedAt", ""),
+        wb.get("accessScope", ""),
+        tuple(wb.get("tabNames") or ()),
+        len(rows),
+        schema.headers,
+        digest,
+    )
+    with _BASE_WORKBOOK_PROFILE_LOCK:
+        cached = _CHAT_STATIC_PROFILE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    lines: list[str] = []
+    tab_rows: dict[str, list[dict[str, str]]] = defaultdict(list)
+    for r in rows:
+        tab_rows[sanitize_prompt_label(r.get("_Tab", ""), 48) or "Primary Tab"].append(r)
+    if len(tab_rows) > 1:
+        has_person_name = bool(
+            schema.primary_name or resolve_split_name_columns(schema.headers) is not None
+        )
+        tab_summaries = [
+            f"{t_name}: {len(t_list)} rows"
+            + (
+                f" ({len(_collect_scope_clients(t_list, schema.primary_name, schema.headers))} unique clients)"
+                if has_person_name
+                else ""
+            )
+            for t_name, t_list in tab_rows.items()
+        ]
+        lines.append("  Per-Tab Breakdown: " + " | ".join(tab_summaries))
+
+    lines.extend(
+        _profile_date_rollups(rows, schema.primary_date, include_forecast=False)
+    )
+    has_person_name = bool(
+        schema.primary_name or resolve_split_name_columns(schema.headers) is not None
+    )
+    if has_person_name:
+        uniq = _collect_scope_clients(rows, schema.primary_name, schema.headers)
+        if uniq:
+            short_n = compact_header_label(schema.primary_name or "Full Name", 32)
+            lines.append(
+                f"  Unique Clients in '{short_n}': {len(uniq)} unique clients across {len(rows)} rows"
+            )
+
+    if schema.sex_col:
+        groups: dict[str, list[dict[str, str]]] = defaultdict(list)
+        for r in rows:
+            groups[_normalize_sex(str(r.get(schema.sex_col, "")))].append(r)
+        order = [g for g in ("Male", "Female") if g in groups] + [
+            g for g in sorted(groups) if g not in ("Male", "Female")
+        ]
+        lines.append(
+            "  Total Rows by Sex: "
+            + ", ".join(
+                f"{g}={len(groups[g])} ({len(groups[g]) / len(rows) * 100:.1f}%)"
+                for g in order
+            )
+        )
+        if has_person_name:
+            uniq_by_sex = [
+                f"{g}={len({_normalize_client_name(nm) for r in groups[g] if is_non_empty_entry(nm := schema.extract_person_name(r))})}"
+                for g in order
+            ]
+            lines.append("  Unique Clients by Sex: " + ", ".join(uniq_by_sex))
+
+    clean_cols = [
+        compact_header_label(h, 32)
+        for h in schema.headers
+        if h != "_Tab" and "(helper_" not in h.lower()
+    ]
+    if clean_cols:
+        lines.append(f"  Schema Columns ({len(clean_cols)}): " + ", ".join(clean_cols[:24]))
+
+    result = tuple(lines)
+    with _BASE_WORKBOOK_PROFILE_LOCK:
+        if len(_CHAT_STATIC_PROFILE_CACHE) >= 64:
+            _CHAT_STATIC_PROFILE_CACHE.clear()
+        _CHAT_STATIC_PROFILE_CACHE[cache_key] = result
+    return result
 
 
 def _get_cached_base_workbook_lines(
@@ -2566,6 +2979,7 @@ class PreparedWorkbook:
     active_rows: list[dict[str, str]]
     excluded_summary_count: int
     excluded_template_count: int
+    content_digest: int | None = None
 
 
 def partition_active_workbook_rows(
@@ -2630,6 +3044,7 @@ def build_static_workbook_analytics_prefix(
     *,
     role: str = "",
     prepared: Sequence[PreparedWorkbook] | None = None,
+    chat_mode: bool = False,
 ) -> list[str]:
     """Builds the query-independent Python analytics prefix for Gemini implicit caching."""
     if not safe_workbooks:
@@ -2644,16 +3059,14 @@ def build_static_workbook_analytics_prefix(
     lines: list[str] = [
         "\n[DETERMINISTIC PYTHON FULL-SHEET ANALYTICS (COMPUTED ACROSS 100% OF PERMITTED ROWS & COLUMNS)]:",
         (
-            "CRITICAL RULE: Python has already scanned 100% of rows and 100% of columns below. "
+            "CRITICAL RULE: Python has already scanned 100% of permitted rows and columns. "
             "ALWAYS use these exact Python-computed numbers (and any [QUERY-FILTERED PYTHON ANALYTICS] below) "
-            "for any count, total, percentage, median, period delta, unique client list, client dossier, "
-            "executive ranking, missing-service client gap (clients_with_0_entries), duration/dorm stay, "
-            "date span, admission cohort, provincial breakdown by sex, service table, "
-            "year/quarter/month/date filter, age bracket, or chart. "
-            "NEVER count or sum manually from the row table."
+            "for counts, totals, percentages, medians, deltas, rankings, stay durations, cohorts, "
+            "filters, or charts. NEVER count or sum manually from the row table."
         ),
     ]
-    lines.extend(_build_cross_workbook_client_summary(safe_workbooks, role=role))
+    if not chat_mode:
+        lines.extend(_build_cross_workbook_client_summary(safe_workbooks, role=role))
 
     for item in items:
         wb = item.workbook
@@ -2667,6 +3080,21 @@ def build_static_workbook_analytics_prefix(
             f"{len(item.active_rows)} Active Data Rows{exclusion_suffix}, "
             f"{len(item.schema.headers)} Columns ==="
         )
+        if chat_mode:
+            lines.extend(_build_compact_institutional_db_header(wb, item.schema))
+            if not item.active_rows:
+                continue
+            lines.extend(
+                _get_cached_chat_static_workbook_lines(
+                    wb,
+                    item.active_rows,
+                    item.schema,
+                    role=role,
+                    content_digest=item.content_digest,
+                )
+            )
+            continue
+
         lines.extend(_build_institutional_database_match_lines(wb, item.schema))
         if not item.active_rows:
             continue
@@ -2737,8 +3165,10 @@ def _build_single_workbook_dynamic_lines(
     explicit_years: list[str],
     wants_yearly_split: bool,
     multi_compact: bool,
+    chat_mode: bool = False,
+    intent: SheetQueryIntent | None = None,
 ) -> list[str]:
-    """Builds query-specific value filters and time-sliced analytics for a single workbook."""
+    """Builds query-specific value filters, intent-scoped analytics, and time-sliced analytics for a single workbook."""
     rows = item.active_rows
     schema = item.schema
     if not rows:
@@ -2750,12 +3180,67 @@ def _build_single_workbook_dynamic_lines(
         headers=schema.headers,
         tab_names=item.workbook.get("tabNames", ()),
     )
-    wb_lines = _build_query_value_filter_lines(
-        rows,
-        schema,
-        query=combined_value_query,
-        time_filter=query_time_filter,
-        db_spec=spec,
+    wb_lines: list[str] = []
+
+    if chat_mode and intent is not None:
+        if multi_compact:
+            if intent.wants_db_specific or intent.wants_full_summary:
+                wb_lines.extend(
+                    _build_compact_workbook_summary_lines(rows, schema, db_spec=spec)
+                )
+            if (
+                intent.wants_forecast
+                or intent.wants_risk
+                or intent.wants_anomalies
+                or intent.wants_correlations
+                or intent.query_terms
+            ):
+                compact_intent = SheetQueryIntent(
+                    wants_full_summary=False,
+                    wants_forecast=intent.wants_forecast,
+                    wants_risk=intent.wants_risk,
+                    wants_anomalies=intent.wants_anomalies,
+                    wants_correlations=intent.wants_correlations,
+                    wants_db_specific=False,
+                    wants_dossiers=False,
+                    wants_rankings=False,
+                    wants_sex_crosstab=False,
+                    query_terms=intent.query_terms,
+                )
+                wb_lines.extend(
+                    _profile_columns_for_intent(
+                        item.workbook,
+                        rows,
+                        schema,
+                        db_spec=spec,
+                        intent=compact_intent,
+                        scope_label=f"All Dates ({len(rows)} rows)",
+                        is_time_slice=False,
+                    )
+                )
+        else:
+            wb_lines.extend(
+                _profile_columns_for_intent(
+                    item.workbook,
+                    rows,
+                    schema,
+                    db_spec=spec,
+                    intent=intent,
+                    scope_label=f"All Dates ({len(rows)} rows)",
+                    is_time_slice=False,
+                )
+            )
+
+    wb_lines.extend(
+        _build_query_value_filter_lines(
+            rows,
+            schema,
+            query=combined_value_query,
+            time_filter=query_time_filter,
+            db_spec=spec,
+            chat_mode=chat_mode,
+            intent=intent,
+        )
     )
     time_filters = _collect_workbook_time_filters(
         rows,
@@ -2779,6 +3264,18 @@ def _build_single_workbook_dynamic_lines(
                     filtered_rows, schema, db_spec=spec
                 )
             )
+        elif chat_mode and intent is not None:
+            wb_lines.extend(
+                _profile_columns_for_intent(
+                    item.workbook,
+                    filtered_rows,
+                    schema,
+                    db_spec=spec,
+                    intent=intent,
+                    scope_label=scope_desc,
+                    is_time_slice=True,
+                )
+            )
         else:
             wb_lines.extend(
                 _profile_all_columns(filtered_rows, schema, db_spec=spec)
@@ -2800,8 +3297,11 @@ def build_dynamic_query_analytics_suffix(
     fallback_queries: Sequence[str] = (),
     entity_fallback_query: str = "",
     prepared: Sequence[PreparedWorkbook] | None = None,
+    chat_mode: bool = False,
+    intent: SheetQueryIntent | None = None,
+    role: str = "",
 ) -> list[str]:
-    """Builds query-specific Python filters and time slices placed after the cached static prefix."""
+    """Builds query-specific Python filters, intent-gated ML modules, and time slices after the cached static prefix."""
     if not safe_workbooks:
         return []
 
@@ -2809,6 +3309,15 @@ def build_dynamic_query_analytics_suffix(
         list(prepared)
         if prepared is not None
         else prepare_workbooks(safe_workbooks)
+    )
+    resolved_intent = (
+        intent
+        if intent is not None
+        else (
+            SheetQueryIntent.from_query(query, fallback_query)
+            if chat_mode
+            else None
+        )
     )
     query_time_filter = extract_query_time_filter(
         query, fallback_query=fallback_query, fallback_queries=fallback_queries
@@ -2821,6 +3330,11 @@ def build_dynamic_query_analytics_suffix(
     multi_compact = len(safe_workbooks) >= 3
 
     dynamic_blocks: list[str] = []
+    if chat_mode and resolved_intent is not None and resolved_intent.wants_cross_wb:
+        dynamic_blocks.extend(
+            _build_cross_workbook_client_summary(safe_workbooks, role=role)
+        )
+
     for item in items:
         wb_lines = _build_single_workbook_dynamic_lines(
             item,
@@ -2829,6 +3343,8 @@ def build_dynamic_query_analytics_suffix(
             explicit_years=explicit_years,
             wants_yearly_split=wants_yearly_split,
             multi_compact=multi_compact,
+            chat_mode=chat_mode,
+            intent=resolved_intent,
         )
         if wb_lines:
             title = (

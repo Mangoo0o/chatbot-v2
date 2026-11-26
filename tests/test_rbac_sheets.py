@@ -1289,31 +1289,31 @@ def test_static_prefix_dynamic_suffix_cache_stability_and_rbac() -> None:
         query="who has RARE_TRANSFER_NOTE_115 and what are the HAMAKA objectives on @Form_4_Residential?",
     )
 
-    # Verify the static prefix (identity + rules + static Python analytics + cleaned active-only table)
-    # is byte-for-byte identical across all 3 turns
-    marker = "=== Workbook: Form 4 - Residential (@Form_4_Residential) | Tabs: Sheet1 | Total Rows: 125 | Shown Rows: 125 ==="
-    assert marker in turn1
-    assert marker in turn2
-    assert marker in turn3
-
-    # Locate the end of the static active-only table (last active row R125)
-    last_row_marker = "R125:"
-    prefix_end_1 = turn1.index("\n", turn1.index(last_row_marker))
-    prefix_end_2 = turn2.index("\n", turn2.index(last_row_marker))
-    prefix_end_3 = turn3.index("\n", turn3.index(last_row_marker))
+    # Verify the lean static prefix (identity + rules + compact static Python analytics)
+    # is byte-for-byte identical across all 3 turns for Gemini implicit prefix caching,
+    # while unasked raw rows are omitted on aggregate/chart turns and fetched selectively on lookup turns!
+    dyn_marker = "[LIVE GOOGLE SHEETS CONTEXT]:"
+    prefix_end_1 = turn1.index(dyn_marker)
+    prefix_end_2 = turn2.index(dyn_marker)
+    prefix_end_3 = turn3.index(dyn_marker)
     assert prefix_end_1 == prefix_end_2 == prefix_end_3
     assert turn1[:prefix_end_1] == turn2[:prefix_end_2] == turn3[:prefix_end_3]
 
     static_prefix = turn1[:prefix_end_1]
-    # Static prefix includes Python analytics BEFORE table, full active rows (including row 115),
-    # drops empty columns, and excludes 1899 template rows & GRAND TOTAL
-    assert static_prefix.index("[DETERMINISTIC PYTHON FULL-SHEET ANALYTICS") < static_prefix.index(marker)
-    assert "RARE_TRANSFER_NOTE_115" in static_prefix
-    assert "Empty Col A" not in static_prefix[static_prefix.index(marker):]
-    assert "Empty Col B" not in static_prefix[static_prefix.index(marker):]
-    assert "12/30/1900" not in static_prefix[static_prefix.index(marker):]
-    assert "GRAND TOTAL" not in static_prefix[static_prefix.index(marker):]
+    assert "[DETERMINISTIC PYTHON FULL-SHEET ANALYTICS" in static_prefix
+    assert "125 Active Data Rows" in static_prefix
+    assert "12/30/1900" not in static_prefix
+    assert "GRAND TOTAL" not in static_prefix
     assert "NEVER count or sum manually" in static_prefix
+
+    # Aggregate & chart turns omit raw 125-row dumps (token savings); lookup turn retrieves ONLY matching R115
+    assert "Shown Rows: 0 (aggregate query" in turn1
+    assert "Shown Rows: 0 (aggregate query" in turn2
+    assert "Shown Rows: 125" not in turn1
+    assert "Shown Rows: 1" in turn3
+    assert "RARE_TRANSFER_NOTE_115" in turn3
+    assert "Empty Col A" not in turn3[prefix_end_3:]
+    assert "Empty Col B" not in turn3[prefix_end_3:]
 
     # Dynamic query-specific sections sit strictly AFTER the static prefix
     assert turn1.index("Filtered (Year=2025") > prefix_end_1
@@ -1330,16 +1330,16 @@ def test_static_prefix_dynamic_suffix_cache_stability_and_rbac() -> None:
         role="user",
         query="who has RARE_TRANSFER_NOTE_115 on @Form_4_Residential?",
     )
-    user_marker = "=== Workbook: Form 4 - Residential (@Form_4_Residential) | Tabs: Sheet1 | Total Rows: 120 | Shown Rows: 120 ==="
-    assert user_marker in user_turn1
-    assert user_marker in user_turn2
+    assert "120 Active Data Rows" in user_turn1
+    assert "120 Active Data Rows" in user_turn2
     assert "SECRET_INTERNAL_" not in user_turn1
     assert "TOP_SECRET_ADMIN_ROW" not in user_turn1
     assert "AdminVIP_" not in user_turn1
     assert "ADMIN_ONLY_REMARK" not in user_turn1
-    assert "RARE_TRANSFER_NOTE_115" in user_turn1
-    u_end_1 = user_turn1.index("\n", user_turn1.index("R120:"))
-    u_end_2 = user_turn2.index("\n", user_turn2.index("R120:"))
+    assert "RARE_TRANSFER_NOTE_115" in user_turn2
+    assert "Shown Rows: 1" in user_turn2
+    u_end_1 = user_turn1.index(dyn_marker)
+    u_end_2 = user_turn2.index(dyn_marker)
     assert u_end_1 == u_end_2
     assert user_turn1[:u_end_1] == user_turn2[:u_end_2]
     assert user_turn1[:u_end_1] != static_prefix[:u_end_1]
@@ -1661,7 +1661,7 @@ def test_template_only_empty_cumulative_cap_digest_invalidation_and_compat_wrapp
     two_wb_prompt = service.build_system_instruction(
         role="admin", query="compare all sheets for TARGET_B_140"
     )
-    assert "=== Workbook: SheetA (@SheetA) | Tabs: Sheet1 | Total Rows: 150 | Shown Rows: 150 ===" in two_wb_prompt
+    assert "Shown Rows: 150" not in two_wb_prompt
     assert "=== Workbook: SheetB (@SheetB) | Tabs: Sheet1 | Total Rows: 150 | Shown Rows: 1 ===" in two_wb_prompt
     assert "TARGET_B_140" in two_wb_prompt
 

@@ -809,13 +809,9 @@ def rank_corpus_sections_semantically(
     concepts = tuple(
         tok.removeprefix("concept:") for tok in q_counts if tok.startswith("concept:")
     )
-    q_dense = get_query_dense_embedding(query)
-    corpus_dense = _ensure_corpus_dense_index(corpus) if q_dense else ()
-
     bm25_scores: list[float] = []
     sem_sims: list[float] = []
-    dense_sims: list[float] = []
-    base_scores: list[float] = []
+    local_scores: list[float] = []
 
     for idx, sec in enumerate(corpus):
         lex = float(lexical_scores[idx]) if idx < len(lexical_scores) else 0.0
@@ -834,6 +830,28 @@ def rank_corpus_sections_semantically(
         c_boost = sum(
             14.0 if c in title_l else (7.0 if c in kw_l else 0.0) for c in concepts
         )
+        bm25_scores.append(bm25)
+        sem_sims.append(sem_sim + (tri_sim * 0.35))
+        local_scores.append(
+            lex + c_boost + (bm25 * 2.2) + (sem_sim * 38.0) + (tri_sim * 14.0)
+        )
+
+    # Gate network dense embeddings: skip HTTP round-trip when local BM25F + lexical + concept match is already decisive
+    sorted_local = sorted(local_scores, reverse=True)
+    top_local = sorted_local[0] if sorted_local else 0.0
+    second_local = sorted_local[1] if len(sorted_local) > 1 else 0.0
+    top_lex = max(lexical_scores, default=0)
+    needs_dense = (
+        top_lex <= 8
+        or top_local < 32.0
+        or (top_local < 50.0 and (top_local - second_local) < 6.0)
+    )
+    q_dense = get_query_dense_embedding(query) if needs_dense else ()
+    corpus_dense = _ensure_corpus_dense_index(corpus) if q_dense else ()
+
+    dense_sims: list[float] = []
+    base_scores: list[float] = []
+    for idx in range(len(corpus)):
         d_sim = (
             max(0.0, cosine_similarity(q_dense, corpus_dense[idx]))
             if (q_dense and idx < len(corpus_dense) and corpus_dense[idx])
@@ -841,12 +859,8 @@ def rank_corpus_sections_semantically(
         )
         # Center dense cosine similarity above empirical unrelated-text floor (0.55) to prevent score inflation
         d_centered = max(0.0, (d_sim - 0.55) / 0.45) if d_sim > 0.55 else 0.0
-        bm25_scores.append(bm25)
-        sem_sims.append(sem_sim + (tri_sim * 0.35))
         dense_sims.append(d_sim)
-        base_scores.append(
-            lex + c_boost + (bm25 * 2.2) + (sem_sim * 38.0) + (tri_sim * 14.0) + (d_centered * 26.0)
-        )
+        base_scores.append(local_scores[idx] + (d_centered * 26.0))
 
     rrf_map = _compute_rrf_map(bm25_scores, sem_sims, lexical_scores, dense_sims)
     results = [

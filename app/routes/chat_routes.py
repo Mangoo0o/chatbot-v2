@@ -14,6 +14,7 @@ import uuid
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
+from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, selectinload
 
@@ -41,6 +42,45 @@ router = APIRouter(prefix="/api/chat", tags=["chat"])
 _ROLE_PRIVILEGE_RANK: dict[str, int] = {"user": 1, "staff": 2, "admin": 3}
 _STREAM_RATE_LOCK = threading.Lock()
 _STREAM_RATE_BUCKETS: dict[str, list[float]] = {}
+_BG_SYNC_LOCK = threading.Lock()
+_BG_SYNC_IN_FLIGHT: set[str] = set()
+
+
+def _schedule_background_sheet_refresh(
+    db_bind: Any,
+    target_keys: set[str],
+) -> None:
+    """Triggers a per-sheet deduplicated non-blocking Google Sheets refresh using a fresh Session."""
+    if not isinstance(db_bind, Engine) or not target_keys:
+        return
+    normalized_keys = {k.strip().lower() for k in target_keys if k.strip()}
+    if not normalized_keys:
+        return
+    with _BG_SYNC_LOCK:
+        pending_norm = normalized_keys - _BG_SYNC_IN_FLIGHT
+        if not pending_norm:
+            return
+        _BG_SYNC_IN_FLIGHT.update(pending_norm)
+
+    keys_to_refresh = {k for k in target_keys if k.strip().lower() in pending_norm}
+
+    def _worker() -> None:
+        try:
+            with Session(bind=db_bind) as bg_db:
+                refresh_sheet_links_from_google(bg_db, target_keys=keys_to_refresh)
+        except Exception as exc:
+            logger.warning(
+                "Background mentioned-sheet refresh failed: %s", type(exc).__name__
+            )
+        finally:
+            with _BG_SYNC_LOCK:
+                _BG_SYNC_IN_FLIGHT.difference_update(pending_norm)
+
+    threading.Thread(
+        target=_worker,
+        name="hamaka-mentioned-sheet-refresh",
+        daemon=True,
+    ).start()
 
 
 def reset_chat_stream_rate_limits() -> None:
@@ -129,7 +169,7 @@ def list_permitted_sheets(
     current_user: User = Depends(get_current_user),
 ) -> SheetLinksResponse:
     """Lists RBAC-filtered Google Sheet metadata permitted for the authenticated user."""
-    if not sheet_service.get_cached_workbooks():
+    if sheet_service.get_cached_workbook_count() == 0:
         sync_memory_cache_from_db(db)
     effective_role = get_effective_role(current_user)
     workbooks = sheet_service.get_workbooks_for_role(role=effective_role)
@@ -329,9 +369,7 @@ def _resolve_connected_target_keys(
     if not raw_targets:
         return set()
     resolved: set[str] = set()
-    for wb in sheet_service.get_workbooks_for_role(role=role):
-        m_key = str(wb.get("mentionKey", "")).strip()
-        w_title = str(wb.get("workbookTitle", "")).strip()
+    for m_key, w_title in sheet_service.get_workbook_metadata_for_role(role=role):
         if m_key and (
             m_key.lower() in raw_targets
             or (w_title and w_title.lower() in raw_targets)
@@ -458,7 +496,7 @@ def _prepare_chat_caches_and_sheets(
     effective_role: str,
     is_admin_force_sync: bool,
 ) -> set[str]:
-    if not sheet_service.get_cached_workbooks():
+    if sheet_service.get_cached_workbook_count() == 0:
         sync_memory_cache_from_db(db)
     if not knowledge_service.is_hydrated():
         knowledge_service.sync_from_db(db)
@@ -471,7 +509,7 @@ def _prepare_chat_caches_and_sheets(
     if is_admin_force_sync:
         refresh_sheet_links_from_google(db, target_keys=mentioned_sheets or None)
     elif mentioned_sheets and sheet_service.cache_age_seconds() > 30.0:
-        refresh_sheet_links_from_google(db, target_keys=mentioned_sheets)
+        _schedule_background_sheet_refresh(db.get_bind(), mentioned_sheets)
     return mentioned_sheets
 
 

@@ -469,21 +469,7 @@ class KnowledgeService:
             for tok, df in df_counts.items()
         }
 
-        q_dense = get_query_dense_embedding(cleaned_query)
-        cand_dense_vecs = (
-            get_batch_dense_embeddings(
-                [
-                    (
-                        f"{c.title} {c.question_pattern}".strip()
-                        or c.verified_answer[:160]
-                    )[:512]
-                    for c in candidates
-                ]
-            )
-            if q_dense
-            else ()
-        )
-        match_ctx = _QueryMatchContext(
+        sparse_ctx = _QueryMatchContext(
             cleaned_query=cleaned_query,
             terms=q_terms,
             phonetic_terms=frozenset(
@@ -492,23 +478,47 @@ class KnowledgeService:
             q_counts=Counter(q_tokens),
             vector=_l2_unit_vector(q_tokens),
             trigrams=char_trigram_vector(cleaned_query),
-            dense_vec=q_dense,
+            dense_vec=(),
             idf=cand_idf,
             avg_doc_len=(total_dl / n_cands) if total_dl > 0 else 1.0,
             active_wb_keys=lowered_wb_keys,
         )
-        scored = [
-            (score, item)
+        local_scored = [
+            (_score_entry_against_context(sparse_ctx, item), idx, item)
             for idx, item in enumerate(candidates)
-            if (
-                score := _score_entry_against_context(
-                    match_ctx,
-                    item,
-                    cand_dense_vecs[idx] if idx < len(cand_dense_vecs) else (),
-                )
-            )
-            >= min_score
         ]
+        top_local = max((s for s, _, _ in local_scored), default=0.0)
+
+        # Gate network dense embeddings: skip HTTP embed call on trivial greetings or decisive local BM25F hits
+        if len(q_terms) >= 2 and top_local < 12.0:
+            q_dense = get_query_dense_embedding(cleaned_query)
+            if q_dense:
+                cand_dense_vecs = get_batch_dense_embeddings(
+                    [
+                        (
+                            f"{c.title} {c.question_pattern}".strip()
+                            or c.verified_answer[:160]
+                        )[:512]
+                        for c in candidates
+                    ]
+                )
+                match_ctx = replace(sparse_ctx, dense_vec=q_dense)
+                scored = [
+                    (score, item)
+                    for idx, item in enumerate(candidates)
+                    if (
+                        score := _score_entry_against_context(
+                            match_ctx,
+                            item,
+                            cand_dense_vecs[idx] if idx < len(cand_dense_vecs) else (),
+                        )
+                    )
+                    >= min_score
+                ]
+            else:
+                scored = [(s, item) for s, _, item in local_scored if s >= min_score]
+        else:
+            scored = [(s, item) for s, _, item in local_scored if s >= min_score]
         scored.sort(key=lambda pair: (-pair[0], pair[1].id))
         return scored[:limit]
 

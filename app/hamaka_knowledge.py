@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 import json
 import logging
 from pathlib import Path
 import re
 import threading
+from types import MappingProxyType
 
 from app.ml_feedback_service import ml_feedback_service
 from app.semantic_rag import (
     has_semantic_domain_intent,
     rank_corpus_sections_semantically,
+    tokenize_with_concepts,
 )
 
 logger = logging.getLogger(__name__)
@@ -774,16 +777,199 @@ def retrieve_reference_context(
     )[0]
 
 
+_CASUAL_GREETING_RE = re.compile(
+    r"^\s*(?:hi|hello|hey|good\s+(?:morning|afternoon|evening)|kumusta|kamusta|"
+    r"thanks|thank\s+you|salamat|ok|okay|yo|how\s+are\s+you|who\s+are\s+you)\b[!?. ]*$",
+    re.IGNORECASE,
+)
+
+HAMAKA_CORE_BRIEF = (
+    "[HAMAKA QUICK IDENTITY]:\n"
+    '- Name Origin: Named after the Ilocano term "hamaka" (also "amaka"), an indigenous '
+    "hammock-stretcher used in La Union and the Cordilleras to carry the sick until they can stand on their own.\n"
+    '- Official TRC Terminology: "Patients" strictly refers to individuals availing Medical Detoxification '
+    '(MedDetox) and Residential Program (Res); "Clients" refers to individuals availing all other TRC services '
+    "(DDE, OPD, ACP, ABIP, PCSU/KONSULTA, Laboratory/DFW, Patient Navigation)."
+)
+
+_SECTION_HEADER_SPLIT_RE = re.compile(r"\n(?=(?:I|II|III|IV|V|VI|VII|VIII|IX|X)\.\s)")
+
+
+def _parse_knowledge_sections() -> dict[str, str]:
+    """Splits HAMAKA_PROJECT_KNOWLEDGE into its Roman-numeral topic blocks (I..X) once at import."""
+    body = HAMAKA_PROJECT_KNOWLEDGE.split("\n", 1)[1] if "\n" in HAMAKA_PROJECT_KNOWLEDGE else HAMAKA_PROJECT_KNOWLEDGE
+    parsed: dict[str, str] = {}
+    for chunk in _SECTION_HEADER_SPLIT_RE.split(body):
+        trimmed = chunk.strip()
+        if not trimmed or "." not in trimmed[:6]:
+            continue
+        sec_key = trimmed.split(".", 1)[0].strip()
+        parsed[sec_key] = trimmed
+    return parsed
+
+
+HAMAKA_KNOWLEDGE_SECTIONS: Mapping[str, str] = MappingProxyType(
+    _parse_knowledge_sections()
+)
+
+_KNOWLEDGE_SECTION_ROUTERS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "I",
+        re.compile(
+            r"\b(?:hamaka|amaka|ilocano|hammock|stretcher|cordillera|dap|capb|capstone|"
+            r"picar|celestino|jerome|rationale|objectives?|general\s+objective|specific\s+objectives?|"
+            r"core\s+digital|capabilities|who\s+(?:made|created|built|developed)|about\s+you|"
+            r"what\s+(?:are|do)\s+you|your\s+(?:name|purpose|mission|goal|goals))\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "II",
+        re.compile(
+            r"\b(?:trclu|chief\s+of\s+hospital|munar|mandate|eo\s*273|executive\s+order\s*273|"
+            r"ra\s*9165|9165|vision|mission|core\s+values?|compassion|rectitude|teamwork|"
+            r"parian|rmc\s+compound|address|contact|email|hotline)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "III",
+        re.compile(
+            r"\b(?:pricelist|price|prices|fee|fees|cost|costs|how\s+much|magkano|bayad|presyo|"
+            r"payment|rate|rates|17,?500|1,?900|5,?460|9,?750|2,?000|1,?000|800|250|650|850|750|700|"
+            r"formal\s+rehabilitation|ambulance|conduction|clinical\s+abstract|certificate|"
+            r"certified\s+true\s+copy|ctc|registered\s+mail|signator|lambogon|caasi|drug\s+test)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "IV",
+        re.compile(
+            r"\b(?:data\s+analytics|kmg|knowledge\s+management|daily\s+census\s+form|dcfs?|dagdf|"
+            r"data\s+provider|caseload\s+manager|wednesday|8:?30|cutoff|cut-off|shift\s+window|"
+            r"discrepanc|escalation|power\s+interruption|internet\s+interruption|grace\s+period|"
+            r"periodic\s+census|official\s+statistics|untalasco|balao-as|iso\s*9001)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "V",
+        re.compile(
+            r"\b(?:opcr|ipcr|spms|datrcs?|annex\s*[67]|completion\s+rate|85\.?8|carry\s*over|"
+            r"extendees?|obur|dbur|conap|budget\s+utilization|mooe|hfep|ldi|learning\s+and\s+development|"
+            r"iqa|eqa|rfa|non-?conformit|coa|caar|foi|freedom\s+of\s+information|ias|internal\s+audit|"
+            r"vacant\s+positions?|ppmp|epa|early\s+procurement|technical\s+assistance|ta\s+requests?)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "VI",
+        re.compile(
+            r"\b(?:arta|mc\s*2023-?05|2023-?05|2022-?005|csm|client\s+satisfaction|customer\s+satisfaction|"
+            r"sqd[0-8]?|likert|cc[123]|walang\s+palakasan|divinagracia|ernesto\s+perez|adjectival|"
+            r"responsiveness|reliability|access\s+and\s+facilities|assurance|strongly\s+agree)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "VII",
+        re.compile(
+            r"\b(?:citizen'?s?\s+charter|external\s+services?|internal\s+services?|manual\s+book\s*ii|"
+            r"book\s*ii|operations\s+manual|procedures?|dormitory|sleeping\s+quarters|house\s+rules|"
+            r"procurement|9184|bidding|philgeps|supplier|warehouse|dietary|leave\s+administration|"
+            r"hrms|transport\s+request|ris|requisition|conference\s+room|corrective\s+maintenance|"
+            r"telemedicine|baptismal|requirements?|therapeutic\s+community|hazelden)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "VIII",
+        re.compile(
+            r"\b(?:daily\s+census|institutional\s+databases?|14\s+databases?|directory|workflow|"
+            r"pipeline|pre-?trc|pwuds?\s+dashboard|subc[ah]rt|form\s*[1-6]|konsulta|patient\s+navigation|"
+            r"dfw|phu|social\s+classification|yakap\s+checking|pwuds?\s+list|ccf\s+monitoring|"
+            r"pharmacy\s+dashboard|case\s+managers?\s+decking|decking|access\s+permissions?|"
+            r"who\s+has\s+access|request\s+protocol|acronyms?|clients?\s+(?:vs\.?|versus|and)\s+patients?|"
+            r"patients?\s+(?:vs\.?|versus|and)\s+clients?|difference\s+between\s+(?:clients?|patients?))\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "IX",
+        re.compile(
+            r"\b(?:terminolog|discharged?\s+classifications?|rara|released\s+against|"
+            r"early\s+release|turned\s+over|court\s+order|escape|non-?compliance|occupancy\s+rate|"
+            r"bed\s+capacity|authorized\s+beds?|106\s+beds?|first\s+tranche|second\s+tranche|"
+            r"tranche|capitation|680|fpe|first\s+patient\s+encounter|follow-?up\s+checkup|"
+            r"empanelment|yaman\s+ng\s+kalusugan|for\s+enlistment|for\s+enrollment|for\s+transfer|"
+            r"disposition|intra-?referral|inter-?referral|remote\s+collection|moa|non-?dfw|"
+            r"indigent|non-?pwud|sud|substance\s+use|psychometrician|cc[123])\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "X",
+        re.compile(
+            r"\b(?:interconnect|relational|how\s+(?:do\s+)?(?:the\s+)?(?:trc\s+)?(?:worksheets?|databases?)\s+connect|"
+            r"registry\s+(?:no|number)|ccf\s+prefix|0[1-5]-|opd_rfm|acp_rfm|res_rfm|cabinet\s+locat|"
+            r"primary\s+trd|if\s+pwud|helper_2|split\s+(?:4-column\s+)?name|tab\s+topolog|"
+            r"discount\s+tiers?|c[123]|mamamayan|negosyo|gobyerno|cm-pba|chargable\s+to\s+maifip)\b",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+
+def is_casual_greeting_query(query: str) -> bool:
+    """Returns True for brief greetings/acknowledgments that need no heavy corpus or sheet scan."""
+    return bool(_CASUAL_GREETING_RE.match((query or "").strip()))
+
+
+def select_relevant_knowledge_slices(query: str, max_sections: int = 3) -> str:
+    """Returns only the HAMAKA/TRCLU static reference sections matching `query` (or full KB when query is empty)."""
+    cleaned = (query or "").strip()
+    if not cleaned:
+        return HAMAKA_PROJECT_KNOWLEDGE
+
+    expanded_text = f"{cleaned} " + " ".join(
+        tok.removeprefix("concept:")
+        for tok in tokenize_with_concepts(cleaned)
+        if "_" not in tok
+    )
+    scored: list[tuple[int, int, str]] = []
+    for order_idx, (sec_key, pattern) in enumerate(_KNOWLEDGE_SECTION_ROUTERS):
+        if sec_key not in HAMAKA_KNOWLEDGE_SECTIONS:
+            continue
+        direct_hits = len(set(m.group(0).lower() for m in pattern.finditer(cleaned)))
+        expanded_hits = len(set(m.group(0).lower() for m in pattern.finditer(expanded_text)))
+        score = (direct_hits * 3) + expanded_hits
+        if score > 0:
+            scored.append((score, order_idx, sec_key))
+
+    if not scored:
+        return HAMAKA_CORE_BRIEF
+
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    chosen_keys = sorted(
+        (item[2] for item in scored[:max_sections]),
+        key=lambda k: ("I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X").index(k),
+    )
+    header = "[ABOUT HAMAKA & DOH-TRCLU OFFICIAL REFERENCE KNOWLEDGE BASE]:"
+    sections_body = "\n\n".join(HAMAKA_KNOWLEDGE_SECTIONS[k] for k in chosen_keys)
+    return f"{header}\n{sections_body}"
+
+
 def build_hamaka_knowledge_context(
     query: str = "",
     detailed: str | None = None,
 ) -> str:
-    """Returns core HAMAKA & TRCLU reference knowledge plus query-matched detailed sections."""
+    """Returns topic-sliced HAMAKA & TRCLU reference knowledge plus query-matched detailed sections."""
+    base_knowledge = select_relevant_knowledge_slices(query)
     resolved_detailed = (
         detailed
         if detailed is not None
         else (retrieve_reference_context(query) if query else "")
     )
     if resolved_detailed:
-        return f"{HAMAKA_PROJECT_KNOWLEDGE}\n\n{resolved_detailed}"
-    return HAMAKA_PROJECT_KNOWLEDGE
+        return f"{base_knowledge}\n\n{resolved_detailed}"
+    return base_knowledge
