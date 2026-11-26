@@ -775,6 +775,129 @@ _DIRECT_STYLE_RULES: tuple[str, ...] = (
 )
 
 
+_MAIFIP_ELIG_QUERY_RE = re.compile(
+    r"\bmaifip\b.*\b(?:elig\w*|qualif\w*|entitl\w*|avail\w*|cover\w*|subsid\w*|grant\w*)\b"
+    r"|\b(?:elig\w*|qualif\w*|entitl\w*|avail\w*|cover\w*|subsid\w*|grant\w*)\b.*\bmaifip\b",
+    re.IGNORECASE,
+)
+_MAIFIP_INELIG_QUERY_RE = re.compile(
+    r"\b(?:not\s+elig\w*|inelig\w*|non[\s-]*elig\w*|not\s+qualif\w*|not\s+charged|no\s+maifip|excluded)\b",
+    re.IGNORECASE,
+)
+_MAIFIP_BOTH_STATUS_RE = re.compile(
+    r"\b(?:both|eligible\s+and\s+(?:not|inelig)|all\s+statuses|full\s+status|breakdown|compare)\b",
+    re.IGNORECASE,
+)
+
+
+def _detect_maifip_eligibility_filter(query: str) -> str | None:
+    """Detects when a query wants a Python double-filter on Social Class 'Charge to MAIFIP?' ('yes' or 'no')."""
+    cleaned = (query or "").strip()
+    if not cleaned or not _MAIFIP_ELIG_QUERY_RE.search(cleaned):
+        return None
+    if _MAIFIP_BOTH_STATUS_RE.search(cleaned):
+        return None
+    if _MAIFIP_INELIG_QUERY_RE.search(cleaned):
+        return "no"
+    return "yes"
+
+
+def _find_maifip_flag_column(headers: Sequence[str]) -> str | None:
+    """Finds the boolean 'Charge to MAIFIP?' column in a Social Classification workbook."""
+    for h in headers:
+        low = h.strip().lower()
+        if "maifip" in low and low.endswith("?"):
+            return h
+    return None
+
+
+def _compute_cross_sheet_maifip_double_filter(
+    items: list[PreparedWorkbook],
+    bridged_names: Sequence[str],
+    target_flag: str,
+) -> tuple[tuple[str, ...], int, list[str]]:
+    """Computes exact Python Filter 1 (bridged entities) ∩ Filter 2 (Social Class 'Charge to MAIFIP?' == target_flag)."""
+    target_low = target_flag.strip().lower()
+    target_title = target_low.title()
+    flag_by_person: dict[str, set[str]] = {}
+    display_by_person: dict[str, str] = {}
+    flag_col_label = "Charge to MAIFIP?"
+
+    for item in items:
+        flag_col = _find_maifip_flag_column(item.schema.headers)
+        if not flag_col:
+            continue
+        flag_col_label = flag_col
+        for row in item.active_rows:
+            person = sanitize_prompt_label(item.schema.extract_person_name(row), 64)
+            if not person:
+                continue
+            p_norm = _WHITESPACE_RE.sub(" ", person.lower()).strip()
+            display_by_person.setdefault(p_norm, person)
+            f_val = sanitize_prompt_label(row.get(flag_col, ""), 16).lower()
+            flag_by_person.setdefault(p_norm, set()).add(
+                f_val if f_val in {"yes", "no"} else "blank"
+            )
+
+    if not flag_by_person:
+        return (), 0, []
+
+    def _matches_target(p_norm: str) -> bool:
+        flags = flag_by_person.get(p_norm, set())
+        if target_low == "yes":
+            return "yes" in flags and "no" not in flags
+        return "no" in flags and "yes" not in flags
+
+    matched_people: list[str] = []
+    excluded_count = 0
+    if bridged_names:
+        seen_norms: set[str] = set()
+        for raw_bn in bridged_names:
+            bn_norm = _WHITESPACE_RE.sub(" ", raw_bn.lower()).strip()
+            if not bn_norm or bn_norm in seen_norms:
+                continue
+            seen_norms.add(bn_norm)
+            bn_toks = [t for t in _QUERY_SPLIT_RE.split(bn_norm) if len(t) >= 3]
+            soc_key = next(
+                (
+                    k
+                    for k in flag_by_person
+                    if k == bn_norm
+                    or (len(bn_toks) >= 2 and all(t in k for t in bn_toks[:2]))
+                ),
+                None,
+            )
+            if soc_key is not None and _matches_target(soc_key):
+                matched_people.append(display_by_person[soc_key])
+            else:
+                excluded_count += 1
+    else:
+        for p_norm, disp in display_by_person.items():
+            if _matches_target(p_norm):
+                matched_people.append(disp)
+            else:
+                excluded_count += 1
+
+    matched_sorted = tuple(sorted(dict.fromkeys(matched_people)))
+    lines = [
+        "",
+        "[PYTHON CROSS-WORKBOOK DOUBLE FILTER (EXACT INTERSECTION)]:",
+        (
+            f"- Filter 1 (Query Criteria) ∩ Filter 2 ('{flag_col_label}' = {target_title}) "
+            f"= {len(matched_sorted)} exact matching client(s) ({excluded_count} excluded):"
+        ),
+        *(
+            f"  {idx}. {name} ({flag_col_label}: {target_title})"
+            for idx, name in enumerate(matched_sorted[:40], 1)
+        ),
+        (
+            f"- STRICT DOUBLE-FILTER RULE: Output ONLY the {len(matched_sorted)} client(s) listed above. "
+            f"Do NOT include any of the {excluded_count} excluded client(s) who did not pass '{flag_col_label}' = {target_title}."
+        ),
+    ]
+    return matched_sorted, excluded_count, lines
+
+
 class SheetService:
     """Manages Google Sheet fetching, in-memory TTL cache, and Python-first RBAC context synthesis."""
 
@@ -1580,6 +1703,22 @@ class SheetService:
             if (len(items) >= 2 and (intent is None or intent.wants_raw_rows))
             else ()
         )
+        maifip_filter = (
+            _detect_maifip_eligibility_filter(query)
+            if (intent is None or intent.wants_raw_rows)
+            else None
+        )
+        double_filter_lines: list[str] = []
+        effective_bridged_names: tuple[str, ...] = bridged_names
+        if maifip_filter in {"yes", "no"}:
+            df_matched, _df_excl, double_filter_lines = (
+                _compute_cross_sheet_maifip_double_filter(
+                    items, bridged_names, maifip_filter
+                )
+            )
+            if df_matched:
+                effective_bridged_names = df_matched
+
         static_blocks: list[str] = []
         dynamic_blocks: list[str] = []
         cumulative_static_rows = 0
@@ -1588,8 +1727,10 @@ class SheetService:
         for idx, item in enumerate(items):
             headers = list(item.schema.headers)
             rows = item.active_rows
+            flag_col = _find_maifip_flag_column(headers) if maifip_filter else None
             can_embed_static = (
                 not multi_compact
+                and not flag_col
                 and (cumulative_static_rows + len(rows))
                 <= STATIC_FULL_TABLE_MAX_ACTIVE_ROWS
             )
@@ -1621,25 +1762,39 @@ class SheetService:
                 )
                 continue
 
+            # Apply Python Filter 2 directly on Social Class rows so excluded ('No'/Blank) rows never reach Gemini
+            candidate_rows = (
+                [
+                    r
+                    for r in rows
+                    if sanitize_prompt_label(r.get(flag_col, ""), 16).lower() == maifip_filter
+                ]
+                if flag_col and maifip_filter in {"yes", "no"}
+                else rows
+            )
             base_max_rows = 5 if multi_compact else (8 if single_wb else 5)
             max_rows = (
-                max(base_max_rows, min(18, len(bridged_names) * 2))
-                if bridged_names
+                max(base_max_rows, min(18, len(effective_bridged_names) * 2))
+                if effective_bridged_names
                 else base_max_rows
             )
             wb_index = (
                 search_indexes[idx]
-                if search_indexes is not None and idx < len(search_indexes)
+                if (
+                    search_indexes is not None
+                    and idx < len(search_indexes)
+                    and candidate_rows is rows
+                )
                 else None
             )
             selected = self._select_relevant_rows(
-                rows,
+                candidate_rows,
                 query=query,
                 max_rows=max_rows,
                 headers=headers,
                 time_filter=time_filter,
                 search_index=wb_index,
-                bridged_names=bridged_names,
+                bridged_names=effective_bridged_names,
                 schema=item.schema,
             )
             dynamic_blocks.extend(
@@ -1654,6 +1809,9 @@ class SheetService:
                     schema=item.schema,
                 )
             )
+
+        if double_filter_lines:
+            dynamic_blocks.extend(double_filter_lines)
 
         static_lines = (
             [

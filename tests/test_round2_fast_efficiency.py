@@ -901,11 +901,42 @@ def test_cross_workbook_maifip_eligibility_preserves_column_j_no_and_bridges_ent
     assert "Orpilla, Pierro Fatui" in yes_line
     # 3. Unapproved ('No'/Blank) Column K formula amounts are excluded from approved MAIFIP Covered total
     assert "Unapproved ('No'/Blank) Formula Amount Excluded=₱11,000.00" in admin_prompt
-    # 4. Cross-workbook entity bridging guarantees Row 27 (Shoyo | No) and Mamalu appear in Social Class Shown Rows
+    # 4. Python Cross-Workbook Double Filter strips 'No' rows (Shoyo & Shimih) from Social Class table and emits exact 3-client Yes-only intersection
+    assert "[PYTHON CROSS-WORKBOOK DOUBLE FILTER (EXACT INTERSECTION)]:" in admin_prompt
+    df_block = admin_prompt[
+        admin_prompt.index("[PYTHON CROSS-WORKBOOK DOUBLE FILTER (EXACT INTERSECTION)]:") :
+    ]
+    df_block = df_block[: df_block.index("\n[")] if "\n[" in df_block else df_block
+    assert "3 exact matching client(s) (2 excluded)" in df_block
+    assert "Macmac, Cynthia Sharp" in df_block
+    assert "Mamalu, Papama Casison" in df_block
+    assert "Orpilla, Pierro Fatui" in df_block
+    assert "Shoyo, Hinata Boke" not in df_block
+    assert "Shimih, Shannah Shemeh" not in df_block
+
     soc_block = admin_prompt[admin_prompt.index("=== Workbook: Social Class"):]
-    soc_block = soc_block[: soc_block.index("\n=== ")] if "\n=== " in soc_block else soc_block
-    assert "Shoyo" in soc_block and "No" in soc_block
+    soc_block = soc_block[: soc_block.index("\n\n")] if "\n\n" in soc_block else soc_block
     assert "Mamalu" in soc_block and "Yes" in soc_block
+    assert "Macmac" in soc_block
+    assert "Orpilla" in soc_block
+    assert "Shoyo" not in soc_block
+    assert "Shimih" not in soc_block
+
+    # Typo 'eligble' still triggers the exact double filter
+    typo_prompt = svc.build_system_instruction(
+        role="admin",
+        query="Provide a list of clients from La Union and check if they are eligble for MAIFIP",
+    )
+    assert "3 exact matching client(s) (2 excluded)" in typo_prompt
+
+    # Asking explicitly for 'not eligible' flips Filter 2 to 'No' (Shimih + Shoyo only)
+    inelig_prompt = svc.build_system_instruction(
+        role="admin",
+        query="List clients from La Union who are not eligible for MAIFIP",
+    )
+    assert "2 exact matching client(s) (3 excluded)" in inelig_prompt
+    assert "Shoyo, Hinata Boke (Charge to MAIFIP?: No)" in inelig_prompt
+    assert "Shimih, Shannah Shemeh (Charge to MAIFIP?: No)" in inelig_prompt
 
     # 5. RBAC zero-leakage: 'user' role NEVER sees admin-scoped Social Class or bridged admin records
     user_prompt = svc.build_system_instruction(role="user", query=q)
