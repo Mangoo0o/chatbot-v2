@@ -929,54 +929,96 @@ def _normalize_sex(raw: str) -> str:
     return clean.title() if clean else "Unspecified"
 
 
+def _parse_single_time_filter(text: str) -> TimeFilter:
+    """Parses Year, Quarter, single/multi Month range, or Exact Date from a single text string."""
+    lowered = (text or "").lower()
+    if not lowered:
+        return TimeFilter()
+
+    exact_dt = _extract_explicit_query_date(lowered)
+    if exact_dt is not None:
+        return TimeFilter(
+            year=f"{exact_dt.year:04d}",
+            month=exact_dt.month,
+            exact_date=exact_dt,
+        )
+
+    years = sorted(set(_YEAR_RE.findall(lowered)))
+    target_year = years[0] if len(years) == 1 else None
+
+    month_set: set[int] = set()
+    for m_range in _MONTH_RANGE_RE.finditer(lowered):
+        m1 = _MONTH_NAME_TO_NUM.get(m_range.group(1).lower())
+        m2 = _MONTH_NAME_TO_NUM.get(m_range.group(2).lower())
+        if m1 and m2 and m1 <= m2:
+            month_set.update(range(m1, m2 + 1))
+
+    for pat, m_num in _QUERY_MONTH_REGEXES:
+        if pat.search(lowered):
+            month_set.add(m_num)
+
+    sorted_months = tuple(sorted(month_set))
+    single_month = sorted_months[0] if len(sorted_months) == 1 else None
+    multi_months = sorted_months if len(sorted_months) > 1 else ()
+
+    target_quarter = next(
+        (q_num for pat, q_num in _QUARTER_REGEXES if pat.search(lowered)),
+        None,
+    )
+    return TimeFilter(
+        year=target_year,
+        month=single_month,
+        quarter=target_quarter,
+        months=multi_months,
+    )
+
+
 def extract_query_time_filter(
     query: str,
     fallback_query: str = "",
+    *,
+    fallback_queries: Sequence[str] = (),
 ) -> TimeFilter:
-    """Extracts Year, Quarter, single/multi Month range, or Exact Date from query or recent history."""
-    for candidate in (query, fallback_query):
-        lowered = (candidate or "").lower()
-        if not lowered:
-            continue
+    """Extracts Year, Quarter, Month range, or Exact Date, inheriting Year from the nearest prior turn."""
+    ordered_fallbacks: list[str] = (
+        [q for q in reversed(fallback_queries) if q and q.strip()]
+        if fallback_queries
+        else ([fallback_query] if fallback_query and fallback_query.strip() else [])
+    )
 
-        exact_dt = _extract_explicit_query_date(lowered)
-        if exact_dt is not None:
-            return TimeFilter(
-                year=f"{exact_dt.year:04d}",
-                month=exact_dt.month,
-                exact_date=exact_dt,
-            )
+    def _nearest_fallback_year(candidates: Sequence[str]) -> str | None:
+        for cand in candidates:
+            parsed = _parse_single_time_filter(cand)
+            if parsed.year is not None:
+                return parsed.year
+        return None
 
-        years = sorted(set(_YEAR_RE.findall(lowered)))
-        target_year = years[0] if len(years) == 1 else None
+    primary = _parse_single_time_filter(query)
+    if primary.is_active:
+        if primary.exact_date is None and primary.year is None:
+            inherited_year = _nearest_fallback_year(ordered_fallbacks)
+            if inherited_year is not None:
+                return TimeFilter(
+                    year=inherited_year,
+                    month=primary.month,
+                    quarter=primary.quarter,
+                    months=primary.months,
+                )
+        return primary
 
-        month_set: set[int] = set()
-        for m_range in _MONTH_RANGE_RE.finditer(lowered):
-            m1 = _MONTH_NAME_TO_NUM.get(m_range.group(1).lower())
-            m2 = _MONTH_NAME_TO_NUM.get(m_range.group(2).lower())
-            if m1 and m2 and m1 <= m2:
-                month_set.update(range(m1, m2 + 1))
-
-        for pat, m_num in _QUERY_MONTH_REGEXES:
-            if pat.search(lowered):
-                month_set.add(m_num)
-
-        sorted_months = tuple(sorted(month_set))
-        single_month = sorted_months[0] if len(sorted_months) == 1 else None
-        multi_months = sorted_months if len(sorted_months) > 1 else ()
-
-        target_quarter = next(
-            (q_num for pat, q_num in _QUARTER_REGEXES if pat.search(lowered)),
-            None,
-        )
-        tf = TimeFilter(
-            year=target_year,
-            month=single_month,
-            quarter=target_quarter,
-            months=multi_months,
-        )
-        if tf.is_active:
-            return tf
+    for idx, cand in enumerate(ordered_fallbacks):
+        fb = _parse_single_time_filter(cand)
+        if fb.is_active:
+            if fb.exact_date is None and fb.year is None:
+                inherited_year = _nearest_fallback_year(ordered_fallbacks[idx + 1 :])
+                if inherited_year is not None:
+                    return TimeFilter(
+                        year=inherited_year,
+                        month=fb.month,
+                        quarter=fb.quarter,
+                        months=fb.months,
+                    )
+            return fb
     return TimeFilter()
 
 
@@ -2253,6 +2295,8 @@ def build_chart_candidates_context(
     safe_workbooks: list[dict[str, Any]],
     query: str,
     fallback_query: str = "",
+    *,
+    fallback_queries: Sequence[str] = (),
 ) -> list[str]:
     """Builds pre-verified JSON data and KPI arrays (KPIs, Monthly, Services x Sex, Categories, Multi-Tab) for ```chart blocks."""
     if not safe_workbooks:
@@ -2269,7 +2313,9 @@ def build_chart_candidates_context(
     if not rows:
         return []
 
-    tf = extract_query_time_filter(query, fallback_query=fallback_query)
+    tf = extract_query_time_filter(
+        query, fallback_query=fallback_query, fallback_queries=fallback_queries
+    )
     if tf.is_active and schema.date_cols:
         rows, scope_label = _filter_rows_by_time(rows, schema.date_cols, tf)
     else:
@@ -2751,6 +2797,8 @@ def build_dynamic_query_analytics_suffix(
     query: str,
     fallback_query: str = "",
     *,
+    fallback_queries: Sequence[str] = (),
+    entity_fallback_query: str = "",
     prepared: Sequence[PreparedWorkbook] | None = None,
 ) -> list[str]:
     """Builds query-specific Python filters and time slices placed after the cached static prefix."""
@@ -2763,11 +2811,11 @@ def build_dynamic_query_analytics_suffix(
         else prepare_workbooks(safe_workbooks)
     )
     query_time_filter = extract_query_time_filter(
-        query, fallback_query=fallback_query
+        query, fallback_query=fallback_query, fallback_queries=fallback_queries
     )
-    combined_value_query = (
-        f"{query} {fallback_query}".strip() if fallback_query else query
-    )
+    combined_value_query = " ".join(
+        part for part in (query, fallback_query, entity_fallback_query) if part
+    ).strip()
     explicit_years = sorted(set(_YEAR_RE.findall((query or "").lower())))
     wants_yearly_split = bool(_YEAR_COMPARE_INTENT_RE.search(query or ""))
     multi_compact = len(safe_workbooks) >= 3

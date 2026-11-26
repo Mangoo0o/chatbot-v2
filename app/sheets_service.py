@@ -38,6 +38,7 @@ from app.semantic_rag import (
 )
 from app.sheet_analytics import (
     PreparedWorkbook,
+    TimeFilter,
     WorkbookSchema,
     build_chart_candidates_context,
     build_dynamic_query_analytics_suffix,
@@ -113,7 +114,7 @@ _COL_NORM_RE = re.compile(r"[\s\-]+")
 _MENTION_CLEAN_RE = re.compile(r"[^a-zA-Z0-9_-]+")
 _MENTION_COLLAPSE_RE = re.compile(r"_(?:[-_])+")
 _MENTION_TRIM_RE = re.compile(r"^_+|_+$")
-_INLINE_MENTION_RE = re.compile(r"@([a-zA-Z0-9_-]+)")
+_INLINE_MENTION_RE = re.compile(r"(?<![\w.])@([a-zA-Z0-9_-]+)")
 _WHITESPACE_RE = re.compile(r"\s+")
 _QUERY_SPLIT_RE = re.compile(r"[^a-z0-9_]+")
 
@@ -205,21 +206,52 @@ _EXPLICIT_POLICY_IN_SHEET_RE = re.compile(
     re.IGNORECASE,
 )
 
+_COREFERENCE_PRONOUN_RE = re.compile(
+    r"\b(?:it|its|that|they|them|their|theirs|he|him|his|she|her|hers"
+    r"|those|these|ones|same|above|previous|earlier|prior)\b"
+    r"|\bthis\b(?!\s+(?:center|facility|clinic|hospital|office|agency|trc|trclu|program)\b)",
+    re.IGNORECASE,
+)
+
+_SAME_PERIOD_RE = re.compile(
+    r"\b(?:same\s+(?:period|month|year|quarter|date|time|range)|that\s+(?:period|month|year|quarter))\b",
+    re.IGNORECASE,
+)
+
+_STANDALONE_GENERAL_QUERY_RE = re.compile(
+    r"^\s*(?:what\s+(?:is|are)\s+(?:the\s+)?(?:symptoms?|causes?|treatment|side\s+effects?|definition|meaning)"
+    r"|how\s+(?:do\s+(?:i|you)|to|can\s+(?:i|you))\s+(?:treat|prevent|diagnose|manage))\b",
+    re.IGNORECASE,
+)
+
 _FOLLOWUP_INTENT_RE = re.compile(
     r"\b(?:"
     + "|".join(
         re.escape(kw)
         for kw in (
             "continue", "go on", "more", "elaborate", "next", "details",
-            "make it", "only for", "what about", "how about", "break it down",
-            "break that down", "separate", "turn that", "turn it", "same",
-            "those", "them", "2024", "2025", "2026", "q1", "q2", "q3", "q4",
-            "male", "female",
+            "detail", "make it", "only for", "what about", "how about",
+            "what if", "how so", "why", "also", "instead", "versus", "vs",
+            "break it down", "break that down", "break down", "separate",
+            "turn that", "turn it", "who are", "which ones",
+            "by province", "by sex", "by age", "by month", "by phase",
+            "by location", "by section", "by status", "by service",
+            "2024", "2025", "2026", "2027", "q1", "q2", "q3", "q4",
+            "january", "february", "march", "april", "june", "july",
+            "august", "september", "october", "november", "december",
+            "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept",
+            "oct", "nov", "dec", "last month", "this month", "next month",
+            "last year", "this year", "male", "female", "males", "females",
         )
     )
-    + r")\b",
+    + r")\b"
+    r"|\b(?:in|for|of|during|from|to|until|through)\s+may\b"
+    r"|\bmay\s+(?:\d{1,2}|20\d{2})\b"
+    r"|^\s*(?:and|or|also|for|in|by|only|with|without|except|excluding)\b",
     re.IGNORECASE,
 )
+
+_FENCED_BLOCK_RE = re.compile(r"```[\s\S]*?```")
 
 _EXPANDED_FORMAT_INTENT_RE = re.compile(
     r"(?:"
@@ -700,6 +732,11 @@ _DIRECT_STYLE_RULES: tuple[str, ...] = (
         "Never repeat an earlier assistant response verbatim. If the user repeats a question in "
         "the same conversation, rephrase the answer naturally in one fresh sentence unless they ask for more detail."
     ),
+    (
+        "CONVERSATION CONTINUITY: Use prior turns in this conversation to resolve follow-up "
+        "references ('it', 'that', 'they', 'he/she', 'same period', 'what about...') naturally, "
+        "keeping the active topic, patient/client, workbook, or time filter unless the user switches."
+    ),
 )
 
 
@@ -1067,18 +1104,22 @@ class SheetService:
         query: str,
         max_rows: int = 20,
         headers: list[str] | None = None,
+        *,
+        time_filter: TimeFilter | None = None,
     ) -> list[tuple[int, dict[str, str]]]:
         """Ranks permitted rows against the user query, prioritizing parsed Year/Quarter/Month matches."""
         if len(rows) <= max_rows:
             return [(idx + 1, row) for idx, row in enumerate(rows)]
 
-        time_filter = extract_query_time_filter(query)
+        active_tf = (
+            time_filter if time_filter is not None else extract_query_time_filter(query)
+        )
         date_cols: tuple[str, ...] = ()
-        if time_filter.is_active and headers:
+        if active_tf.is_active and headers:
             date_cols = WorkbookSchema.from_headers(headers).date_cols
 
         terms = SheetService._extract_query_terms(query)[:32]
-        if not terms and not (time_filter.is_active and date_cols):
+        if not terms and not (active_tf.is_active and date_cols):
             return [(idx + 1, row) for idx, row in enumerate(rows[:5])]
 
         expanded_concepts = frozenset(
@@ -1098,7 +1139,7 @@ class SheetService:
                 expanded_query_tokens=expanded_concepts,
                 query_term_trigrams=term_trigrams,
             )
-            if date_cols and row_matches_time_filter(row, date_cols, time_filter):
+            if date_cols and row_matches_time_filter(row, date_cols, active_tf):
                 score += 3.0
             if score > 0:
                 scored.append((score, idx, row))
@@ -1109,10 +1150,20 @@ class SheetService:
         return [(idx + 1, row) for _score, idx, row in scored[:max_rows]]
 
     @staticmethod
-    def _is_chart_request(query: str) -> bool:
+    def is_chart_request(query: str) -> bool:
         """Detects when the user asks for a chart, graph, plot, or visual dashboard."""
         normalized = _WHITESPACE_RE.sub(" ", (query or "").strip())
         return bool(_CHART_INTENT_RE.search(normalized))
+
+    @classmethod
+    def _is_chart_request(cls, query: str) -> bool:
+        """Backwards-compatible alias for is_chart_request."""
+        return cls.is_chart_request(query)
+
+    @staticmethod
+    def is_cross_sheet_request(query: str) -> bool:
+        """Detects when the user explicitly asks to compare or aggregate across all connected sheets."""
+        return bool(_CROSS_SHEET_INTENT_RE.search(query or ""))
 
     @classmethod
     def wants_expanded_format(cls, query: str) -> bool:
@@ -1188,6 +1239,7 @@ class SheetService:
         query: str,
         *,
         prepared: list[PreparedWorkbook] | None = None,
+        time_filter: TimeFilter | None = None,
     ) -> tuple[list[str], list[str]]:
         """Splits table rows into cache-stable static active-only blocks and dynamic top-K blocks."""
         items = (
@@ -1231,6 +1283,7 @@ class SheetService:
                 query=query,
                 max_rows=max_rows,
                 headers=headers,
+                time_filter=time_filter,
             )
             dynamic_blocks.extend(
                 self._render_workbook_table_block(
@@ -1352,86 +1405,241 @@ class SheetService:
             ),
         ]
 
-    def build_system_instruction(
-        self,
-        role: str,
-        context_tabs: Sequence[str] | None = None,
-        query: str = "",
-        recent_history: tuple[tuple[str, str], ...] = (),
+    @classmethod
+    def is_followup_query(
+        cls,
+        query: str,
+        *,
+        has_history: bool,
+    ) -> bool:
+        """Detects when a turn builds on prior conversation context via pronouns, shifts, or short ellipsis."""
+        if not has_history:
+            return False
+        cleaned = _WHITESPACE_RE.sub(" ", (query or "").strip())
+        if not cleaned or _STANDALONE_GENERAL_QUERY_RE.search(cleaned):
+            return False
+        if (
+            _COREFERENCE_PRONOUN_RE.search(cleaned)
+            or _FOLLOWUP_INTENT_RE.search(cleaned)
+            or cls.is_chart_request(cleaned)
+        ):
+            return True
+        word_count = len(_INLINE_MENTION_RE.sub("", cleaned).split())
+        return (
+            word_count <= 5
+            and not _PURE_KNOWLEDGE_INTENT_RE.search(cleaned)
+            and not is_about_hamaka_query(cleaned)
+        )
+
+    @staticmethod
+    def extract_prior_assistant_snippet(
+        recent_history: tuple[tuple[str, str], ...],
+        max_chars: int = 320,
     ) -> str:
-        """Builds a compact Gemini system prompt, carrying over multi-turn sheet context when needed."""
-        return self.build_system_instruction_with_metadata(
-            role=role,
-            context_tabs=context_tabs,
-            query=query,
-            recent_history=recent_history,
-        ).prompt
+        """Extracts concise entity text from the latest assistant turn while stripping fenced chart JSON."""
+        for sender, text in reversed(recent_history):
+            if sender == "assistant" and text.strip():
+                stripped = _FENCED_BLOCK_RE.sub(" ", text)
+                normalized = _WHITESPACE_RE.sub(" ", stripped).strip()
+                return normalized[:max_chars]
+        return ""
 
-    def build_system_instruction_with_metadata(
-        self,
-        role: str,
-        context_tabs: Sequence[str] | None = None,
-        query: str = "",
-        recent_history: tuple[tuple[str, str], ...] = (),
-    ) -> PromptBuildResult:
-        """Builds the Gemini system prompt and returns immutable matched knowledge metadata."""
-        role_label = (role or "user").strip().upper()
-        safe_workbooks = self.get_workbooks_for_role(role=role)
-
-        prior_user_turns = [
-            text for sender, text in recent_history if sender == "user" and text.strip()
+    @staticmethod
+    def _match_workbooks_by_title(
+        text: str,
+        workbooks: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Matches workbooks whose title or mentionKey (with spaces) appears in text."""
+        lowered = (text or "").lower()
+        if not lowered:
+            return []
+        return [
+            wb
+            for wb in workbooks
+            if (
+                wb.get("workbookTitle", "")
+                and wb.get("workbookTitle", "").lower() in lowered
+            )
+            or (
+                wb.get("mentionKey", "")
+                and wb.get("mentionKey", "").lower().replace("_", " ") in lowered
+            )
         ]
-        fallback_history_query = " ".join(prior_user_turns[-2:]) if prior_user_turns else ""
-        explicit_cross_sheet = bool(_CROSS_SHEET_INTENT_RE.search(query or ""))
 
-        inline_mentions = [m.lower() for m in _INLINE_MENTION_RE.findall(query or "")]
-        q_low = (query or "").lower()
+    @classmethod
+    def _match_workbooks_by_content(
+        cls,
+        text: str,
+        workbooks: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Scopes multiple workbooks to the subset whose row values match query terms."""
+        q_terms = [t for t in cls._extract_query_terms(text) if len(t) >= 4]
+        if not q_terms:
+            return []
+        matched = [
+            wb
+            for wb in workbooks
+            if any(
+                term in str(v).lower()
+                for r in wb.get("rows", [])
+                for v in r.values()
+                if v
+                for term in q_terms
+            )
+        ]
+        return matched if 1 <= len(matched) < len(workbooks) else []
+
+    @classmethod
+    def _is_standalone_pure_knowledge(cls, text: str) -> bool:
+        """Returns True when text is a standalone policy/manual question with no sheet/coreference cues."""
+        cleaned = (text or "").strip()
+        if not cleaned or _INLINE_MENTION_RE.search(cleaned) or cls.is_chart_request(cleaned):
+            return False
+        return bool(
+            _PURE_KNOWLEDGE_INTENT_RE.search(cleaned)
+            and not _DATA_OPERATION_INTENT_RE.search(cleaned)
+            and not _COREFERENCE_PRONOUN_RE.search(cleaned)
+        )
+
+    @classmethod
+    def resolve_inherited_workbook_targets(
+        cls,
+        safe_workbooks: list[dict[str, Any]],
+        prior_user_turns: list[str],
+        prior_workbook_scopes: Sequence[str],
+    ) -> list[str]:
+        """Recovers the active workbook mentionKey(s) from traces, @mentions, plain titles, or content."""
+        valid_keys: set[str] = {
+            str(wb.get("mentionKey", "")).lower()
+            for wb in safe_workbooks
+            if wb.get("mentionKey")
+        }
+        scoped = [
+            key
+            for raw in prior_workbook_scopes
+            if (key := str(raw or "").strip().lstrip("@").lower()) in valid_keys
+        ]
+        # Preserve multi-sheet Turn N-1 @mentions even when trace stores only a single primary workbook_scope
+        if prior_user_turns:
+            latest_mentions = list(
+                dict.fromkeys(
+                    m.lower()
+                    for m in _INLINE_MENTION_RE.findall(prior_user_turns[-1])
+                    if m.lower() in valid_keys
+                )
+            )
+            if len(latest_mentions) > len(scoped):
+                return latest_mentions
+        if scoped:
+            return scoped
+
+        for prev_turn in reversed(prior_user_turns[-3:]):
+            if cls._is_standalone_pure_knowledge(prev_turn):
+                # Do not reach past a pure-policy turn to resurrect an older sheet
+                return []
+            found = list(
+                dict.fromkeys(
+                    m.lower()
+                    for m in _INLINE_MENTION_RE.findall(prev_turn)
+                    if m.lower() in valid_keys
+                )
+            )
+            if found:
+                return found
+
+        if len(safe_workbooks) > 1:
+            for prev_turn in reversed(prior_user_turns[-2:]):
+                if cls._is_standalone_pure_knowledge(prev_turn):
+                    return []
+                title_hits = cls._match_workbooks_by_title(prev_turn, safe_workbooks)
+                if title_hits:
+                    return [
+                        str(wb.get("mentionKey", "")).lower()
+                        for wb in title_hits
+                        if wb.get("mentionKey")
+                    ]
+            if prior_user_turns and not cls._is_standalone_pure_knowledge(
+                prior_user_turns[-1]
+            ):
+                content_hits = cls._match_workbooks_by_content(
+                    prior_user_turns[-1], safe_workbooks
+                )
+                if len(content_hits) == 1 and content_hits[0].get("mentionKey"):
+                    return [str(content_hits[0]["mentionKey"]).lower()]
+        return []
+
+    def _resolve_turn_scope(
+        self,
+        safe_workbooks: list[dict[str, Any]],
+        query: str,
+        context_tabs: Sequence[str] | None,
+        prior_user_turns: list[str],
+        prior_assistant_snippet: str,
+        prior_workbook_scopes: Sequence[str],
+    ) -> tuple[list[dict[str, Any]], set[str], bool, bool, bool, bool]:
+        """Resolves active workbooks, follow-up flag, sheet relevance, and workbook-switch state for a turn."""
+        explicit_cross_sheet = self.is_cross_sheet_request(query)
+        explicit_inline_mentions = [
+            m.lower() for m in _INLINE_MENTION_RE.findall(query or "")
+        ]
         explicit_title_matched = (
-            [
-                wb
-                for wb in safe_workbooks
-                if (
-                    wb.get("workbookTitle", "")
-                    and wb.get("workbookTitle", "").lower() in q_low
-                )
-                or (
-                    wb.get("mentionKey", "")
-                    and wb.get("mentionKey", "").lower().replace("_", " ") in q_low
-                )
-            ]
-            if (len(safe_workbooks) > 1 and query and not inline_mentions)
+            self._match_workbooks_by_title(query, safe_workbooks)
+            if (len(safe_workbooks) > 1 and query and not explicit_inline_mentions)
             else []
         )
+        explicit_requested_targets = {
+            t.strip().lstrip("@").lower() for t in (context_tabs or []) if t.strip()
+        } | set(explicit_inline_mentions)
 
-        # Sticky thread @Workbook carry-over: stay locked to the prior turn's @Workbook unless the user switches sheets or asks for all sheets
-        history_mentions: list[str] = []
-        if (
-            not inline_mentions
-            and not context_tabs
-            and not explicit_cross_sheet
+        is_pure_knowledge = bool(
+            not explicit_requested_targets
             and not explicit_title_matched
-            and prior_user_turns
-        ):
-            for prev_turn in reversed(prior_user_turns[-3:]):
-                found = [m.lower() for m in _INLINE_MENTION_RE.findall(prev_turn)]
-                if found:
-                    history_mentions = found
-                    break
-
-        is_followup = bool(
-            fallback_history_query
-            and (
-                _FOLLOWUP_INTENT_RE.search(query or "")
-                or self._is_chart_request(query)
-                or bool(history_mentions)
+            and self._is_standalone_pure_knowledge(query)
+        )
+        prior_targets = (
+            self.resolve_inherited_workbook_targets(
+                safe_workbooks=safe_workbooks,
+                prior_user_turns=prior_user_turns,
+                prior_workbook_scopes=prior_workbook_scopes,
+            )
+            if (prior_user_turns or prior_workbook_scopes)
+            else []
+        )
+        explicit_target_keys = explicit_requested_targets | {
+            str(wb.get("mentionKey", "")).lower()
+            for wb in explicit_title_matched
+            if wb.get("mentionKey")
+        }
+        switched_workbook = bool(
+            explicit_cross_sheet
+            or (
+                explicit_target_keys
+                and prior_targets
+                and explicit_target_keys != set(prior_targets)
             )
         )
-        if not inline_mentions and history_mentions:
-            inline_mentions = history_mentions
 
-        requested_targets = {t.lower() for t in (context_tabs or [])} | set(
-            inline_mentions
+        is_followup = self.is_followup_query(
+            query,
+            has_history=bool(prior_user_turns or prior_assistant_snippet),
         )
+        current_sheet_hit = self._is_sheet_related_query(
+            query=query,
+            safe_workbooks=safe_workbooks,
+            context_tabs=context_tabs,
+        )
+        should_inherit_wb = bool(
+            prior_targets
+            and not explicit_requested_targets
+            and not explicit_cross_sheet
+            and not explicit_title_matched
+            and not is_pure_knowledge
+            and (is_followup or current_sheet_hit)
+        )
+        inherited_targets = prior_targets if should_inherit_wb else []
+
+        requested_targets = explicit_requested_targets | set(inherited_targets)
+        scoped_workbooks = safe_workbooks
         if requested_targets:
             matched_workbooks = [
                 wb
@@ -1440,53 +1648,110 @@ class SheetService:
                 or wb.get("workbookTitle", "").lower() in requested_targets
             ]
             if matched_workbooks or context_tabs:
-                safe_workbooks = matched_workbooks
+                scoped_workbooks = matched_workbooks
         elif len(safe_workbooks) > 1 and query and not explicit_cross_sheet:
-            # When multiple sheets are connected and no @mention was used, scope to workbooks matching the query terms
             if explicit_title_matched:
-                safe_workbooks = explicit_title_matched
+                scoped_workbooks = explicit_title_matched
             else:
-                q_terms = [t for t in self._extract_query_terms(query) if len(t) >= 4]
-                if q_terms:
-                    content_matched = [
-                        wb
-                        for wb in safe_workbooks
-                        if any(
-                            term
-                            in " ".join(
-                                str(v).lower()
-                                for r in wb.get("rows", [])
-                                for v in r.values()
-                                if v
-                            )
-                            for term in q_terms
-                        )
-                    ]
-                    if 1 <= len(content_matched) < len(safe_workbooks):
-                        safe_workbooks = content_matched
+                content_matched = self._match_workbooks_by_content(query, safe_workbooks)
+                if content_matched:
+                    scoped_workbooks = content_matched
 
-        is_pure_knowledge = bool(
-            not requested_targets
-            and not explicit_title_matched
-            and not self._is_chart_request(query)
-            and _PURE_KNOWLEDGE_INTENT_RE.search(query or "")
-            and not _DATA_OPERATION_INTENT_RE.search(query or "")
-        )
-
+        fallback_history_query = " ".join(prior_user_turns[-2:]) if prior_user_turns else ""
         sheet_related = False if is_pure_knowledge else (
-            self._is_sheet_related_query(
-                query=query,
-                safe_workbooks=safe_workbooks,
-                context_tabs=context_tabs,
-            )
+            current_sheet_hit
+            or bool(inherited_targets and is_followup)
             or (
                 is_followup
+                and not self._is_standalone_pure_knowledge(
+                    prior_user_turns[-1] if prior_user_turns else ""
+                )
                 and self._is_sheet_related_query(
                     query=fallback_history_query,
-                    safe_workbooks=safe_workbooks,
+                    safe_workbooks=scoped_workbooks,
                     context_tabs=None,
                 )
             )
+        )
+        return (
+            scoped_workbooks,
+            requested_targets,
+            is_followup,
+            is_pure_knowledge,
+            sheet_related,
+            switched_workbook,
+        )
+
+    def build_system_instruction(
+        self,
+        role: str,
+        context_tabs: Sequence[str] | None = None,
+        query: str = "",
+        recent_history: tuple[tuple[str, str], ...] = (),
+        prior_workbook_scopes: Sequence[str] = (),
+    ) -> str:
+        """Builds a compact Gemini system prompt, carrying over multi-turn sheet context when needed."""
+        return self.build_system_instruction_with_metadata(
+            role=role,
+            context_tabs=context_tabs,
+            query=query,
+            recent_history=recent_history,
+            prior_workbook_scopes=prior_workbook_scopes,
+        ).prompt
+
+    def build_system_instruction_with_metadata(
+        self,
+        role: str,
+        context_tabs: Sequence[str] | None = None,
+        query: str = "",
+        recent_history: tuple[tuple[str, str], ...] = (),
+        prior_workbook_scopes: Sequence[str] = (),
+    ) -> PromptBuildResult:
+        """Builds the Gemini system prompt and returns immutable matched knowledge metadata."""
+        role_label = (role or "user").strip().upper()
+        all_safe_workbooks = self.get_workbooks_for_role(role=role)
+
+        prior_user_turns = [
+            text for sender, text in recent_history if sender == "user" and text.strip()
+        ]
+        fallback_history_query = " ".join(prior_user_turns[-2:]) if prior_user_turns else ""
+        prior_assistant_snippet = self.extract_prior_assistant_snippet(recent_history)
+
+        (
+            safe_workbooks,
+            requested_targets,
+            is_followup,
+            is_pure_knowledge,
+            sheet_related,
+            switched_workbook,
+        ) = self._resolve_turn_scope(
+            safe_workbooks=all_safe_workbooks,
+            query=query,
+            context_tabs=context_tabs,
+            prior_user_turns=prior_user_turns,
+            prior_assistant_snippet=prior_assistant_snippet,
+            prior_workbook_scopes=prior_workbook_scopes,
+        )
+
+        allow_history_carryover = bool(
+            is_followup and (not switched_workbook or _SAME_PERIOD_RE.search(query or ""))
+        )
+        effective_time_turns: tuple[str, ...] = (
+            tuple(prior_user_turns[-4:]) if allow_history_carryover else ()
+        )
+        effective_fallback = (
+            fallback_history_query if (is_followup and not switched_workbook) else ""
+        )
+        entity_fallback = (
+            prior_assistant_snippet if (is_followup and not switched_workbook) else ""
+        )
+        kb_followup_context = " ".join(
+            part for part in (effective_fallback, entity_fallback) if part
+        ).strip()
+        effective_kb_query = (
+            f"{query} {query} {kb_followup_context}".strip()
+            if (is_followup and kb_followup_context and not is_pure_knowledge)
+            else query
         )
 
         if not safe_workbooks or not sheet_related:
@@ -1501,7 +1766,7 @@ class SheetService:
             )
             dynamic_kb_lines, dynamic_ids = (
                 knowledge_service.build_dynamic_knowledge_lines(
-                    query=query,
+                    query=effective_kb_query,
                     role=role,
                     active_workbook_keys=active_wb_keys,
                 )
@@ -1512,10 +1777,12 @@ class SheetService:
                 for wb in safe_workbooks
             ) or "none for this role"
             detailed_text, corpus_ids = (
-                retrieve_reference_context_with_ids(query) if query else ("", ())
+                retrieve_reference_context_with_ids(effective_kb_query)
+                if effective_kb_query
+                else ("", ())
             )
             fb_lines = ml_feedback_service.build_dynamic_feedback_learning_lines(
-                query=query,
+                query=effective_kb_query,
                 role=role,
                 active_workbook_keys=active_wb_keys,
             )
@@ -1540,7 +1807,7 @@ class SheetService:
                 f"Connected sheets (only mention if asked): {catalog}",
                 *pinned_lines,
                 "",
-                build_hamaka_knowledge_context(query, detailed=detailed_text),
+                build_hamaka_knowledge_context(effective_kb_query, detailed=detailed_text),
                 *dynamic_kb_lines,
                 *fb_lines,
                 "",
@@ -1564,13 +1831,21 @@ class SheetService:
         )
         lines = self._build_static_sheet_prompt_header(role_label)
         lines.extend(pinned_lines)
-        effective_fallback = fallback_history_query if is_followup else ""
         prepared_workbooks = prepare_workbooks(safe_workbooks)
+        resolved_time_filter = extract_query_time_filter(
+            query,
+            fallback_query=effective_fallback,
+            fallback_queries=effective_time_turns,
+        )
+        row_selection_query = " ".join(
+            part for part in (query, effective_fallback, entity_fallback) if part
+        ).strip()
         static_table_lines, dynamic_table_lines = (
             self._partition_workbooks_table_context(
                 safe_workbooks,
-                f"{query} {effective_fallback}".strip(),
+                row_selection_query,
                 prepared=prepared_workbooks,
+                time_filter=resolved_time_filter,
             )
         )
         lines.extend(
@@ -1589,12 +1864,14 @@ class SheetService:
                 safe_workbooks,
                 query=query,
                 fallback_query=effective_fallback,
+                fallback_queries=effective_time_turns,
+                entity_fallback_query=entity_fallback,
                 prepared=prepared_workbooks,
             )
         )
         dynamic_kb_lines, dynamic_ids = (
             knowledge_service.build_dynamic_knowledge_lines(
-                query=f"{query} {effective_fallback}".strip(),
+                query=row_selection_query,
                 role=role,
                 active_workbook_keys=active_wb_keys,
             )
@@ -1602,17 +1879,18 @@ class SheetService:
         lines.extend(dynamic_kb_lines)
         lines.extend(
             ml_feedback_service.build_dynamic_feedback_learning_lines(
-                query=f"{query} {effective_fallback}".strip(),
+                query=row_selection_query,
                 role=role,
                 active_workbook_keys=active_wb_keys,
             )
         )
-        if self._is_chart_request(query):
+        if self.is_chart_request(query):
             lines.extend(
                 build_chart_candidates_context(
                     safe_workbooks,
                     query=query,
                     fallback_query=effective_fallback,
+                    fallback_queries=effective_time_turns,
                 )
             )
             lines.extend(self._build_chart_protocol_lines())
@@ -1620,25 +1898,25 @@ class SheetService:
         # Attach HAMAKA/policy reference manuals in the dynamic suffix so KB never busts the prefix cache.
         matched_corpus_ids: tuple[str, ...] = ()
         detailed_ref = ""
-        if requested_targets or self._is_chart_request(query):
+        if requested_targets or self.is_chart_request(query):
             include_ref_kb = bool(_EXPLICIT_POLICY_IN_SHEET_RE.search(query or ""))
         else:
             detailed_ref, matched_corpus_ids = retrieve_reference_context_with_ids(
-                query,
+                effective_kb_query,
                 max_sections=2,
                 max_chars_per_section=4000,
             )
-            include_ref_kb = is_about_hamaka_query(query) or bool(detailed_ref)
+            include_ref_kb = is_about_hamaka_query(effective_kb_query) or bool(detailed_ref)
         if include_ref_kb:
             if not detailed_ref and not matched_corpus_ids:
                 detailed_ref, matched_corpus_ids = retrieve_reference_context_with_ids(
-                    query,
+                    effective_kb_query,
                     max_sections=1 if requested_targets else 2,
                     max_chars_per_section=2500 if requested_targets else 4000,
                 )
             lines.append("")
             lines.append(
-                build_hamaka_knowledge_context(query, detailed=detailed_ref)
+                build_hamaka_knowledge_context(effective_kb_query, detailed=detailed_ref)
             )
         lines.append("")
         lines.append(self._build_response_format_directive(query))

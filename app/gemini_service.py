@@ -73,6 +73,7 @@ class ChatStreamRequestContext:
     thinking_level: str | None = None
     previous_interaction_id: str | None = None
     context_tabs: Sequence[str] = ()
+    prior_workbook_scopes: tuple[str, ...] = ()
     recent_history: tuple[tuple[str, str], ...] = ()
     verify_mode: bool = False
     previous_answer: str = ""
@@ -310,6 +311,7 @@ def _build_local_sheet_answer(
     role: str,
     context_tabs: Sequence[str] | None = None,
     recent_history: tuple[tuple[str, str], ...] = (),
+    prior_workbook_scopes: Sequence[str] = (),
 ) -> str:
     """Synthesizes a concise, clean response from RBAC-filtered Google Sheet rows when offline (never dumping raw prompt analytics)."""
     workbooks = sheet_service.get_workbooks_for_role(role=role)
@@ -317,14 +319,22 @@ def _build_local_sheet_answer(
         text for sender, text in recent_history if sender == "user" and text.strip()
     ]
     history_text = " ".join(prior_user_turns[-2:]) if prior_user_turns else ""
+    assistant_snippet = sheet_service.extract_prior_assistant_snippet(recent_history)
 
     inline_mentions = [
-        m.lower() for m in re.findall(r"@([a-zA-Z0-9_-]+)", prompt or "")
+        m.lower() for m in re.findall(r"(?<![\w.])@([a-zA-Z0-9_-]+)", prompt or "")
     ]
-    if not inline_mentions and not context_tabs and history_text:
-        inline_mentions = [
-            m.lower() for m in re.findall(r"@([a-zA-Z0-9_-]+)", history_text)
-        ]
+    explicit_cross_sheet = sheet_service.is_cross_sheet_request(prompt or "")
+    is_followup = sheet_service.is_followup_query(
+        prompt or "",
+        has_history=bool(history_text or assistant_snippet),
+    )
+    if not inline_mentions and not context_tabs and not explicit_cross_sheet:
+        inline_mentions = sheet_service.resolve_inherited_workbook_targets(
+            safe_workbooks=workbooks,
+            prior_user_turns=prior_user_turns,
+            prior_workbook_scopes=prior_workbook_scopes,
+        )
 
     requested_targets = {t.lower() for t in (context_tabs or [])} | set(
         inline_mentions
@@ -345,12 +355,12 @@ def _build_local_sheet_answer(
             "Open **Connect Google Sheets** to paste a shared Google Sheet link (`https://docs.google.com/spreadsheets/d/...`)."
         )
 
-    if sheet_service._is_chart_request(prompt or ""):
+    if sheet_service.is_chart_request(prompt or ""):
         return _build_local_chart_answer(workbooks, prompt or "", history_text)
 
     effective_query = (
-        f"{prompt} {history_text}".strip()
-        if len((prompt or "").split()) <= 4 and history_text
+        " ".join(part for part in (prompt, history_text, assistant_snippet) if part).strip()
+        if is_followup
         else (prompt or "")
     )
     cleaned_query = re.sub(r"@[a-zA-Z0-9_-]+", "", effective_query).strip().lower()
@@ -483,6 +493,73 @@ def _build_repeat_question_input(ctx: ChatStreamRequestContext) -> str:
     )
 
 
+_MAX_HISTORY_TURNS = 12
+_MAX_HISTORY_TURN_CHARS = 4000
+_CONTROL_BIDI_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069]"
+)
+
+
+def _sanitize_history_turn_text(text: str, *, max_chars: int = _MAX_HISTORY_TURN_CHARS) -> str:
+    """Strips control/bidi characters while preserving newlines and caps turn length."""
+    cleaned = _CONTROL_BIDI_RE.sub("", text or "").strip()
+    return cleaned[:max_chars]
+
+
+def _build_alternating_turns(
+    recent_history: tuple[tuple[str, str], ...],
+    current_user_text: str,
+) -> list[tuple[str, str]]:
+    """Builds strictly alternating ('user'/'assistant', text) turns, coalescing adjacent same-role entries."""
+    merged: list[tuple[str, str]] = []
+    for sender, raw_text in recent_history[-_MAX_HISTORY_TURNS:]:
+        trimmed = _sanitize_history_turn_text(raw_text)
+        if not trimmed:
+            continue
+        norm_role = "assistant" if sender == "assistant" else "user"
+        if not merged and norm_role == "assistant":
+            continue
+        if merged and merged[-1][0] == norm_role:
+            combined = f"{merged[-1][1]}\n\n{trimmed}"
+            merged[-1] = (norm_role, combined[-_MAX_HISTORY_TURN_CHARS:])
+        else:
+            merged.append((norm_role, trimmed))
+
+    safe_current = _CONTROL_BIDI_RE.sub("", current_user_text or "").strip()
+    if merged and merged[-1][0] == "user":
+        prev_prefix = merged[-1][1]
+        budget = max(0, _MAX_HISTORY_TURN_CHARS - len(safe_current) - 2)
+        if budget > 0:
+            merged[-1] = ("user", f"{prev_prefix[:budget]}\n\n{safe_current}")
+        else:
+            merged[-1] = ("user", safe_current)
+    else:
+        merged.append(("user", safe_current))
+    return merged
+
+
+def _build_interaction_input(
+    ctx: ChatStreamRequestContext,
+    *,
+    use_previous_id: bool,
+) -> str | list[dict[str, Any]]:
+    """Builds Interactions API input, injecting strictly alternating StepParams when previous_interaction_id is absent."""
+    effective_input = _build_repeat_question_input(ctx)
+    if use_previous_id or not ctx.recent_history:
+        return effective_input
+
+    turns = _build_alternating_turns(ctx.recent_history, effective_input)
+    if len(turns) <= 1:
+        return turns[0][1] if turns else effective_input
+    return [
+        {
+            "type": "model_output" if role == "assistant" else "user_input",
+            "content": [{"type": "text", "text": text}],
+        }
+        for role, text in turns
+    ]
+
+
 def _stream_gemini_interaction(
     client: genai.Client,
     ctx: ChatStreamRequestContext,
@@ -495,7 +572,8 @@ def _stream_gemini_interaction(
         if ctx.model_name in ALLOWED_GEMINI_MODELS
         else settings.gemini_model
     )
-    effective_input = _build_repeat_question_input(ctx)
+    use_prev_id = bool(include_previous_id and ctx.previous_interaction_id)
+    effective_input = _build_interaction_input(ctx, use_previous_id=use_prev_id)
     requested_thinking = (ctx.thinking_level or "").strip().lower()
     effective_thinking = (
         requested_thinking
@@ -517,7 +595,7 @@ def _stream_gemini_interaction(
             "thinking_summaries": "none",
         },
     }
-    if include_previous_id and ctx.previous_interaction_id:
+    if use_prev_id:
         create_kwargs["previous_interaction_id"] = ctx.previous_interaction_id
 
     stream = client.interactions.create(**create_kwargs)
@@ -574,14 +652,15 @@ def _count_prior_same_user_prompts(ctx: ChatStreamRequestContext) -> int:
 
 
 def _build_generate_contents(ctx: ChatStreamRequestContext) -> list[dict[str, Any]]:
-    contents: list[dict[str, Any]] = []
-    for sender, text in ctx.recent_history[-6:]:
-        role = "model" if sender == "assistant" else "user"
-        contents.append({"role": role, "parts": [{"text": text}]})
-
     user_text = _build_repeat_question_input(ctx)
-    contents.append({"role": "user", "parts": [{"text": user_text}]})
-    return contents
+    turns = _build_alternating_turns(ctx.recent_history, user_text)
+    return [
+        {
+            "role": "model" if role == "assistant" else "user",
+            "parts": [{"text": text}],
+        }
+        for role, text in turns
+    ]
 
 
 def _extract_visible_chunk_text(chunk: Any) -> str:
@@ -720,7 +799,7 @@ def _run_gemini_with_failover(
     if FALLBACK_OVERLOAD_MODEL not in candidates:
         candidates.insert(0, FALLBACK_OVERLOAD_MODEL)
 
-    is_chart_req = sheet_service._is_chart_request(resolved.prompt)
+    is_chart_req = sheet_service.is_chart_request(resolved.prompt)
     last_exc: Exception | None = None
     for idx, candidate_model in enumerate(candidates):
         is_primary = candidate_model == primary_model
@@ -827,6 +906,7 @@ def generate_chat_sse_stream(
         context_tabs=resolved.context_tabs,
         query=resolved.prompt,
         recent_history=resolved.recent_history,
+        prior_workbook_scopes=resolved.prior_workbook_scopes,
     )
     system_instruction = prompt_result.prompt
     matched_knowledge_ids = list(prompt_result.matched_knowledge_ids)
@@ -843,7 +923,7 @@ def generate_chat_sse_stream(
         )
     accumulated_text: list[str] = []
     used_live_gemini = False
-    latest_interaction_id: str | None = resolved.previous_interaction_id
+    latest_interaction_id: str | None = None
     api_key = settings.gemini_api_key
 
     if api_key:
@@ -867,12 +947,13 @@ def generate_chat_sse_stream(
                 type(exc).__name__,
             )
             if not accumulated_text:
-                is_chart = sheet_service._is_chart_request(resolved.prompt)
+                is_chart = sheet_service.is_chart_request(resolved.prompt)
                 local_ans = _build_local_sheet_answer(
                     prompt=resolved.prompt,
                     role=resolved.role,
                     context_tabs=resolved.context_tabs,
                     recent_history=resolved.recent_history,
+                    prior_workbook_scopes=resolved.prior_workbook_scopes,
                 )
                 fallback_text = (
                     local_ans
@@ -893,6 +974,7 @@ def generate_chat_sse_stream(
             role=resolved.role,
             context_tabs=resolved.context_tabs,
             recent_history=resolved.recent_history,
+            prior_workbook_scopes=resolved.prior_workbook_scopes,
         )
         accumulated_text.append(fallback_text)
         yield format_sse_event({"type": "text", "content": fallback_text})

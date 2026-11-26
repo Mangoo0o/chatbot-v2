@@ -79,7 +79,7 @@ class ChatStreamRequest(BaseModel):
 
     thread_id: str = Field(default="", max_length=64)
     message: str = Field(..., min_length=1, max_length=12000)
-    context_tabs: list[str] = Field(default_factory=list)
+    context_tabs: list[str] = Field(default_factory=list, max_length=25)
     model: str = Field(default="gemini-3.5-flash-lite")
     thinking_level: str = Field(default="low")
     verify_mode: bool = Field(default=False)
@@ -263,8 +263,7 @@ def _persist_assistant_turn(
             )
             if not target_conv:
                 return None
-            if new_interaction_id:
-                target_conv.previous_interaction_id = new_interaction_id
+            target_conv.previous_interaction_id = new_interaction_id
             target_conv.updated_at = datetime.now(timezone.utc)
             assistant_msg = Message(
                 id=assistant_msg_id,
@@ -476,6 +475,30 @@ def _prepare_chat_caches_and_sheets(
     return mentioned_sheets
 
 
+def _extract_prior_workbook_scopes(
+    prior_msgs: list[Message],
+    effective_role: str,
+) -> tuple[str, ...]:
+    """Recovers the immediately preceding role-safe turn's active workbook scope from persisted trace metadata."""
+    role_msgs = [msg for msg in prior_msgs if msg.role_at_turn == effective_role]
+    if not role_msgs:
+        return ()
+    last_msg = role_msgs[-1]
+    trace = TurnRetrievalTrace.from_json(last_msg.trace_metadata_json)
+    if trace.workbook_scope:
+        return (trace.workbook_scope,)
+    # If the latest assistant reply had no workbook scope, check if the preceding user turn had an explicit chip scope
+    if last_msg.sender == "assistant" and len(role_msgs) >= 2:
+        prev_user = role_msgs[-2]
+        if prev_user.sender == "user":
+            user_trace = TurnRetrievalTrace.from_json(prev_user.trace_metadata_json)
+            if user_trace.workbook_scope and not (
+                trace.matched_corpus_ids or trace.matched_knowledge_ids
+            ):
+                return (user_trace.workbook_scope,)
+    return ()
+
+
 @router.post("/stream")
 def stream_chat(
     payload: ChatStreamRequest,
@@ -508,7 +531,8 @@ def stream_chat(
         (msg.sender, msg.text)
         for msg in prior_msgs
         if msg.role_at_turn == effective_role
-    )[-6:]
+    )[-12:]
+    prior_workbook_scopes = _extract_prior_workbook_scopes(prior_msgs, effective_role)
 
     implicit_flagged, implicit_hint = (
         (False, "")
@@ -523,8 +547,14 @@ def stream_chat(
         else saved_prev_int_id
     )
 
+    explicit_wb = sorted(mentioned_sheets)[0] if mentioned_sheets else ""
     stored_user_text = (
         f"[Double-check] {payload.message}" if is_admin_verify else payload.message
+    )
+    user_trace_json = (
+        TurnRetrievalTrace(workbook_scope=explicit_wb).to_json()
+        if explicit_wb
+        else "{}"
     )
     db.add(
         Message(
@@ -532,13 +562,13 @@ def stream_chat(
             sender="user",
             text=stored_user_text,
             role_at_turn=effective_role,
+            trace_metadata_json=user_trace_json,
         )
     )
     db.commit()
     db_bind = db.get_bind()
     db.close()
 
-    explicit_wb = sorted(mentioned_sheets)[0] if mentioned_sheets else ""
     assistant_msg_id = str(uuid.uuid4())
     trace_holder: list[TurnRetrievalTrace] = [
         TurnRetrievalTrace(workbook_scope=explicit_wb)
@@ -573,6 +603,7 @@ def stream_chat(
         thinking_level=effective_thinking,
         previous_interaction_id=prev_interaction_id,
         context_tabs=tuple(payload.context_tabs),
+        prior_workbook_scopes=prior_workbook_scopes,
         recent_history=safe_history,
         verify_mode=is_admin_verify,
         previous_answer=payload.previous_answer if is_admin_verify else "",
