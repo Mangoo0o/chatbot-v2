@@ -1225,6 +1225,88 @@ class SheetService:
         return False
 
     @staticmethod
+    def _collect_bridged_entity_names(
+        items: list[PreparedWorkbook],
+        query: str,
+    ) -> tuple[str, ...]:
+        """Finds canonical person names matching query filter values in any workbook to bridge cross-sheet joins."""
+        if len(items) < 2 or not (query or "").strip():
+            return ()
+        cleaned_q = _WHITESPACE_RE.sub(
+            " ", _INLINE_MENTION_RE.sub("", query).strip().lower()
+        )
+        raw_words = [
+            w for w in _QUERY_SPLIT_RE.split(cleaned_q) if len(w) >= 2 and w not in _QUERY_STOPWORDS
+        ]
+        # Build consecutive 2-word phrases (e.g. 'la union', 'san fernando') plus selective 4+ char terms
+        bigrams = tuple(
+            f"{raw_words[i]} {raw_words[i + 1]}" for i in range(len(raw_words) - 1)
+        )[:12]
+        single_terms = tuple(
+            dict.fromkeys(
+                w
+                for w in raw_words
+                if len(w) >= 4
+                and w not in {
+                    "provide", "clients", "patients", "records", "check", "eligible",
+                    "eligibility", "available", "status", "details", "summary", "report",
+                }
+            )
+        )[:12]
+        if not bigrams and not single_terms:
+            return ()
+
+        bridged: dict[str, str] = {}
+        for item in items:
+            rows = item.active_rows
+            if not rows or len(rows) > 1500:
+                continue
+            schema = item.schema
+            header_low = " ".join(str(h).lower() for h in schema.headers)
+            # Only treat tokens NOT purely matching this workbook's own headers as cross-sheet value filters
+            value_bigrams = tuple(bg for bg in bigrams if bg not in header_low)
+            compiled_singles = tuple(
+                re.compile(rf"\b{re.escape(st)}\b")
+                for st in single_terms
+                if st not in header_low
+            )
+            if not value_bigrams and not compiled_singles:
+                continue
+            filter_cols = [
+                h
+                for h in schema.headers
+                if h not in {"_Tab", schema.sex_col}
+                and h not in schema.date_cols
+                and h not in schema.name_cols
+            ]
+            if not filter_cols:
+                continue
+            matched_rows_in_wb: list[dict[str, str]] = []
+            for row in rows:
+                hay = " ".join(
+                    str(row.get(c, "")).lower() for c in filter_cols if row.get(c)
+                )
+                if not hay:
+                    continue
+                if any(bg in hay for bg in value_bigrams) or any(
+                    pat.search(hay) for pat in compiled_singles
+                ):
+                    matched_rows_in_wb.append(row)
+            # Only bridge selective filters (skip if it trivially matched >85% of a large sheet)
+            if not matched_rows_in_wb or (
+                len(rows) >= 15 and len(matched_rows_in_wb) > int(len(rows) * 0.85)
+            ):
+                continue
+            for row in matched_rows_in_wb:
+                person_name = sanitize_prompt_label(schema.extract_person_name(row), 64)
+                if person_name and len(person_name) >= 3:
+                    norm = _WHITESPACE_RE.sub(" ", person_name.lower()).strip()
+                    bridged.setdefault(norm, person_name)
+                    if len(bridged) >= 25:
+                        return tuple(bridged.values())
+        return tuple(bridged.values())
+
+    @staticmethod
     def _select_relevant_rows(
         rows: list[dict[str, str]],
         query: str,
@@ -1233,21 +1315,33 @@ class SheetService:
         *,
         time_filter: TimeFilter | None = None,
         search_index: WorkbookSearchIndex | None = None,
+        bridged_names: Sequence[str] = (),
+        schema: WorkbookSchema | None = None,
     ) -> list[tuple[int, dict[str, str]]]:
-        """Ranks permitted rows against the user query, using the inverted index first for fast candidate narrowing."""
+        """Ranks permitted rows against the user query, bridging cross-workbook entities with person-diverse selection."""
         if len(rows) <= max_rows:
             return [(idx + 1, row) for idx, row in enumerate(rows)]
 
         active_tf = (
             time_filter if time_filter is not None else extract_query_time_filter(query)
         )
-        date_cols: tuple[str, ...] = ()
-        if active_tf.is_active and headers:
-            date_cols = WorkbookSchema.from_headers(headers).date_cols
+        eff_schema = schema or (WorkbookSchema.from_headers(headers) if headers else None)
+        date_cols: tuple[str, ...] = (
+            eff_schema.date_cols if (active_tf.is_active and eff_schema is not None) else ()
+        )
 
         terms = SheetService._extract_query_terms(query)[:32]
-        if not terms and not (active_tf.is_active and date_cols):
+        if not terms and not bridged_names and not (active_tf.is_active and date_cols):
             return [(idx + 1, row) for idx, row in enumerate(rows[:5])]
+
+        bridged_surnames_and_full: list[tuple[str, tuple[str, ...]]] = []
+        bridged_index_tokens: list[str] = []
+        for raw_bn in bridged_names:
+            bn_norm = _WHITESPACE_RE.sub(" ", (raw_bn or "").strip().lower())
+            bn_toks = tuple(t for t in _QUERY_SPLIT_RE.split(bn_norm) if len(t) >= 3)
+            if bn_toks:
+                bridged_surnames_and_full.append((bn_norm, bn_toks))
+                bridged_index_tokens.extend(bn_toks[:2])
 
         cleaned_for_concepts = _INLINE_MENTION_RE.sub("", query or "").strip()
         underscore_parts = {
@@ -1274,11 +1368,12 @@ class SheetService:
         if (
             search_index is not None
             and len(rows) > 40
-            and terms
+            and (terms or bridged_index_tokens)
             and not (active_tf.is_active and date_cols)
         ):
             idx_hits = search_index.candidate_row_indices(
-                [*terms, *expanded_concepts], max_candidates=max(80, max_rows * 10)
+                [*terms, *expanded_concepts, *bridged_index_tokens],
+                max_candidates=max(100, max_rows * 12),
             )
             if idx_hits:
                 candidate_pairs = [(i, rows[i]) for i in idx_hits if i < len(rows)]
@@ -1287,7 +1382,7 @@ class SheetService:
         else:
             candidate_pairs = list(enumerate(rows))
 
-        scored: list[tuple[float, int, dict[str, str]]] = []
+        scored: list[tuple[float, str, int, dict[str, str]]] = []
         for idx, row in candidate_pairs:
             score = score_sheet_row_semantically(
                 row=row,
@@ -1297,17 +1392,59 @@ class SheetService:
             )
             if date_cols and row_matches_time_filter(row, date_cols, active_tf):
                 score += 3.0
+            matched_person_key = ""
+            if bridged_surnames_and_full:
+                row_person = (
+                    _WHITESPACE_RE.sub(
+                        " ", eff_schema.extract_person_name(row).lower()
+                    ).strip()
+                    if eff_schema is not None
+                    else ""
+                )
+                row_name_hay = row_person or " ".join(
+                    str(v).lower() for v in row.values() if v
+                )
+                for bn_norm, bn_toks in bridged_surnames_and_full:
+                    if bn_norm in row_name_hay or (
+                        len(bn_toks) >= 2 and all(t in row_name_hay for t in bn_toks[:2])
+                    ) or (len(bn_toks) == 1 and bn_toks[0] in row_name_hay):
+                        score += 14.0
+                        matched_person_key = bn_norm
+                        break
             if score > 0:
-                scored.append((score, idx, row))
+                scored.append((score, matched_person_key, idx, row))
 
-        scored.sort(key=lambda item: (-item[0], item[1]))
+        scored.sort(key=lambda item: (-item[0], item[2]))
         if not scored:
             return [(idx + 1, row) for idx, row in enumerate(rows[:5])]
+
+        # When cross-workbook entities matched, guarantee at least 1 row per distinct matched person before repeats
+        if bridged_surnames_and_full and any(item[1] for item in scored):
+            picked: list[tuple[int, dict[str, str]]] = []
+            picked_indices: set[int] = set()
+            seen_people: set[str] = set()
+            for _sc, p_key, idx, row in scored:
+                if p_key and p_key not in seen_people:
+                    seen_people.add(p_key)
+                    picked.append((idx + 1, row))
+                    picked_indices.add(idx)
+                    if len(picked) >= max_rows:
+                        return picked
+            for _sc, p_key, idx, row in scored:
+                if idx in picked_indices:
+                    continue
+                if p_key:
+                    picked.append((idx + 1, row))
+                    picked_indices.add(idx)
+                    if len(picked) >= max_rows:
+                        return picked
+            return picked
+
         top_score = scored[0][0]
         if top_score >= 4.0:
             min_keep = top_score * 0.45
             scored = [item for item in scored if item[0] >= min_keep]
-        return [(idx + 1, row) for _score, idx, row in scored[:max_rows]]
+        return [(idx + 1, row) for _score, _pk, idx, row in scored[:max_rows]]
 
     @staticmethod
     def is_chart_request(query: str) -> bool:
@@ -1438,6 +1575,11 @@ class SheetService:
         )
         single_wb = len(items) == 1
         multi_compact = len(items) >= 3
+        bridged_names = (
+            self._collect_bridged_entity_names(items, query)
+            if (len(items) >= 2 and (intent is None or intent.wants_raw_rows))
+            else ()
+        )
         static_blocks: list[str] = []
         dynamic_blocks: list[str] = []
         cumulative_static_rows = 0
@@ -1479,7 +1621,12 @@ class SheetService:
                 )
                 continue
 
-            max_rows = 5 if multi_compact else (8 if single_wb else 5)
+            base_max_rows = 5 if multi_compact else (8 if single_wb else 5)
+            max_rows = (
+                max(base_max_rows, min(18, len(bridged_names) * 2))
+                if bridged_names
+                else base_max_rows
+            )
             wb_index = (
                 search_indexes[idx]
                 if search_indexes is not None and idx < len(search_indexes)
@@ -1492,6 +1639,8 @@ class SheetService:
                 headers=headers,
                 time_filter=time_filter,
                 search_index=wb_index,
+                bridged_names=bridged_names,
+                schema=item.schema,
             )
             dynamic_blocks.extend(
                 self._render_workbook_table_block(

@@ -1945,10 +1945,17 @@ def _profile_single_column(
     has_person_name = bool(
         schema.primary_name or resolve_split_name_columns(schema.headers) is not None
     )
+    # Preserve explicit 'No' / 'False' values in Yes/No question columns (e.g. 'Charge to MAIFIP?')
+    is_boolean_flag_col = col.strip().endswith("?") or any(
+        (r.get(col) or "").strip().lower() in {"yes", "true"}
+        for r in rows[:50]
+    )
 
     for r in rows:
         raw = sanitize_prompt_label(r.get(col, ""), 120)
-        if not is_non_empty_entry(raw):
+        if not is_non_empty_entry(raw) and not (
+            is_boolean_flag_col and raw.lower() in {"no", "false"}
+        ):
             continue
         non_empty += 1
         parsed_num = _try_parse_float(raw)

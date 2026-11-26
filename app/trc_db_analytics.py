@@ -459,9 +459,12 @@ def build_social_classification_lines(
 
     tiers: Counter[str] = Counter()
     maifip_flags: Counter[str] = Counter()
+    person_maifip_flags: dict[str, set[str]] = defaultdict(set)
+    person_display: dict[str, str] = {}
     indigent_cnt = 0
     total_charge = 0.0
     total_maifip = 0.0
+    excluded_maifip_formula = 0.0
     total_disc = 0.0
     total_net = 0.0
     fin_hits = 0
@@ -473,15 +476,31 @@ def build_social_classification_lines(
                 tiers[t_val] += 1
                 if _INDIGENT_TIER_RE.match(t_val) or "indigent" in t_val.lower() or t_val.lower() in {"d", "class d"}:
                     indigent_cnt += 1
+        row_flag_state = ""
         if maifip_flag_col:
             f_val = sanitize_cell_label(row.get(maifip_flag_col, ""), 16)
-            if f_val.lower() in {"yes", "no"}:
-                maifip_flags[f_val.title()] += 1
+            f_low = f_val.lower()
+            if f_low in {"yes", "no"}:
+                row_flag_state = f_low.title()
+                maifip_flags[row_flag_state] += 1
+            else:
+                row_flag_state = "Blank"
+            raw_person = extract_canonical_person_name(row, headers)
+            safe_person = sanitize_cell_label(raw_person, 64)
+            if adapters.non_empty(safe_person):
+                p_norm = adapters.norm_name(safe_person)
+                person_display.setdefault(p_norm, safe_person)
+                person_maifip_flags[p_norm].add(row_flag_state)
         if charge_col and (v := adapters.parse_float(str(row.get(charge_col, "")))) is not None and math.isfinite(v):
             total_charge += max(0.0, v)
             fin_hits += 1
         if maifip_col and (v := adapters.parse_float(str(row.get(maifip_col, "")))) is not None and math.isfinite(v):
-            total_maifip += max(0.0, v)
+            amt = max(0.0, v)
+            # Only count Column K automated amounts toward approved MAIFIP coverage when 'Charge to MAIFIP?' is not No/Blank
+            if maifip_flag_col and row_flag_state != "Yes":
+                excluded_maifip_formula += amt
+            else:
+                total_maifip += amt
             fin_hits += 1
         if disc_col and (v := adapters.parse_float(str(row.get(disc_col, "")))) is not None and math.isfinite(v):
             total_disc += max(0.0, v)
@@ -502,7 +521,54 @@ def build_social_classification_lines(
     if maifip_flags:
         mf_tot = sum(maifip_flags.values())
         mf_str = ", ".join(f"{k}={v} ({(v / mf_tot) * 100.0:.1f}%)" for k, v in maifip_flags.most_common())
-        lines.append(f"    - MAIFIP Subsidy Endorsement ('{adapters.compact_label(maifip_flag_col or 'MAIFIP', 24)}'): {mf_str}")
+        flag_lbl = adapters.compact_label(maifip_flag_col or "MAIFIP", 24)
+        lines.append(f"    - MAIFIP Subsidy Endorsement ('{flag_lbl}'): {mf_str}")
+    if maifip_flag_col and person_maifip_flags:
+        flag_lbl = adapters.compact_label(maifip_flag_col, 24)
+        yes_people: list[str] = []
+        no_people: list[str] = []
+        mixed_people: list[str] = []
+        blank_people: list[str] = []
+        for p_norm, flags in person_maifip_flags.items():
+            disp = person_display[p_norm]
+            has_yes = "Yes" in flags
+            has_no = "No" in flags
+            if has_yes and has_no:
+                mixed_people.append(disp)
+            elif has_yes:
+                yes_people.append(disp)
+            elif has_no:
+                no_people.append(disp)
+            else:
+                blank_people.append(disp)
+        lines.append(
+            f"    - MAIFIP Eligibility Rule: A client is eligible/charged to MAIFIP ONLY when '{flag_lbl}' = Yes. "
+            f"NEVER infer 'Yes' from Social Classification (even Indigent 100%) or from automated MAIFIP formula columns when '{flag_lbl}' is 'No' or Blank."
+        )
+        if yes_people:
+            yes_sorted = sorted(yes_people)
+            lines.append(
+                f"    - Clients with '{flag_lbl}' = Yes ({len(yes_sorted)}): "
+                + "; ".join(yes_sorted[:40])
+            )
+        if no_people:
+            no_sorted = sorted(no_people)
+            lines.append(
+                f"    - Clients with '{flag_lbl}' = No ({len(no_sorted)}): "
+                + "; ".join(no_sorted[:40])
+            )
+        if mixed_people:
+            mixed_sorted = sorted(mixed_people)
+            lines.append(
+                f"    - Clients with '{flag_lbl}' = Mixed Yes & No ({len(mixed_sorted)}): "
+                + "; ".join(mixed_sorted[:40])
+            )
+        if blank_people:
+            blank_sorted = sorted(blank_people)
+            lines.append(
+                f"    - Clients with '{flag_lbl}' = Blank/Unset ({len(blank_sorted)}): "
+                + "; ".join(blank_sorted[:40])
+            )
     if fin_hits > 0:
         parts: list[str] = []
         if charge_col:
@@ -510,6 +576,10 @@ def build_social_classification_lines(
         if maifip_col:
             cov_note = f" ({(total_maifip / total_charge) * 100.0:.1f}% of charges)" if total_charge > 0 else ""
             parts.append(f"MAIFIP Covered=₱{total_maifip:,.2f}{cov_note}")
+            if excluded_maifip_formula > 0.0:
+                parts.append(
+                    f"Unapproved ('No'/Blank) Formula Amount Excluded=₱{excluded_maifip_formula:,.2f}"
+                )
         if disc_col and total_disc > 0:
             parts.append(f"Social Discounts=₱{total_disc:,.2f}")
         if net_col:

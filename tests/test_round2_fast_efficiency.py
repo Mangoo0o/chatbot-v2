@@ -805,3 +805,109 @@ def test_round2_review_hardening_rbac_fast_path_dedup_warmup_and_toctou(
         sheet_service.set_cached_workbooks(prev_global_wbs)
         knowledge_service.set_cached_entries(prev_kb)
         clear_response_cache()
+
+
+def test_cross_workbook_maifip_eligibility_preserves_column_j_no_and_bridges_entities() -> None:
+    """Verifies Column J='No' is never dropped or misread as 'Yes' on multi-sheet La Union + MAIFIP joins."""
+    pwuds_wb = {
+        "mentionKey": "PWUDs_Dashboard",
+        "workbookTitle": "PWUDs Dashboard",
+        "tabsSummary": "(Report) DDE",
+        "tabNames": ["(Report) DDE"],
+        "rowCount": 6,
+        "headers": ["_Tab", "Last Name", "First Name", "Middle Name", "Province", "Sex"],
+        "rows": [
+            {"_Tab": "(Report) DDE", "Last Name": "Mamalu", "First Name": "Papama", "Middle Name": "Casison", "Province": "LA UNION", "Sex": "Female"},
+            {"_Tab": "(Report) DDE", "Last Name": "Shimih", "First Name": "Shannah", "Middle Name": "Shemeh", "Province": "LA UNION", "Sex": "Female"},
+            {"_Tab": "(Report) DDE", "Last Name": "Macmac", "First Name": "Cynthia", "Middle Name": "Sharp", "Province": "LA UNION", "Sex": "Female"},
+            {"_Tab": "(Report) DDE", "Last Name": "Orpilla", "First Name": "Pierro", "Middle Name": "Fatui", "Province": "LA UNION", "Sex": "Male"},
+            {"_Tab": "(Report) DDE", "Last Name": "Shoyo", "First Name": "Hinata", "Middle Name": "Boke", "Province": "LA UNION", "Sex": "Male"},
+            {"_Tab": "(Report) DDE", "Last Name": "Cortez", "First Name": "Drex", "Middle Name": "Picar", "Province": "PANGASINAN", "Sex": "Male"},
+        ],
+        "sharedUrl": "https://docs.google.com/spreadsheets/d/1pwudsMaifipTest00001/edit",
+        "spreadsheetId": "1pwudsMaifipTest00001",
+        "connectionState": "Connected",
+        "accessScope": "user",
+        "lastSyncedAt": "12:00 UTC",
+    }
+    # 28-row Social Class sheet where Shoyo sits at the very bottom (Row 28) with Ind 100% + Column J='No' + Column K='9750.00'
+    social_rows: list[dict[str, str]] = [
+        {
+            "_Tab": "Raw",
+            "Date": "04/01/2026",
+            "Last Name": f"Other{i:02d}",
+            "First Name": "Client",
+            "Middle Name": "X",
+            "Social Classification": "Ind (100% Discount)",
+            "Service Availed": "Drug Dependency Exam",
+            "Price (Automated)": "1000.00",
+            "Charge to MAIFIP?": "Yes",
+            "Chargable to MAIFIP (Automated)": "1000.00",
+        }
+        for i in range(1, 21)
+    ]
+    social_rows.extend(
+        [
+            {"_Tab": "Raw", "Date": "04/10/2026", "Last Name": "Ambrocio", "First Name": "Geryme", "Middle Name": "Muyano", "Social Classification": "C2 (50% Discount)", "Service Availed": "Residential Program", "Price (Automated)": "106750.00", "Charge to MAIFIP?": "", "Chargable to MAIFIP (Automated)": "500.00"},
+            {"_Tab": "Raw", "Date": "04/11/2026", "Last Name": "Mamalu", "First Name": "Papama", "Middle Name": "Casison", "Social Classification": "Ind (100% Discount)", "Service Availed": "Outpatient Program", "Price (Automated)": "5625.00", "Charge to MAIFIP?": "Yes", "Chargable to MAIFIP (Automated)": "5625.00"},
+            {"_Tab": "Raw", "Date": "04/12/2026", "Last Name": "Macmac", "First Name": "Cynthia", "Middle Name": "Sharp", "Social Classification": "Ind (100% Discount)", "Service Availed": "Residential Program", "Price (Automated)": "106750.00", "Charge to MAIFIP?": "Yes", "Chargable to MAIFIP (Automated)": "106750.00"},
+            {"_Tab": "Raw", "Date": "04/13/2026", "Last Name": "Shimih", "First Name": "Shannah", "Middle Name": "Shemeh", "Social Classification": "C3 (75% Discount)", "Service Availed": "Drug Dependency Exam", "Price (Automated)": "1000.00", "Charge to MAIFIP?": "No", "Chargable to MAIFIP (Automated)": "750.00"},
+            {"_Tab": "Raw", "Date": "04/14/2026", "Last Name": "Orpilla", "First Name": "Pierro", "Middle Name": "Fatui", "Social Classification": "Ind (100% Discount)", "Service Availed": "Aftercare Program", "Price (Automated)": "9750.00", "Charge to MAIFIP?": "Yes", "Chargable to MAIFIP (Automated)": "9750.00"},
+            {"_Tab": "Raw", "Date": "04/15/2026", "Last Name": "Cortez", "First Name": "Drex", "Middle Name": "Picar", "Social Classification": "A (Full Payee)", "Service Availed": "Outpatient Program", "Price (Automated)": "5625.00", "Charge to MAIFIP?": "No", "Chargable to MAIFIP (Automated)": ""},
+            {"_Tab": "Raw", "Date": "04/16/2026", "Last Name": "Shoyo", "First Name": "Hinata", "Middle Name": "Boke", "Social Classification": "Ind (100% Discount)", "Service Availed": "Aftercare Program", "Price (Automated)": "9750.00", "Charge to MAIFIP?": "No", "Chargable to MAIFIP (Automated)": "9750.00"},
+        ]
+    )
+    social_wb = {
+        "mentionKey": "Social_Class",
+        "workbookTitle": "Social Class",
+        "tabsSummary": "Raw",
+        "tabNames": ["Raw"],
+        "rowCount": len(social_rows),
+        "headers": [
+            "_Tab", "Date", "Last Name", "First Name", "Middle Name",
+            "Social Classification", "Service Availed", "Price (Automated)",
+            "Charge to MAIFIP?", "Chargable to MAIFIP (Automated)",
+        ],
+        "rows": social_rows,
+        "sharedUrl": "https://docs.google.com/spreadsheets/d/1socialMaifipTest0001/edit",
+        "spreadsheetId": "1socialMaifipTest0001",
+        "connectionState": "Connected",
+        "accessScope": "admin",
+        "lastSyncedAt": "12:00 UTC",
+    }
+
+    svc = SheetService()
+    svc.set_cached_workbooks([pwuds_wb, social_wb, _build_yakap_wb(access_scope="user")])
+
+    q = "Provide a list of clients from La Union and check if there are eligible for MAIFIP"
+    admin_prompt = svc.build_system_instruction(role="admin", query=q)
+
+    # 1. Column 'Charge to MAIFIP?' preserves BOTH Yes and No values (never drops 'No' as empty!)
+    assert "No=3" in admin_prompt
+    # 2. Deterministic per-client MAIFIP roster accurately puts Shoyo & Shimih under 'No', never under 'Yes'
+    assert "MAIFIP Eligibility Rule:" in admin_prompt
+    no_line = next(
+        ln for ln in admin_prompt.splitlines() if "Clients with 'Charge to MAIFIP?' = No" in ln
+    )
+    yes_line = next(
+        ln for ln in admin_prompt.splitlines() if "Clients with 'Charge to MAIFIP?' = Yes" in ln
+    )
+    assert "Shoyo, Hinata Boke" in no_line
+    assert "Shimih, Shannah Shemeh" in no_line
+    assert "Shoyo, Hinata Boke" not in yes_line
+    assert "Mamalu, Papama Casison" in yes_line
+    assert "Macmac, Cynthia Sharp" in yes_line
+    assert "Orpilla, Pierro Fatui" in yes_line
+    # 3. Unapproved ('No'/Blank) Column K formula amounts are excluded from approved MAIFIP Covered total
+    assert "Unapproved ('No'/Blank) Formula Amount Excluded=₱11,000.00" in admin_prompt
+    # 4. Cross-workbook entity bridging guarantees Row 27 (Shoyo | No) and Mamalu appear in Social Class Shown Rows
+    soc_block = admin_prompt[admin_prompt.index("=== Workbook: Social Class"):]
+    soc_block = soc_block[: soc_block.index("\n=== ")] if "\n=== " in soc_block else soc_block
+    assert "Shoyo" in soc_block and "No" in soc_block
+    assert "Mamalu" in soc_block and "Yes" in soc_block
+
+    # 5. RBAC zero-leakage: 'user' role NEVER sees admin-scoped Social Class or bridged admin records
+    user_prompt = svc.build_system_instruction(role="user", query=q)
+    assert "Social Class" not in user_prompt
+    assert "Charge to MAIFIP?" not in user_prompt
+    assert "Unapproved ('No'/Blank)" not in user_prompt
