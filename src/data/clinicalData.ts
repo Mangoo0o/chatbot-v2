@@ -22,9 +22,9 @@ export const MODEL_TIER_CONFIG: Record<
     description: 'Ultra-fast instant replies',
   },
   flash: {
-    id: 'gemini-3.8-flash',
-    shortLabel: '3.8 Flash',
-    fullLabel: 'Gemini 3.8 Flash',
+    id: 'gemini-3.5-flash',
+    shortLabel: '3.5 Flash',
+    fullLabel: 'Gemini 3.5 Flash',
     description: 'Balanced speed & reasoning',
   },
   pro: {

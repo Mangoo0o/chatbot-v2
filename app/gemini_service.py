@@ -16,8 +16,17 @@ from google import genai
 from google.genai import types
 
 from app.config import settings
+from app.fast_responder import (
+    CachedAnswerEntry,
+    ResponseCacheKey,
+    exact_response_cache,
+    fingerprint_api_key,
+    normalize_query_for_cache,
+    try_direct_fast_answer,
+)
+from app.knowledge_service import knowledge_service
 from app.ml_types import sanitize_cell_label
-from app.numeric_verifier import verify_numeric_grounding
+from app.numeric_verifier import NumericVerificationResult, verify_numeric_grounding
 from app.query_router import is_simple_fast_thinking_query
 from app.sheet_analytics import (
     WorkbookSchema,
@@ -43,11 +52,13 @@ ALLOWED_GEMINI_MODELS = frozenset(
     }
 )
 ALLOWED_THINKING_LEVELS = frozenset({"low", "medium", "high"})
-FALLBACK_OVERLOAD_MODEL = "gemini-3.5-flash-lite"
+FLASH_LITE_MODEL = "gemini-3.5-flash-lite"
+FLASH_REASONING_MODEL = "gemini-3.5-flash"
+FALLBACK_OVERLOAD_MODEL = FLASH_LITE_MODEL
 FAILOVER_MODEL_CHAIN = (
-    "gemini-3.5-flash-lite",
+    FLASH_LITE_MODEL,
+    FLASH_REASONING_MODEL,
     "gemini-3.6-flash",
-    "gemini-3.5-flash",
     "gemini-3.8-flash",
     "gemini-4-hydrogen",
 )
@@ -496,25 +507,54 @@ def _build_repeat_question_input(ctx: ChatStreamRequestContext) -> str:
 
 _MAX_HISTORY_TURNS = 12
 _MAX_HISTORY_TURN_CHARS = 4000
+_RECENT_HISTORY_TURN_CHARS = 1200
+_OLDER_HISTORY_TURN_CHARS = 360
+_RECENT_HISTORY_WINDOW = 4
 _CONTROL_BIDI_RE = re.compile(
     r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069]"
 )
+_HISTORY_CHART_FENCE_RE = re.compile(r"```chart\b[\s\S]*?```", re.IGNORECASE)
+_HISTORY_CHART_TITLE_RE = re.compile(r'"title"\s*:\s*"([^"\r\n]{1,80})"')
 
 
-def _sanitize_history_turn_text(text: str, *, max_chars: int = _MAX_HISTORY_TURN_CHARS) -> str:
-    """Strips control/bidi characters while preserving newlines and caps turn length."""
-    cleaned = _CONTROL_BIDI_RE.sub("", text or "").strip()
-    return cleaned[:max_chars]
+def _strip_chart_json_for_history(text: str) -> str:
+    """Replaces verbose fenced ```chart JSON blocks in past assistant turns with compact title stubs."""
+    if "```chart" not in (text or "").lower():
+        return text
+
+    def _replace_chart(match: re.Match[str]) -> str:
+        title_match = _HISTORY_CHART_TITLE_RE.search(match.group(0))
+        return f"[Chart: {title_match.group(1)}]" if title_match else "[Chart]"
+
+    return _HISTORY_CHART_FENCE_RE.sub(_replace_chart, text)
+
+
+def _sanitize_history_turn_text(
+    text: str,
+    *,
+    max_chars: int = _RECENT_HISTORY_TURN_CHARS,
+) -> str:
+    """Strips control/bidi chars first, then replaces old chart JSON blobs and caps length."""
+    cleaned = _CONTROL_BIDI_RE.sub("", text or "")
+    compact = _strip_chart_json_for_history(cleaned).strip()
+    return compact[:max_chars]
 
 
 def _build_alternating_turns(
     recent_history: tuple[tuple[str, str], ...],
     current_user_text: str,
 ) -> list[tuple[str, str]]:
-    """Builds strictly alternating ('user'/'assistant', text) turns, coalescing adjacent same-role entries."""
+    """Builds strictly alternating ('user'/'assistant', text) turns with tiered length compression."""
+    window = recent_history[-_MAX_HISTORY_TURNS:]
+    recent_start = max(0, len(window) - _RECENT_HISTORY_WINDOW)
     merged: list[tuple[str, str]] = []
-    for sender, raw_text in recent_history[-_MAX_HISTORY_TURNS:]:
-        trimmed = _sanitize_history_turn_text(raw_text)
+    for idx, (sender, raw_text) in enumerate(window):
+        turn_cap = (
+            _RECENT_HISTORY_TURN_CHARS
+            if idx >= recent_start
+            else _OLDER_HISTORY_TURN_CHARS
+        )
+        trimmed = _sanitize_history_turn_text(raw_text, max_chars=turn_cap)
         if not trimmed:
             continue
         norm_role = "assistant" if sender == "assistant" else "user"
@@ -522,7 +562,7 @@ def _build_alternating_turns(
             continue
         if merged and merged[-1][0] == norm_role:
             combined = f"{merged[-1][1]}\n\n{trimmed}"
-            merged[-1] = (norm_role, combined[-_MAX_HISTORY_TURN_CHARS:])
+            merged[-1] = (norm_role, combined[-turn_cap:])
         else:
             merged.append((norm_role, trimmed))
 
@@ -545,7 +585,9 @@ def _build_interaction_input(
     use_previous_id: bool,
 ) -> str | list[dict[str, Any]]:
     """Builds Interactions API input, injecting strictly alternating StepParams when previous_interaction_id is absent."""
-    effective_input = _build_repeat_question_input(ctx)
+    effective_input = _CONTROL_BIDI_RE.sub(
+        "", _build_repeat_question_input(ctx)
+    ).strip()
     if use_previous_id or not ctx.recent_history:
         return effective_input
 
@@ -561,13 +603,61 @@ def _build_interaction_input(
     ]
 
 
+def _resolve_effective_model(ctx: ChatStreamRequestContext) -> str:
+    """Option A All-3.5 Smart Split: routes simple turns to 3.5-flash-lite and complex/verify turns to 3.5-flash."""
+    if ctx.verify_mode:
+        return FLASH_REASONING_MODEL
+
+    req_model = (
+        ctx.model_name
+        if ctx.model_name in ALLOWED_GEMINI_MODELS
+        else settings.gemini_model
+    )
+    if req_model != FLASH_LITE_MODEL:
+        return req_model
+
+    requested_thinking = (ctx.thinking_level or "").strip().lower()
+    if (
+        requested_thinking in {"medium", "high"}
+        or ctx.implicit_feedback_flagged
+        or sheet_service.is_chart_request(ctx.prompt)
+        or not is_simple_fast_thinking_query(
+            ctx.prompt,
+            verify_mode=False,
+            implicit_flagged=False,
+        )
+    ):
+        return FLASH_REASONING_MODEL
+    return FLASH_LITE_MODEL
+
+
+def _resolve_max_output_tokens(
+    ctx: ChatStreamRequestContext,
+    *,
+    effective_model: str = "",
+    effective_thinking: str = "",
+) -> int:
+    """Caps concise Flash-Lite turns at 512 tokens while giving reasoning/medium/high/expanded turns 2048 tokens."""
+    norm_thinking = (effective_thinking or "").strip().lower()
+    if (
+        ctx.verify_mode
+        or norm_thinking in {"medium", "high"}
+        or (effective_model and effective_model != FLASH_LITE_MODEL)
+        or sheet_service.wants_expanded_format(ctx.prompt)
+        or sheet_service.is_chart_request(ctx.prompt)
+        or len((ctx.prompt or "").strip()) > 220
+    ):
+        return 2048
+    return 512
+
+
 def _resolve_effective_thinking_level(
     ctx: ChatStreamRequestContext,
     effective_model: str,
     *,
     fast_api: bool = False,
 ) -> str:
-    """Selects adaptive thinking budget: honors explicit user medium/high requests, caps default simple lookups to low/MINIMAL."""
+    """Selects adaptive thinking budget: honors explicit medium/high, caps simple turns to low/MINIMAL."""
     if ctx.verify_mode:
         return "HIGH" if fast_api else "high"
 
@@ -583,9 +673,11 @@ def _resolve_effective_thinking_level(
         return "MINIMAL" if fast_api else "low"
 
     if requested_thinking in ALLOWED_THINKING_LEVELS:
+        if fast_api and effective_model == FLASH_REASONING_MODEL and requested_thinking == "low":
+            return "MEDIUM"
         return requested_thinking.upper() if fast_api else requested_thinking
     if fast_api:
-        return "MINIMAL"
+        return "MEDIUM" if effective_model == FLASH_REASONING_MODEL else "MINIMAL"
     if effective_model == "gemini-4-hydrogen":
         return "low"
     return settings.gemini_thinking_level or "medium"
@@ -617,6 +709,11 @@ def _stream_gemini_interaction(
         "generation_config": {
             "thinking_level": effective_thinking,
             "thinking_summaries": "none",
+            "max_output_tokens": _resolve_max_output_tokens(
+                ctx,
+                effective_model=effective_model,
+                effective_thinking=effective_thinking,
+            ),
         },
     }
     if use_prev_id:
@@ -721,6 +818,11 @@ def _stream_fast_generate_content(
     config = types.GenerateContentConfig(
         system_instruction=system_instruction,
         temperature=0.0,
+        max_output_tokens=_resolve_max_output_tokens(
+            ctx,
+            effective_model=model_name,
+            effective_thinking=fast_thinking,
+        ),
         http_options=types.HttpOptions(timeout=45_000),
         thinking_config=types.ThinkingConfig(
             thinking_level=fast_thinking,
@@ -802,11 +904,7 @@ def _run_gemini_with_failover(
     system_instruction: str,
 ) -> Iterator[tuple[str | None, str | None]]:
     """Streams from primary Gemini model with multi-model failover on 429/503/timeout."""
-    primary_model = (
-        resolved.model_name
-        if resolved.model_name in ALLOWED_GEMINI_MODELS
-        else settings.gemini_model
-    )
+    primary_model = _resolve_effective_model(resolved)
     has_models_api = hasattr(client, "models")
 
     raw_chain: list[str] = [primary_model]
@@ -824,7 +922,7 @@ def _run_gemini_with_failover(
     for idx, candidate_model in enumerate(candidates):
         is_primary = candidate_model == primary_model
         use_fast_path = has_models_api and (
-            candidate_model == FALLBACK_OVERLOAD_MODEL
+            candidate_model in {FLASH_LITE_MODEL, FLASH_REASONING_MODEL}
             or (
                 (resolved.thinking_level or "").strip().lower() == "low"
                 and candidate_model in {"gemini-4-hydrogen", "gemini-4-neon"}
@@ -903,13 +1001,99 @@ def _run_gemini_with_failover(
         raise last_exc
 
 
+def _finalize_sse_done_event(
+    resolved: ChatStreamRequestContext,
+    *,
+    full_text: str,
+    latest_interaction_id: str | None,
+    record_usage: bool,
+    matched_knowledge_ids: Sequence[str],
+    matched_corpus_ids: tuple[str, ...],
+    active_workbook_keys: tuple[str, ...],
+    system_instruction: str = "",
+    used_live_gemini: bool = False,
+    fast_path_source: str = "",
+    cache_hit: bool = False,
+) -> str:
+    """Runs knowledge/trace/persistence callbacks and builds the terminal SSE done frame."""
+    if record_usage and matched_knowledge_ids and resolved.on_knowledge_used is not None:
+        try:
+            resolved.on_knowledge_used(list(matched_knowledge_ids))
+        except Exception as exc:
+            logger.debug("Knowledge usage telemetry skipped: %s", exc)
+
+    if resolved.on_retrieval_trace is not None:
+        try:
+            resolved.on_retrieval_trace(
+                matched_corpus_ids,
+                tuple(matched_knowledge_ids),
+                active_workbook_keys,
+            )
+        except Exception as exc:
+            logger.debug("Retrieval trace preparation skipped: %s", exc)
+
+    persisted_message_id: str | None = None
+    if resolved.on_complete is not None:
+        try:
+            persisted_message_id = resolved.on_complete(
+                full_text, latest_interaction_id
+            )
+        except Exception as exc:
+            logger.error(
+                "Assistant turn persistence failed for %s: %s",
+                resolved.conversation_id,
+                type(exc).__name__,
+            )
+
+    done_payload: dict[str, Any] = {
+        "type": "done",
+        "conversation_id": resolved.conversation_id,
+        "interaction_id": latest_interaction_id,
+    }
+    has_sheet_analytics = (
+        "[DETERMINISTIC PYTHON FULL-SHEET ANALYTICS" in system_instruction
+        or "[QUERY-FILTERED PYTHON ANALYTICS" in system_instruction
+    )
+    if fast_path_source == "python_exact_count":
+        done_payload["numeric_grounding"] = NumericVerificationResult(
+            verified=True,
+            total_claims=1,
+            grounded_claims=1,
+            ungrounded_claims=(),
+            grounding_ratio=1.0,
+        ).to_dict()
+    elif used_live_gemini and has_sheet_analytics:
+        num_check = verify_numeric_grounding(full_text, system_instruction)
+        done_payload["numeric_grounding"] = num_check.to_dict()
+        if not num_check.verified:
+            safe_conv_id = sanitize_cell_label(resolved.conversation_id, 64)
+            safe_claims = ", ".join(
+                sanitize_cell_label(c, 24) for c in num_check.ungrounded_claims[:5]
+            )
+            logger.warning(
+                "Numeric grounding audit flagged %d ungrounded claim(s) in %s: %s",
+                len(num_check.ungrounded_claims),
+                safe_conv_id,
+                safe_claims,
+            )
+    if persisted_message_id:
+        done_payload["message_id"] = persisted_message_id
+    if resolved.implicit_feedback_flagged:
+        done_payload["implicit_feedback_flagged"] = True
+    if fast_path_source:
+        done_payload["fast_path"] = fast_path_source
+    if cache_hit:
+        done_payload["cache_hit"] = True
+    return format_sse_event(done_payload)
+
+
 def generate_chat_sse_stream(
     ctx: ChatStreamRequestContext | str = "",
     *,
     prompt: str = "",
     role: str = "user",
     conversation_id: str = "",
-    model_name: str = "gemini-3.8-flash",
+    model_name: str = "gemini-3.5-flash-lite",
     previous_interaction_id: str | None = None,
     context_tabs: Sequence[str] | None = None,
     on_complete: OnStreamComplete | None = None,
@@ -925,6 +1109,36 @@ def generate_chat_sse_stream(
         on_complete,
     )
     yield format_sse_event({"status": "thinking"})
+
+    api_key = settings.gemini_api_key
+    # 1. Conservative deterministic Python fast-path (0 LLM tokens, <2ms) for unambiguous greetings/counts/verified Q&A
+    if api_key:
+        direct_hit = try_direct_fast_answer(
+            svc=sheet_service,
+            prompt=resolved.prompt,
+            role=resolved.role,
+            context_tabs=resolved.context_tabs,
+            recent_history=resolved.recent_history,
+            verify_mode=resolved.verify_mode,
+            implicit_feedback_flagged=resolved.implicit_feedback_flagged,
+        )
+        if direct_hit is not None:
+            yield format_sse_event({"type": "text", "content": direct_hit.text})
+            yield _finalize_sse_done_event(
+                resolved,
+                full_text=direct_hit.text,
+                latest_interaction_id=None,
+                record_usage=bool(direct_hit.matched_knowledge_ids),
+                matched_knowledge_ids=direct_hit.matched_knowledge_ids,
+                matched_corpus_ids=(),
+                active_workbook_keys=direct_hit.active_workbook_keys,
+                fast_path_source=direct_hit.source,
+            )
+            return
+
+    # Snapshot cache versions BEFORE prompt build to prevent TOCTOU tagging of pre-update prompts under a newer version
+    sheet_ver_before = sheet_service.get_cache_version()
+    kb_ver_before = knowledge_service.get_cache_version()
 
     prompt_result = sheet_service.build_system_instruction_with_metadata(
         role=resolved.role,
@@ -946,10 +1160,60 @@ def generate_chat_sse_stream(
             "\n\n[IMPLICIT USER DISSATISFACTION DETECTED — SELF-AUDIT REQUIRED]:\n"
             f"{resolved.implicit_self_audit_hint}"
         )
+
+    # 2. RBAC-safe short-TTL exact answer cache for standalone Turn-1 questions (0 LLM tokens, <5ms)
+    cache_key: ResponseCacheKey | None = None
+    norm_q = normalize_query_for_cache(resolved.prompt)
+    versions_stable_for_read = (
+        sheet_service.get_cache_version() == sheet_ver_before
+        and knowledge_service.get_cache_version() == kb_ver_before
+    )
+    if (
+        api_key
+        and versions_stable_for_read
+        and norm_q
+        and len(norm_q) <= 400
+        and not resolved.verify_mode
+        and not resolved.implicit_feedback_flagged
+        and not resolved.recent_history
+        and not resolved.prior_workbook_scopes
+    ):
+        eff_model = _resolve_effective_model(resolved)
+        eff_thinking = _resolve_effective_thinking_level(
+            resolved,
+            eff_model,
+            fast_api=eff_model in {FLASH_LITE_MODEL, FLASH_REASONING_MODEL},
+        )
+        cache_key = ResponseCacheKey(
+            role=(resolved.role or "user").strip().lower(),
+            sheet_cache_version=sheet_ver_before,
+            knowledge_cache_version=kb_ver_before,
+            model_name=eff_model,
+            thinking_level=eff_thinking,
+            normalized_query=norm_q,
+            active_workbook_keys=prompt_result.active_workbook_keys,
+            wants_expanded=sheet_service.wants_expanded_format(resolved.prompt),
+            api_key_fingerprint=fingerprint_api_key(api_key),
+        )
+        cached_entry = exact_response_cache.get(cache_key)
+        if cached_entry is not None:
+            yield format_sse_event({"type": "text", "content": cached_entry.text})
+            yield _finalize_sse_done_event(
+                resolved,
+                full_text=cached_entry.text,
+                latest_interaction_id=None,
+                record_usage=bool(cached_entry.matched_knowledge_ids),
+                matched_knowledge_ids=cached_entry.matched_knowledge_ids,
+                matched_corpus_ids=cached_entry.matched_corpus_ids,
+                active_workbook_keys=cached_entry.active_workbook_keys,
+                cache_hit=True,
+            )
+            return
+
     accumulated_text: list[str] = []
     used_live_gemini = False
+    stream_interrupted = False
     latest_interaction_id: str | None = None
-    api_key = settings.gemini_api_key
 
     if api_key:
         try:
@@ -990,6 +1254,7 @@ def generate_chat_sse_stream(
                     {"type": "text", "content": fallback_text}
                 )
             else:
+                stream_interrupted = True
                 notice = "\n\n*(Stream interrupted; partial response shown above.)*"
                 accumulated_text.append(notice)
                 yield format_sse_event({"type": "text", "content": notice})
@@ -1004,65 +1269,37 @@ def generate_chat_sse_stream(
         accumulated_text.append(fallback_text)
         yield format_sse_event({"type": "text", "content": fallback_text})
 
-    if (
-        used_live_gemini
-        and matched_knowledge_ids
-        and resolved.on_knowledge_used is not None
-    ):
-        try:
-            resolved.on_knowledge_used(matched_knowledge_ids)
-        except Exception as exc:
-            logger.debug("Knowledge usage telemetry skipped: %s", exc)
-
     full_text = "".join(accumulated_text)
-    if resolved.on_retrieval_trace is not None:
-        try:
-            resolved.on_retrieval_trace(
-                matched_corpus_ids,
-                prompt_result.matched_knowledge_ids,
-                prompt_result.active_workbook_keys,
-            )
-        except Exception as exc:
-            logger.debug("Retrieval trace preparation skipped: %s", exc)
-
-    persisted_message_id: str | None = None
-    if resolved.on_complete is not None:
-        try:
-            persisted_message_id = resolved.on_complete(
-                full_text, latest_interaction_id
-            )
-        except Exception as exc:
-            logger.error(
-                "Assistant turn persistence failed for %s: %s",
-                resolved.conversation_id,
-                type(exc).__name__,
-            )
-
-    done_payload: dict[str, Any] = {
-        "type": "done",
-        "conversation_id": resolved.conversation_id,
-        "interaction_id": latest_interaction_id,
-    }
-    has_sheet_analytics = (
-        "[DETERMINISTIC PYTHON FULL-SHEET ANALYTICS" in system_instruction
-        or "[QUERY-FILTERED PYTHON ANALYTICS" in system_instruction
+    versions_still_stable = (
+        sheet_service.get_cache_version() == sheet_ver_before
+        and knowledge_service.get_cache_version() == kb_ver_before
     )
-    if used_live_gemini and has_sheet_analytics:
-        num_check = verify_numeric_grounding(full_text, system_instruction)
-        done_payload["numeric_grounding"] = num_check.to_dict()
-        if not num_check.verified:
-            safe_conv_id = sanitize_cell_label(resolved.conversation_id, 64)
-            safe_claims = ", ".join(
-                sanitize_cell_label(c, 24) for c in num_check.ungrounded_claims[:5]
-            )
-            logger.warning(
-                "Numeric grounding audit flagged %d ungrounded claim(s) in %s: %s",
-                len(num_check.ungrounded_claims),
-                safe_conv_id,
-                safe_claims,
-            )
-    if persisted_message_id:
-        done_payload["message_id"] = persisted_message_id
-    if resolved.implicit_feedback_flagged:
-        done_payload["implicit_feedback_flagged"] = True
-    yield format_sse_event(done_payload)
+    if (
+        cache_key is not None
+        and versions_still_stable
+        and used_live_gemini
+        and not stream_interrupted
+        and full_text.strip()
+    ):
+        exact_response_cache.put(
+            cache_key,
+            CachedAnswerEntry(
+                text=full_text,
+                matched_knowledge_ids=tuple(matched_knowledge_ids),
+                matched_corpus_ids=matched_corpus_ids,
+                active_workbook_keys=prompt_result.active_workbook_keys,
+                stored_at=time.monotonic(),
+            ),
+        )
+
+    yield _finalize_sse_done_event(
+        resolved,
+        full_text=full_text,
+        latest_interaction_id=latest_interaction_id,
+        record_usage=used_live_gemini,
+        matched_knowledge_ids=matched_knowledge_ids,
+        matched_corpus_ids=matched_corpus_ids,
+        active_workbook_keys=prompt_result.active_workbook_keys,
+        system_instruction=system_instruction,
+        used_live_gemini=used_live_gemini,
+    )

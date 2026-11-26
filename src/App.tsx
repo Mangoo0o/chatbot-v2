@@ -764,7 +764,7 @@ export default function App() {
     setIsStreaming(true);
     setThinkingLabel(
       isVerify
-        ? 'Double-checking with live sheet sync · Gemini 3.8 Flash (High)…'
+        ? 'Double-checking with live sheet sync · Gemini 3.5 Flash (High)…'
         : `Querying ${workbooks.length} connected Google Sheet(s) · ${activeModelConfig.shortLabel}…`,
     );
 
@@ -781,7 +781,7 @@ export default function App() {
           thread_id: targetThreadId,
           message: trimmed,
           context_tabs: activeContextTokens.map(t => t.replace(/^@/, '')),
-          model: isVerify ? 'gemini-3.8-flash' : activeModelConfig.id,
+          model: isVerify ? 'gemini-3.5-flash' : activeModelConfig.id,
           thinking_level: isVerify ? 'high' : thinkingLevel,
           verify_mode: isVerify,
           previous_answer: isVerify ? options?.previousAnswer ?? '' : '',

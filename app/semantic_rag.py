@@ -783,6 +783,14 @@ def _compute_rrf_map(
     return reciprocal_rank_fusion(lists)
 
 
+def warm_corpus_sparse_index(corpus: Sequence[TSection]) -> int:
+    """Builds the local Okapi BM25F + concept sparse index at startup with zero network/embedding calls."""
+    if not corpus:
+        return 0
+    _ensure_corpus_sparse_index(corpus)
+    return len(corpus)
+
+
 def rank_corpus_sections_semantically(
     query: str,
     corpus: Sequence[TSection],

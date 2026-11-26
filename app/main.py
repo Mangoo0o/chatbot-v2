@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import logging
 from pathlib import Path
+import threading
 from typing import Any, AsyncIterator
 
 from fastapi import FastAPI
@@ -13,6 +15,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app.auth import seed_initial_admin
 from app.database import Base, SessionLocal, engine, ensure_schema_migrations
+from app.hamaka_knowledge import warm_reference_corpus
 from app.knowledge_service import knowledge_service
 from app.ml_feedback_service import ml_feedback_service
 from app.routes.admin_routes import router as admin_router
@@ -32,10 +35,22 @@ STATIC_DIR = REPO_ROOT / "static"
 TEMPLATES_DIR = REPO_ROOT / "templates"
 
 
+logger = logging.getLogger(__name__)
+
+
 def _refresh_sheet_cache_from_db() -> list[dict[str, Any]]:
     """Callback registered with SheetService to reload cached workbooks from the DB on TTL expiry."""
     with SessionLocal() as db:
         return sync_memory_cache_from_db(db)
+
+
+def _warm_runtime_indexes() -> None:
+    """Pre-warms reference corpus BM25F index and per-role workbook search bundles off the critical startup path."""
+    try:
+        warm_reference_corpus()
+        sheet_service.warm_role_bundles()
+    except Exception as exc:
+        logger.debug("Background runtime index warmup skipped: %s", type(exc).__name__)
 
 
 @asynccontextmanager
@@ -51,6 +66,11 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         knowledge_service.sync_from_db(db)
         ml_feedback_service.sync_from_db(db)
         hydrate_dense_embedding_cache(db)
+    threading.Thread(
+        target=_warm_runtime_indexes,
+        name="hamaka-startup-warmup",
+        daemon=True,
+    ).start()
     try:
         yield
     finally:

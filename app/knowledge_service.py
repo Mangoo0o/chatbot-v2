@@ -337,6 +337,7 @@ class KnowledgeService:
         self._sync_lock = threading.Lock()
         self._entries: tuple[VerifiedKnowledgeItem, ...] = ()
         self._hydrated = False
+        self._cache_version: int = 0
 
     def set_cached_entries(
         self, entries: Sequence[VerifiedKnowledgeItem]
@@ -344,6 +345,11 @@ class KnowledgeService:
         with self._lock:
             self._entries = tuple(entries)
             self._hydrated = True
+            self._cache_version += 1
+
+    def get_cache_version(self) -> int:
+        with self._lock:
+            return self._cache_version
 
     def get_cached_entries(self) -> tuple[VerifiedKnowledgeItem, ...]:
         with self._lock:

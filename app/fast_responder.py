@@ -1,0 +1,461 @@
+"""RBAC-safe exact response cache and deterministic Python fast-path responder (0 LLM tokens)."""
+
+from __future__ import annotations
+
+from collections import OrderedDict
+from collections.abc import Sequence
+from dataclasses import dataclass
+import hashlib
+import re
+import threading
+import time
+from typing import Any
+
+from app.knowledge_service import knowledge_service
+from app.sheet_analytics import (
+    PreparedWorkbook,
+    _collect_scope_clients,
+    _normalize_sex,
+    extract_query_time_filter,
+    match_institutional_database,
+    resolve_split_name_columns,
+    sanitize_prompt_label,
+)
+from app.sheets_service import SheetService
+
+_WHITESPACE_RE = re.compile(r"\s+")
+_NORM_EXACT_RE = re.compile(r"[^a-z0-9]+")
+_INLINE_MENTION_RE = re.compile(r"(?<![\w.])@([a-zA-Z0-9_-]+)")
+_SCOPE_NOISE_WORDS = frozenset(
+    {"the", "sheet", "workbook", "spreadsheet", "file", "database", "db", "in", "on", "from", "under", "for"}
+)
+
+_PURE_GREETING_RE = re.compile(
+    r"^\s*(?:hi|hello|hey|good\s+(?:morning|afternoon|evening)|kumusta|kamusta|yo)[!., ]*$",
+    re.IGNORECASE,
+)
+_PURE_THANKS_RE = re.compile(
+    r"^\s*(?:thanks|thank\s+you|salamat|maraming\s+salamat|ty)[!., ]*$",
+    re.IGNORECASE,
+)
+
+# Disqualifies any nuanced, analytical, multi-condition, or filtered query from deterministic count bypass
+_FAST_PATH_DISQUALIFY_RE = re.compile(
+    r"\b(?:why|explain|compare|comparison|versus|vs|trend|trends|forecast|predict|"
+    r"risk|dropout|anomal|outlier|correlat|reconcil|summarize|summary|overview|"
+    r"recommend|diagnos|treatment|symptom|dosage|medication|withdrawal|side\s+effects?|"
+    r"percentage|percent|ratio|rate|average|avg|median|mean|sum|duration|stay|"
+    r"except|excluding|without|between|after|before|since|until|during|"
+    r"phase|province|municipality|city|barangay|address|dorm|dormitory|tab|age|status|service|services|"
+    r"referral|enlist|enlisted|tranche|disposition|category|type|class|reason|remarks?|notes?|"
+    r"who|which|what\s+is(?!\s+the\s+total\b)|list|show|find|lookup|search|chart|graph|plot|table|report|breakdown|"
+    r"all\s+sheets|all\s+workbooks|all\s+databases|each|per|by)\b",
+    re.IGNORECASE,
+)
+
+_SIMPLE_COUNT_QUERY_RE = re.compile(
+    r"^\s*(?:how\s+many|count(?:\s+of)?|total(?:\s+number\s+of)?|"
+    r"what(?:'s|\s+is)\s+the\s+total(?:\s+number\s+of)?)\s+"
+    r"(?:(?:the|all|total|active|current|enrolled|admitted|registered)\s+)*"
+    r"(?P<sex>males?|females?|men|women)?\s*"
+    r"(?:(?:active|current|enrolled|admitted|registered)\s+)*"
+    r"(?P<noun>patients?|clients?|residents?|records?|entries|rows?)"
+    r"(?:\s+(?:are\s+there|do\s+we\s+have|are|in\s+total|total))?"
+    r"(?:\s+(?:in|on|from|under|for)\s+(?:the\s+)?(?P<scope>[^?.,!]+))?\s*\??\s*$",
+    re.IGNORECASE,
+)
+
+# Patient-only institutional database numbers (DB #3 Form 1 - ER MedDetox, DB #6 Form 4 - Residential)
+_PATIENT_DB_NUMBERS = frozenset({3, 6})
+
+
+@dataclass(frozen=True, slots=True)
+class ResponseCacheKey:
+    """Immutable RBAC- and cache-version-scoped key for standalone exact-answer replay."""
+
+    role: str
+    sheet_cache_version: int
+    knowledge_cache_version: int
+    model_name: str
+    thinking_level: str
+    normalized_query: str
+    active_workbook_keys: tuple[str, ...]
+    wants_expanded: bool
+    api_key_fingerprint: str
+
+
+@dataclass(frozen=True, slots=True)
+class CachedAnswerEntry:
+    """Immutable cached response payload stored under strict RBAC key isolation."""
+
+    text: str
+    matched_knowledge_ids: tuple[str, ...]
+    matched_corpus_ids: tuple[str, ...]
+    active_workbook_keys: tuple[str, ...]
+    stored_at: float
+
+
+@dataclass(frozen=True, slots=True)
+class DirectFastAnswer:
+    """Deterministic Python answer returned without calling Gemini (0 LLM tokens)."""
+
+    text: str
+    source: str
+    matched_knowledge_ids: tuple[str, ...] = ()
+    active_workbook_keys: tuple[str, ...] = ()
+
+
+def normalize_query_for_cache(text: str) -> str:
+    """Normalizes query whitespace and casing for deterministic exact-cache lookup."""
+    return _WHITESPACE_RE.sub(" ", (text or "").strip().lower())
+
+
+def _normalize_alnum(text: str) -> str:
+    return _NORM_EXACT_RE.sub(" ", (text or "").strip().lower()).strip()
+
+
+def fingerprint_api_key(api_key: str) -> str:
+    """Returns a short non-reversible digest of the active API key to prevent cross-key cache bleed."""
+    if not api_key:
+        return "offline"
+    return hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:12]
+
+
+class ExactResponseCache:
+    """Thread-safe bounded LRU + TTL cache for standalone RBAC-isolated assistant replies."""
+
+    def __init__(self, *, maxsize: int = 256, ttl_seconds: float = 180.0) -> None:
+        self._maxsize = max(16, int(maxsize))
+        self._ttl_seconds = max(5.0, float(ttl_seconds))
+        self._lock = threading.Lock()
+        self._store: OrderedDict[ResponseCacheKey, CachedAnswerEntry] = OrderedDict()
+
+    def get(self, key: ResponseCacheKey) -> CachedAnswerEntry | None:
+        now = time.monotonic()
+        with self._lock:
+            entry = self._store.get(key)
+            if entry is None:
+                return None
+            if (now - entry.stored_at) > self._ttl_seconds:
+                self._store.pop(key, None)
+                return None
+            self._store.move_to_end(key)
+            return entry
+
+    def put(self, key: ResponseCacheKey, entry: CachedAnswerEntry) -> None:
+        with self._lock:
+            self._store[key] = entry
+            self._store.move_to_end(key)
+            while len(self._store) > self._maxsize:
+                self._store.popitem(last=False)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._store.clear()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._store)
+
+
+exact_response_cache = ExactResponseCache()
+
+
+def clear_response_cache() -> None:
+    """Clears the in-memory exact answer cache (used in tests or explicit cache resets)."""
+    exact_response_cache.clear()
+
+
+def _scope_matches_workbook_cleanly(scope_phrase: str, wb: dict[str, Any]) -> bool:
+    """Returns True only when every meaningful token in `scope_phrase` belongs to the workbook's title or mentionKey."""
+    scope_tokens = [
+        t for t in _normalize_alnum(scope_phrase).split() if t and t not in _SCOPE_NOISE_WORDS
+    ]
+    if not scope_tokens:
+        return True
+    wb_tokens = set(
+        _normalize_alnum(
+            f"{wb.get('workbookTitle', '')} {wb.get('mentionKey', '')}"
+        ).split()
+    )
+    return bool(wb_tokens) and all(tok in wb_tokens for tok in scope_tokens)
+
+
+def _resolve_single_target_workbook(
+    svc: SheetService,
+    role: str,
+    prompt: str,
+    context_tabs: Sequence[str],
+    scope_phrase: str,
+) -> tuple[dict[str, Any], PreparedWorkbook] | None:
+    """Resolves a single unambiguous RBAC-permitted workbook for a simple count query, or None."""
+    safe_wbs, prepared_wbs, _indexes = svc._get_role_bundle(role=role)
+    if not safe_wbs or len(safe_wbs) != len(prepared_wbs):
+        return None
+
+    inline_mentions = [m.lower() for m in _INLINE_MENTION_RE.findall(prompt or "")]
+    explicit_targets = {
+        t.strip().lstrip("@").lower() for t in (context_tabs or ()) if t.strip()
+    } | set(inline_mentions)
+
+    if explicit_targets:
+        matched = [
+            (wb, prep)
+            for wb, prep in zip(safe_wbs, prepared_wbs)
+            if wb.get("mentionKey", "").lower() in explicit_targets
+            or wb.get("workbookTitle", "").lower() in explicit_targets
+        ]
+        if len(matched) != 1:
+            return None
+        # Reject extra non-workbook filter terms (e.g., "in Male Dormitory in @Form_4_Residential")
+        if scope_phrase and not _scope_matches_workbook_cleanly(scope_phrase, matched[0][0]):
+            return None
+        return matched[0]
+
+    if scope_phrase:
+        scope_tokens = [
+            t for t in _normalize_alnum(scope_phrase).split() if t and t not in _SCOPE_NOISE_WORDS
+        ]
+        if not scope_tokens:
+            return (safe_wbs[0], prepared_wbs[0]) if len(safe_wbs) == 1 else None
+        matched = [
+            (wb, prep)
+            for wb, prep in zip(safe_wbs, prepared_wbs)
+            if _scope_matches_workbook_cleanly(scope_phrase, wb)
+        ]
+        return matched[0] if len(matched) == 1 else None
+
+    if len(safe_wbs) == 1:
+        return safe_wbs[0], prepared_wbs[0]
+    return None
+
+
+def _entity_noun_for_workbook(wb: dict[str, Any], count: int) -> str:
+    """Applies the official TRC Patients (MedDetox/Residential) vs. Clients distinction."""
+    db_spec = match_institutional_database(
+        workbook_title=str(wb.get("workbookTitle", "")),
+        mention_key=str(wb.get("mentionKey", "")),
+        headers=wb.get("headers") or (),
+        tab_names=wb.get("tabNames") or (),
+    )
+    if db_spec is not None:
+        if db_spec.db_number in _PATIENT_DB_NUMBERS:
+            return "patient" if count == 1 else "patients"
+        return "client" if count == 1 else "clients"
+    return "record" if count == 1 else "records"
+
+
+def _try_exact_verified_knowledge_answer(
+    prompt: str,
+    role: str,
+    active_wb_keys: frozenset[str],
+) -> DirectFastAnswer | None:
+    """Returns an exact Admin-verified answer only when no pinned rule applies and `question_pattern` matches verbatim."""
+    norm_q = _normalize_alnum(prompt)
+    if len(norm_q) < 6:
+        return None
+    if knowledge_service.get_pinned_for_role(
+        role=role, active_workbook_keys=active_wb_keys
+    ):
+        return None
+    matches = knowledge_service.retrieve_dynamic_matches(
+        query=prompt,
+        role=role,
+        active_workbook_keys=active_wb_keys,
+        limit=2,
+    )
+    for _score, item in matches:
+        if item.entry_type not in {"fact", "correction"}:
+            continue
+        answer = (item.verified_answer or "").strip()
+        pattern_norm = _normalize_alnum(item.question_pattern)
+        if answer and pattern_norm and pattern_norm == norm_q:
+            if not answer.endswith((".", "!", "?", "…")):
+                answer += "."
+            return DirectFastAnswer(
+                text=answer,
+                source="verified_knowledge",
+                matched_knowledge_ids=(item.id,),
+                active_workbook_keys=tuple(sorted(active_wb_keys)),
+            )
+    return None
+
+
+def _try_exact_single_workbook_count(
+    svc: SheetService,
+    role: str,
+    prompt: str,
+    context_tabs: Sequence[str],
+) -> DirectFastAnswer | None:
+    """Answers unambiguous single-workbook total/male/female counts directly from RBAC-filtered PreparedWorkbook."""
+    cleaned_no_mentions = _WHITESPACE_RE.sub(
+        " ", _INLINE_MENTION_RE.sub("", prompt or "")
+    ).strip()
+    if not cleaned_no_mentions or _FAST_PATH_DISQUALIFY_RE.search(cleaned_no_mentions):
+        return None
+    if extract_query_time_filter(cleaned_no_mentions).is_active:
+        return None
+
+    # Allow "@Mention how many male patients?" or "How many male patients in @Mention?"
+    normalized_for_match = re.sub(
+        r"\s+(?:in|on|from|under|for)\s*[?!., ]*$",
+        "",
+        cleaned_no_mentions,
+        flags=re.IGNORECASE,
+    ).strip()
+    m = _SIMPLE_COUNT_QUERY_RE.match(normalized_for_match)
+    if not m:
+        return None
+
+    sex_raw = (m.group("sex") or "").strip().lower()
+    scope_raw = (m.group("scope") or "").strip()
+    resolved = _resolve_single_target_workbook(
+        svc=svc,
+        role=role,
+        prompt=prompt,
+        context_tabs=context_tabs,
+        scope_phrase=scope_raw,
+    )
+    if resolved is None:
+        return None
+
+    wb, prep = resolved
+    rows = prep.active_rows
+    schema = prep.schema
+    wb_title = sanitize_prompt_label(wb.get("workbookTitle", "Workbook"), 64) or "Workbook"
+    mention_key = str(wb.get("mentionKey", "")).lower()
+    active_keys = (mention_key,) if mention_key else ()
+    has_name_cols = bool(
+        schema.primary_name or resolve_split_name_columns(schema.headers) is not None
+    )
+
+    # Never bypass Gemini if Admin-pinned institutional rules apply to this role/workbook
+    if knowledge_service.get_pinned_for_role(
+        role=role, active_workbook_keys=set(active_keys)
+    ):
+        return None
+
+    if sex_raw:
+        if not schema.sex_col:
+            return None
+        target_sex = "Male" if sex_raw in {"male", "males", "men"} else "Female"
+        matched_rows = [
+            r
+            for r in rows
+            if _normalize_sex(str(r.get(schema.sex_col, ""))) == target_sex
+        ]
+        count = len(matched_rows)
+        uniq_cnt = (
+            len(_collect_scope_clients(matched_rows, schema.primary_name, schema.headers))
+            if (has_name_cols and matched_rows)
+            else 0
+        )
+        if 0 < uniq_cnt != count:
+            noun = _entity_noun_for_workbook(wb, uniq_cnt)
+            verb = "is" if uniq_cnt == 1 else "are"
+            rec_noun = "record" if count == 1 else "records"
+            return DirectFastAnswer(
+                text=(
+                    f"There {verb} {uniq_cnt:,} unique {target_sex.lower()} {noun} "
+                    f"across {count:,} active {rec_noun} in {wb_title}."
+                ),
+                source="python_exact_count",
+                active_workbook_keys=active_keys,
+            )
+        noun = _entity_noun_for_workbook(wb, count)
+        verb = "is" if count == 1 else "are"
+        return DirectFastAnswer(
+            text=f"There {verb} {count:,} {target_sex.lower()} {noun} in {wb_title}.",
+            source="python_exact_count",
+            active_workbook_keys=active_keys,
+        )
+
+    total = len(rows)
+    uniq_cnt = (
+        len(_collect_scope_clients(rows, schema.primary_name, schema.headers))
+        if (has_name_cols and rows)
+        else 0
+    )
+    if 0 < uniq_cnt != total:
+        noun = _entity_noun_for_workbook(wb, uniq_cnt)
+        verb = "is" if uniq_cnt == 1 else "are"
+        rec_noun = "record" if total == 1 else "records"
+        return DirectFastAnswer(
+            text=(
+                f"There {verb} {uniq_cnt:,} unique {noun} across {total:,} active "
+                f"{rec_noun} in {wb_title}."
+            ),
+            source="python_exact_count",
+            active_workbook_keys=active_keys,
+        )
+    noun = _entity_noun_for_workbook(wb, total)
+    verb = "is" if total == 1 else "are"
+    return DirectFastAnswer(
+        text=f"There {verb} {total:,} active {noun} in {wb_title}.",
+        source="python_exact_count",
+        active_workbook_keys=active_keys,
+    )
+
+
+def try_direct_fast_answer(
+    *,
+    svc: SheetService,
+    prompt: str,
+    role: str,
+    context_tabs: Sequence[str] = (),
+    recent_history: tuple[tuple[str, str], ...] = (),
+    verify_mode: bool = False,
+    implicit_feedback_flagged: bool = False,
+) -> DirectFastAnswer | None:
+    """Attempts a conservative, 100%-exact, RBAC-safe Python answer (0 Gemini tokens); returns None to fall through."""
+    cleaned = (prompt or "").strip()
+    if (
+        not cleaned
+        or verify_mode
+        or implicit_feedback_flagged
+        or recent_history
+        or svc.wants_expanded_format(cleaned)
+        or svc.is_chart_request(cleaned)
+    ):
+        return None
+
+    # 1. Pure casual greetings & acknowledgments
+    if _PURE_GREETING_RE.match(cleaned):
+        return DirectFastAnswer(
+            text=(
+                "Hello! I'm HAMAKA, the DOH-TRCLU AI assistant — ask me about "
+                "TRC programs, policies, fees, or connected census sheets."
+            ),
+            source="greeting_fast_path",
+        )
+    if _PURE_THANKS_RE.match(cleaned):
+        return DirectFastAnswer(
+            text="You're welcome! Ask anytime if you need help with DOH-TRCLU data or policies.",
+            source="greeting_fast_path",
+        )
+
+    # 2. Exact Admin-Verified Q&A match (respects RBAC, pinned rules, and explicit context_tabs/@mention scope)
+    permitted_keys = frozenset(
+        m_key.lower()
+        for m_key, _title in svc.get_workbook_metadata_for_role(role=role)
+        if m_key
+    )
+    explicit_keys = frozenset(
+        t.strip().lstrip("@").lower()
+        for t in (*context_tabs, *_INLINE_MENTION_RE.findall(cleaned))
+        if t.strip()
+    )
+    vk_wb_keys = (
+        permitted_keys & explicit_keys if explicit_keys else permitted_keys
+    )
+    vk_hit = _try_exact_verified_knowledge_answer(cleaned, role, vk_wb_keys)
+    if vk_hit is not None:
+        return vk_hit
+
+    # 3. Unambiguous single-workbook total / male / female count (respects RBAC + Patients vs Clients)
+    return _try_exact_single_workbook_count(
+        svc=svc,
+        role=role,
+        prompt=cleaned,
+        context_tabs=context_tabs,
+    )

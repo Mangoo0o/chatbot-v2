@@ -330,7 +330,6 @@ def _resolve_or_create_conversation(
 ) -> Conversation:
     conv = (
         db.query(Conversation)
-        .options(selectinload(Conversation.messages))
         .filter(Conversation.id == thread_id)
         .first()
     )
@@ -352,6 +351,36 @@ def _resolve_or_create_conversation(
     db.commit()
     db.refresh(new_conv)
     return new_conv
+
+
+def _fetch_recent_conversation_messages(
+    db: Session,
+    conv_id: str,
+    effective_role: str,
+    *,
+    limit: int = 12,
+) -> tuple[list[Message], bool]:
+    """Loads only the latest `limit` messages plus an O(1) cross-role existence check (avoids unbounded thread loads)."""
+    recent_desc = (
+        db.query(Message)
+        .filter(Message.conversation_id == conv_id)
+        .order_by(Message.created_at.desc(), Message.id.desc())
+        .limit(limit)
+        .all()
+    )
+    prior_msgs = list(reversed(recent_desc))
+    role_changed = any(msg.role_at_turn != effective_role for msg in prior_msgs)
+    if not role_changed and len(prior_msgs) == limit:
+        role_changed = (
+            db.query(Message.id)
+            .filter(
+                Message.conversation_id == conv_id,
+                Message.role_at_turn != effective_role,
+            )
+            .first()
+            is not None
+        )
+    return prior_msgs, role_changed
 
 
 def _resolve_connected_target_keys(
@@ -562,8 +591,12 @@ def stream_chat(
         message=payload.message,
     )
     conv_id = conv.id
-    prior_msgs = list(conv.messages or [])
-    role_changed = any(msg.role_at_turn != effective_role for msg in prior_msgs)
+    prior_msgs, role_changed = _fetch_recent_conversation_messages(
+        db=db,
+        conv_id=conv_id,
+        effective_role=effective_role,
+        limit=12,
+    )
     saved_prev_int_id = conv.previous_interaction_id
     safe_history = tuple(
         (msg.sender, msg.text)
@@ -637,7 +670,7 @@ def stream_chat(
         prompt=payload.message,
         role=effective_role,
         conversation_id=conv_id,
-        model_name="gemini-3.8-flash" if is_admin_verify else payload.model,
+        model_name="gemini-3.5-flash" if is_admin_verify else payload.model,
         thinking_level=effective_thinking,
         previous_interaction_id=prev_interaction_id,
         context_tabs=tuple(payload.context_tabs),

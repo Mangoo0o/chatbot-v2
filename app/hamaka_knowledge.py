@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 import json
 import logging
+import math
 from pathlib import Path
 import re
 import threading
@@ -16,6 +17,7 @@ from app.semantic_rag import (
     has_semantic_domain_intent,
     rank_corpus_sections_semantically,
     tokenize_with_concepts,
+    warm_corpus_sparse_index,
 )
 
 logger = logging.getLogger(__name__)
@@ -713,16 +715,175 @@ def _score_corpus_section(sec: CorpusSection, tokens: list[str]) -> int:
     return score
 
 
+_TIME_ANSWER_Q_RE = re.compile(
+    r"\b(?:when|deadline|cut[\s-]*off|schedule|time|what\s+time|what\s+day|hours)\b",
+    re.IGNORECASE,
+)
+_TIME_ANSWER_BLOCK_RE = re.compile(
+    r"\b(?:\d{1,2}:\d{2}\s*(?:am|pm)|monday|tuesday|wednesday|thursday|friday|saturday|sunday|"
+    r"deadline|cut[\s-]*off|every\s+\w+\s+day)\b",
+    re.IGNORECASE,
+)
+_PRICE_ANSWER_Q_RE = re.compile(
+    r"\b(?:how\s+much|fee|fees|price|cost|costs|rate|rates|pricelist|magkano|bayad)\b",
+    re.IGNORECASE,
+)
+_PRICE_ANSWER_BLOCK_RE = re.compile(
+    r"(?:₱|php\.?)\s*[\d,]+(?:\.\d{2})?|\b\d{1,3},\d{3}\.\d{2}\b",
+    re.IGNORECASE,
+)
+_EXTRA_QUERY_STOPWORDS = frozenset(
+    {
+        "is", "are", "was", "were", "be", "been", "do", "does", "did",
+        "can", "could", "would", "should", "to", "in", "on", "of", "at",
+        "by", "as", "an", "or", "if", "it", "the", "and", "for", "from",
+    }
+)
+
+
+def _split_excerpt_blocks(content: str, max_block_chars: int = 700) -> list[str]:
+    """Splits a long reference document into logical paragraph/table blocks for focused window extraction."""
+    raw_blocks = [b.strip() for b in re.split(r"\n{2,}", content) if b.strip()]
+    blocks: list[str] = []
+    for block in raw_blocks:
+        if len(block) <= max_block_chars:
+            blocks.append(block)
+            continue
+        lines = block.splitlines()
+        buf: list[str] = []
+        buf_len = 0
+        for line in lines:
+            if buf and buf_len + len(line) + 1 > max_block_chars:
+                blocks.append("\n".join(buf))
+                buf = [line]
+                buf_len = len(line)
+            else:
+                buf.append(line)
+                buf_len += len(line) + 1
+        if buf:
+            blocks.append("\n".join(buf))
+    return blocks
+
+
+def _extract_relevant_excerpt(
+    content: str,
+    tokens: list[str],
+    max_chars: int,
+    *,
+    sec_title: str = "",
+    sec_keywords: str = "",
+    query: str = "",
+) -> str:
+    """Extracts the highest-relevance paragraph window(s) from a long document within `max_chars`."""
+    if len(content) <= max_chars:
+        return content
+    if not tokens:
+        return f"{content[:max_chars]}\n...[truncated]"
+
+    blocks = _split_excerpt_blocks(content, max_block_chars=max(320, min(700, max_chars // 2)))
+    if len(blocks) <= 1:
+        return f"{content[:max_chars]}\n...[truncated]"
+
+    unique_tokens = tuple(dict.fromkeys(tokens))
+    meta_low = f"{sec_title} {sec_keywords}".lower()
+    bigrams = tuple(
+        (tokens[i], tokens[i + 1], f"{tokens[i]} {tokens[i + 1]}")
+        for i in range(len(tokens) - 1)
+    )
+    wants_time_ans = bool(_TIME_ANSWER_Q_RE.search(query or ""))
+    wants_price_ans = bool(_PRICE_ANSWER_Q_RE.search(query or ""))
+
+    low_blocks = [b.lower() for b in blocks]
+    num_blocks = len(low_blocks)
+    tok_idf = {
+        tok: math.log((num_blocks + 1.0) / (sum(1 for lb in low_blocks if tok in lb) + 1.0)) + 0.5
+        for tok in unique_tokens
+    }
+
+    scored_blocks: list[tuple[float, int]] = []
+    for idx, (block, low) in enumerate(zip(blocks, low_blocks)):
+        score = 0.0
+        for tok in unique_tokens:
+            if tok in low:
+                # Down-weight document-wide title/keyword terms so specific answer terms dominate
+                weight = tok_idf[tok] * (1.0 if (meta_low and tok in meta_low) else 6.0)
+                score += weight
+        for t1, t2, bg in bigrams:
+            if bg in low:
+                if not (meta_low and t1 in meta_low and t2 in meta_low):
+                    score += 3.0 * min(tok_idf[t1], tok_idf[t2])
+        if wants_time_ans and _TIME_ANSWER_BLOCK_RE.search(block):
+            score += 20.0
+        if wants_price_ans and _PRICE_ANSWER_BLOCK_RE.search(block):
+            score += 14.0
+        if score > 0.0:
+            # Mild lead-bias breaks ties toward the primary service opening rather than trailing pages
+            score += 1.5 * (1.0 - (idx / max(num_blocks, 1)))
+            scored_blocks.append((score, idx))
+
+    if not scored_blocks:
+        return f"{content[:max_chars]}\n...[truncated]"
+
+    scored_blocks.sort(key=lambda item: (-item[0], item[1]))
+    chosen: list[int] = []
+    chosen_set: set[int] = set()
+    used_chars = 0
+
+    def _try_add(b_idx: int) -> bool:
+        nonlocal used_chars
+        if b_idx < 0 or b_idx >= len(blocks) or b_idx in chosen_set:
+            return False
+        blen = len(blocks[b_idx]) + 6
+        if chosen and used_chars + blen > max_chars:
+            return False
+        chosen.append(b_idx)
+        chosen_set.add(b_idx)
+        used_chars += blen
+        return True
+
+    # Preserve document opening header/title line if compact so context stays grounded
+    if len(blocks[0]) <= max(240, max_chars // 5):
+        _try_add(0)
+
+    for _score, b_idx in scored_blocks:
+        if not _try_add(b_idx):
+            continue
+        # Always pull the immediately following block when space allows so heading+checklist/table pairs stay intact
+        _try_add(b_idx + 1)
+        if used_chars >= max_chars * 0.92:
+            break
+
+    chosen.sort()
+    parts: list[str] = []
+    prev_idx: int | None = None
+    for b_idx in chosen:
+        if prev_idx is not None and b_idx > prev_idx + 1:
+            parts.append("...")
+        parts.append(blocks[b_idx])
+        prev_idx = b_idx
+
+    excerpt = "\n\n".join(parts)
+    if len(excerpt) > max_chars:
+        excerpt = excerpt[:max_chars].rstrip()
+    return f"{excerpt}\n...[truncated]"
+
+
+def warm_reference_corpus() -> int:
+    """Pre-loads reference_corpus.json and primes its local BM25F index at startup with zero network calls."""
+    corpus = _load_reference_corpus()
+    return warm_corpus_sparse_index(corpus)
+
+
 def retrieve_reference_context_with_ids(
     query: str,
     max_sections: int = 3,
     max_chars_per_section: int = 5500,
 ) -> tuple[str, tuple[str, ...]]:
-    """Retrieves highest-scoring reference sections adjusted by Bayesian Bandit feedback weights."""
+    """Retrieves highest-scoring reference excerpts with decisive-hit pruning and paragraph windowing."""
     tokens = [
         t
         for t in re.split(r"[^a-z0-9_-]+", query.strip().lower())
-        if len(t) >= 2 and t not in _STOPWORDS
+        if len(t) >= 2 and t not in _STOPWORDS and t not in _EXTRA_QUERY_STOPWORDS
     ]
     if not tokens:
         return "", ()
@@ -747,6 +908,20 @@ def retrieve_reference_context_with_ids(
         ),
         key=lambda item: (-item[0], item[1]),
     )
+    top_score, _top_idx, top_sec = reranked[0]
+    if top_score >= 30.0:
+        min_keep = top_score * 0.50
+        reranked = [item for item in reranked if item[0] >= min_keep]
+    # When #1 is a compact authoritative fact/table doc (e.g., Pricelist) covering the query, drop unrelated long docs
+    if top_score >= 150.0 and len(reranked) > 1 and len(top_sec.content) <= 3000:
+        top_hay = f"{top_sec.title} {top_sec.keywords} {top_sec.content}".lower()
+        covered_ratio = sum(1 for t in tokens if t in top_hay) / max(len(tokens), 1)
+        if covered_ratio >= 0.7:
+            reranked = [
+                item
+                for item in reranked
+                if item[2].source == top_sec.source or item[0] >= top_score * 0.92
+            ]
     top_hits = reranked[:max_sections]
     blocks = [
         "[DETAILED EXCERPTS FROM OFFICIAL DOH-TRCLU REFERENCE DOCUMENTS (data_references/)]:"
@@ -755,10 +930,13 @@ def retrieve_reference_context_with_ids(
     for _score, _idx, sec in top_hits:
         if sec.id:
             matched_ids.append(sec.id)
-        body = (
-            f"{sec.content[:max_chars_per_section]}\n...[truncated]"
-            if len(sec.content) > max_chars_per_section
-            else sec.content
+        body = _extract_relevant_excerpt(
+            sec.content,
+            tokens,
+            max_chars_per_section,
+            sec_title=sec.title,
+            sec_keywords=sec.keywords,
+            query=query,
         )
         blocks.append(f"\n--- Source: {sec.source} | {sec.title} ---\n{body}")
     return "\n".join(blocks), tuple(matched_ids)
@@ -778,8 +956,9 @@ def retrieve_reference_context(
 
 
 _CASUAL_GREETING_RE = re.compile(
-    r"^\s*(?:hi|hello|hey|good\s+(?:morning|afternoon|evening)|kumusta|kamusta|"
-    r"thanks|thank\s+you|salamat|ok|okay|yo|how\s+are\s+you|who\s+are\s+you)\b[!?. ]*$",
+    r"^\s*(?:(?:hi|hello|hey|good\s+(?:morning|afternoon|evening)|kumusta|kamusta|yo)"
+    r"(?:[,! ]+(?:hamaka|how\s+are\s+you|kumusta|kamusta))?|"
+    r"thanks|thank\s+you|salamat|ok|okay|how\s+are\s+you|who\s+are\s+you)\b[!?. ]*$",
     re.IGNORECASE,
 )
 
@@ -925,7 +1104,22 @@ def is_casual_greeting_query(query: str) -> bool:
     return bool(_CASUAL_GREETING_RE.match((query or "").strip()))
 
 
-def select_relevant_knowledge_slices(query: str, max_sections: int = 3) -> str:
+_SECTION_TO_CORPUS_SOURCE: Mapping[str, str] = MappingProxyType(
+    {
+        "III": "UPDATED-PRICELIST-2026-2-NEW.pdf",
+        "IV": "Data Analytics and KMG Guideline.docx",
+        "V": "CY 2026 OPCR",
+        "VI": "MC-2023-05_Amendment-to-CSM",
+    }
+)
+
+
+def select_relevant_knowledge_slices(
+    query: str,
+    max_sections: int = 3,
+    *,
+    exclude_sections: frozenset[str] = frozenset(),
+) -> str:
     """Returns only the HAMAKA/TRCLU static reference sections matching `query` (or full KB when query is empty)."""
     cleaned = (query or "").strip()
     if not cleaned:
@@ -938,7 +1132,7 @@ def select_relevant_knowledge_slices(query: str, max_sections: int = 3) -> str:
     )
     scored: list[tuple[int, int, str]] = []
     for order_idx, (sec_key, pattern) in enumerate(_KNOWLEDGE_SECTION_ROUTERS):
-        if sec_key not in HAMAKA_KNOWLEDGE_SECTIONS:
+        if sec_key not in HAMAKA_KNOWLEDGE_SECTIONS or sec_key in exclude_sections:
             continue
         direct_hits = len(set(m.group(0).lower() for m in pattern.finditer(cleaned)))
         expanded_hits = len(set(m.group(0).lower() for m in pattern.finditer(expanded_text)))
@@ -959,16 +1153,42 @@ def select_relevant_knowledge_slices(query: str, max_sections: int = 3) -> str:
     return f"{header}\n{sections_body}"
 
 
+def _is_source_untruncated_in_detailed(detailed: str, source_marker: str) -> bool:
+    """Returns True only when `source_marker` appears in `detailed` as a complete, non-truncated excerpt."""
+    if source_marker not in detailed:
+        return False
+    for chunk in detailed.split("\n--- Source: "):
+        if chunk.startswith(source_marker) or source_marker in chunk.splitlines()[0]:
+            return "...[truncated]" not in chunk
+    return False
+
+
 def build_hamaka_knowledge_context(
     query: str = "",
     detailed: str | None = None,
 ) -> str:
-    """Returns topic-sliced HAMAKA & TRCLU reference knowledge plus query-matched detailed sections."""
-    base_knowledge = select_relevant_knowledge_slices(query)
+    """Returns deduplicated topic-sliced HAMAKA & TRCLU knowledge plus query-matched detailed excerpts."""
+    cleaned = (query or "").strip()
+    if not cleaned:
+        return HAMAKA_PROJECT_KNOWLEDGE
+
     resolved_detailed = (
         detailed
         if detailed is not None
-        else (retrieve_reference_context(query) if query else "")
+        else retrieve_reference_context(cleaned)
+    )
+    # Only suppress a static summary section when the attached authoritative document excerpt is complete/untruncated
+    covered_sections = (
+        frozenset(
+            sec_key
+            for sec_key, source_marker in _SECTION_TO_CORPUS_SOURCE.items()
+            if _is_source_untruncated_in_detailed(resolved_detailed, source_marker)
+        )
+        if resolved_detailed
+        else frozenset()
+    )
+    base_knowledge = select_relevant_knowledge_slices(
+        cleaned, exclude_sections=covered_sections
     )
     if resolved_detailed:
         return f"{base_knowledge}\n\n{resolved_detailed}"

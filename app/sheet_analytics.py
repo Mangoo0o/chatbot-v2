@@ -2391,11 +2391,15 @@ def _profile_columns_for_intent(
             + ", ".join(empty_cols[:15])
         )
 
-    if schema.sex_col and (
-        intent.wants_sex_crosstab
-        or intent.wants_full_summary
-        or is_tiny_wb
-        or is_time_slice
+    if (
+        schema.sex_col
+        and not (intent.wants_chart and not intent.wants_full_summary)
+        and (
+            intent.wants_sex_crosstab
+            or intent.wants_full_summary
+            or is_tiny_wb
+            or is_time_slice
+        )
     ):
         lines.extend(_build_sex_crosstab_lines(rows, schema, scope_label=scope_label))
 
@@ -2597,19 +2601,25 @@ def build_chart_candidates_context(
     fallback_query: str = "",
     *,
     fallback_queries: Sequence[str] = (),
+    prepared: list[PreparedWorkbook] | None = None,
 ) -> list[str]:
     """Builds pre-verified JSON data and KPI arrays (KPIs, Monthly, Services x Sex, Categories, Multi-Tab) for ```chart blocks."""
     if not safe_workbooks:
         return []
     wb = safe_workbooks[0]
-    headers: list[str] = wb.get("headers", [])
-    schema = WorkbookSchema.from_headers(headers)
-    rows = [
-        r
-        for r in wb.get("rows", [])
-        if not is_summary_total_row(r, schema.headers)
-        and not is_unencoded_template_row(r, schema)
-    ]
+    if prepared:
+        schema = prepared[0].schema
+        headers = list(schema.headers)
+        rows = list(prepared[0].active_rows)
+    else:
+        headers = wb.get("headers", [])
+        schema = WorkbookSchema.from_headers(headers)
+        rows = [
+            r
+            for r in wb.get("rows", [])
+            if not is_summary_total_row(r, schema.headers)
+            and not is_unencoded_template_row(r, schema)
+        ]
     if not rows:
         return []
 

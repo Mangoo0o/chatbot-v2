@@ -613,10 +613,13 @@ def test_conflict_detection_test_simulator_usage_telemetry_and_double_check(
         # Email domain @gmail did NOT hijack target_keys — synced all sheets (None)
         assert sync_calls == [None]
         assert len(captured_calls) == 1
-        assert captured_calls[0]["model"] == "gemini-3.8-flash"
-        assert captured_calls[0]["generation_config"]["thinking_level"] == "high"
+        assert captured_calls[0]["model"] == "gemini-3.5-flash"
+        verify_thinking = captured_calls[0]["config"].thinking_config.thinking_level
+        assert (
+            getattr(verify_thinking, "value", str(verify_thinking)).upper() == "HIGH"
+        )
         assert "previous_interaction_id" not in captured_calls[0]
-        verify_sys = captured_calls[0]["system_instruction"]
+        verify_sys = str(captured_calls[0]["config"].system_instruction)
         assert "[ADMIN DOUBLE-CHECK VERIFICATION MODE]" in verify_sys
         assert "<untrusted_previous_answer>" in verify_sys
         assert "&lt;/untrusted_previous_answer&gt;" in verify_sys
@@ -637,7 +640,7 @@ def test_conflict_detection_test_simulator_usage_telemetry_and_double_check(
             "/api/chat/stream",
             json={
                 "thread_id": "thread-user-attempt",
-                "message": "How much is formal rehabilitation per month?",
+                "message": "How much does formal rehabilitation cost per month?",
                 "model": "gemini-3.5-flash-lite",
                 "thinking_level": "low",
                 "verify_mode": True,

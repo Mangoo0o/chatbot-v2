@@ -110,8 +110,7 @@ _RANKING_INTENT_RE = re.compile(
 _SEX_CROSSTAB_INTENT_RE = re.compile(
     r"\b(?:separate\b.*(?:male|female|sex|gender)|(?:by|per)\s+(?:sex|gender)|"
     r"sex\s+(?:breakdown|split)|gender\s+(?:breakdown|split)|all\s+(?:the\s+)?services|"
-    r"did\s+not\s+receive|province.*sex|age.*sex|location.*sex|phase.*sex|"
-    r"chart|graph|plot|visualize|visualization|dashboard)\b",
+    r"did\s+not\s+receive|province.*sex|age.*sex|location.*sex|phase.*sex)\b",
     re.IGNORECASE,
 )
 _RAW_ROW_LOOKUP_RE = re.compile(
@@ -214,8 +213,8 @@ class SheetQueryIntent:
         )
         dossiers = full_summary or bool(_DOSSIER_INTENT_RE.search(cleaned_combined))
         rankings = full_summary or bool(_RANKING_INTENT_RE.search(cleaned_combined))
-        sex_crosstab = full_summary or is_chart or bool(
-            _SEX_CROSSTAB_INTENT_RE.search(cleaned_combined)
+        sex_crosstab = full_summary or (
+            not is_chart and bool(_SEX_CROSSTAB_INTENT_RE.search(cleaned_combined))
         )
 
         explicit_lookup = bool(_RAW_ROW_LOOKUP_RE.search(cleaned))
