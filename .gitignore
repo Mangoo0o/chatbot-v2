@@ -25,6 +25,7 @@ dist/
 
 # Local dummy datasets & tooling/review artifacts
 sheets/
+data_references/dummy data/
 .taste-skill/
 .impeccable/review/
 

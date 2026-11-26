@@ -14,9 +14,14 @@ import threading
 from types import MappingProxyType
 from typing import Any
 
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.ml_online_metrics import (
+    compute_adagrad_sgd_update,
+    compute_contextual_bandit_posterior,
+    compute_trigger_calibration_metrics,
+)
 from app.ml_types import sanitize_cell_label
 from app.models import FeedbackTriggerModelState, MessageFeedback
 from app.semantic_rag import char_trigram_similarity
@@ -53,48 +58,19 @@ _FEATURE_STOPWORDS: frozenset[str] = frozenset(
 
 _BASE_TRIGGER_WEIGHTS: Mapping[str, float] = MappingProxyType(
     {
-        "wrong": 1.35,
-        "incorrect": 1.45,
-        "inaccurate": 1.45,
-        "mistake": 1.15,
-        "mali": 1.45,
-        "recheck": 1.35,
-        "recalculate": 1.40,
-        "ulitin": 1.30,
-        "kulang": 1.15,
-        "imbento": 1.45,
-        "hallucinating": 1.50,
-        "hallucinated": 1.50,
-        "bi:your_answer": 1.35,
-        "bi:your_count": 1.35,
-        "bi:your_total": 1.35,
-        "bi:you_missed": 1.40,
-        "bi:you_forgot": 1.35,
-        "bi:sagot_mo": 1.45,
-        "bi:mali_yan": 1.55,
-        "bi:mali_yung": 1.55,
-        "bi:hindi_tama": 1.65,
-        "bi:di_tama": 1.60,
-        "bi:not_right": 1.55,
-        "bi:not_accurate": 1.55,
-        "bi:not_what": 1.25,
-        "bi:check_again": 1.40,
-        "bi:count_again": 1.45,
-        "bi:try_again": 1.35,
-        "bi:bilangin_mo": 1.45,
-        "bi:check_mo": 1.35,
-        "bi:bad_answer": 1.60,
-        "lead:negation": 1.15,
-        "meta:second_person": 0.75,
-        "meta:repeat_reask": 1.20,
-        "bi:non_compliance": -1.45,
-        "bi:early_release": -1.25,
-        "bi:error_rate": -1.65,
-        "bi:minimal_error": -1.45,
-        "bi:how_many": -1.10,
-        "bi:what_does": -1.15,
-        "bi:what_is": -1.05,
-        "bi:list_all": -1.05,
+        "wrong": 1.35, "incorrect": 1.45, "inaccurate": 1.45, "mistake": 1.15,
+        "mali": 1.45, "recheck": 1.35, "recalculate": 1.40, "ulitin": 1.30,
+        "kulang": 1.15, "imbento": 1.45, "hallucinating": 1.50, "hallucinated": 1.50,
+        "bi:your_answer": 1.35, "bi:your_count": 1.35, "bi:your_total": 1.35,
+        "bi:you_missed": 1.40, "bi:you_forgot": 1.35, "bi:sagot_mo": 1.45,
+        "bi:mali_yan": 1.55, "bi:mali_yung": 1.55, "bi:hindi_tama": 1.65,
+        "bi:di_tama": 1.60, "bi:not_right": 1.55, "bi:not_accurate": 1.55,
+        "bi:not_what": 1.25, "bi:check_again": 1.40, "bi:count_again": 1.45,
+        "bi:try_again": 1.35, "bi:bilangin_mo": 1.45, "bi:check_mo": 1.35,
+        "bi:bad_answer": 1.60, "lead:negation": 1.15, "meta:second_person": 0.75,
+        "meta:repeat_reask": 1.20, "bi:non_compliance": -1.45, "bi:early_release": -1.25,
+        "bi:error_rate": -1.65, "bi:minimal_error": -1.45, "bi:how_many": -1.10,
+        "bi:what_does": -1.15, "bi:what_is": -1.05, "bi:list_all": -1.05,
     }
 )
 
@@ -293,6 +269,7 @@ class FeedbackEntrySnapshot:
 def extract_trigger_features(
     followup_message: str,
     previous_question: str = "",
+    learned_weights: Mapping[str, float] | None = None,
 ) -> dict[str, float]:
     """Extracts sparse word unigram, bigram, negation, and meta-context features."""
     text = (followup_message or "").strip()
@@ -312,7 +289,10 @@ def extract_trigger_features(
     if _LEADING_NEGATION_RE.match(text):
         feats["lead:negation"] = 1.0
 
-    has_pos_seed = any(_BASE_TRIGGER_WEIGHTS.get(k, 0.0) > 0.5 for k in feats)
+    extra_w = learned_weights or {}
+    has_pos_seed = any(
+        (_BASE_TRIGGER_WEIGHTS.get(k, 0.0) + extra_w.get(k, 0.0)) > 0.5 for k in feats
+    )
     if has_pos_seed and (set(raw_tokens) & _SECOND_PERSON_TOKENS):
         feats["meta:second_person"] = 1.0
 
@@ -332,30 +312,18 @@ def _compute_bandit_posterior(
     entries: Sequence[FeedbackEntrySnapshot],
     *,
     is_corpus: bool,
+    query: str = "",
 ) -> float:
-    """Computes Bayesian Beta(alpha, beta) posterior mean strictly from Admin or Admin-confirmed signals."""
-    alpha = BANDIT_ALPHA_PRIOR
-    beta = BANDIT_BETA_PRIOR
-    for item in entries:
-        if item.review_status == "dismissed":
-            continue
-        if item.user_role != "admin" and item.review_status != "resolved":
-            continue
-        bucket = item.matched_corpus_ids if is_corpus else item.matched_knowledge_ids
-        if target_id not in bucket:
-            continue
-        role_w = _ROLE_BANDIT_WEIGHT.get(item.user_role, 1.0)
-        src_w = (
-            1.0
-            if item.signal_source == "explicit"
-            else 0.65 * (max(0, min(100, item.trigger_confidence)) / 100.0)
-        )
-        weight = role_w * src_w
-        if item.rating == "up":
-            alpha += weight
-        elif item.rating == "down":
-            beta += weight
-    return alpha / (alpha + beta)
+    """Computes hierarchical intent-contextual Beta posterior + bounded UCB adjustment from Admin-confirmed signals."""
+    return compute_contextual_bandit_posterior(
+        target_id,
+        entries,
+        is_corpus=is_corpus,
+        role_weights=_ROLE_BANDIT_WEIGHT,
+        alpha_prior=BANDIT_ALPHA_PRIOR,
+        beta_prior=BANDIT_BETA_PRIOR,
+        query=query,
+    )
 
 
 def _prune_sgd_vocabulary(weights: dict[str, float]) -> dict[str, float]:
@@ -374,10 +342,11 @@ def _prune_sgd_vocabulary(weights: dict[str, float]) -> dict[str, float]:
 def _persist_sgd_state(
     db: Session,
     weights_dump: str,
+    adagrad_dump: str,
     bias_val: float,
     samples_val: int,
 ) -> None:
-    """Atomically upserts singleton Online SGD weights in SQLite/PostgreSQL."""
+    """Atomically upserts singleton Online AdaGrad SGD weights in SQLite/PostgreSQL."""
     row = (
         db.query(FeedbackTriggerModelState)
         .filter(FeedbackTriggerModelState.id == "singleton")
@@ -389,6 +358,7 @@ def _persist_sgd_state(
                 FeedbackTriggerModelState(
                     id="singleton",
                     weights_json=weights_dump,
+                    adagrad_json=adagrad_dump,
                     bias=bias_val,
                     sample_count=samples_val,
                 )
@@ -404,18 +374,24 @@ def _persist_sgd_state(
             )
     if row is not None:
         row.weights_json = weights_dump
+        row.adagrad_json = adagrad_dump
         row.bias = bias_val
         row.sample_count = samples_val
-        db.commit()
+        try:
+            db.commit()
+        except SQLAlchemyError:
+            db.rollback()
+            raise
 
 
 def _parse_persisted_sgd_row(
     model_row: FeedbackTriggerModelState | None,
-) -> tuple[dict[str, float], float, int]:
-    """Parses persisted SGD weights, bias, and sample count from a DB row."""
+) -> tuple[dict[str, float], dict[str, float], float, int]:
+    """Parses persisted SGD weights, AdaGrad squared-gradient state, bias, and sample count."""
     if model_row is None:
-        return {}, DEFAULT_SGD_BIAS, 0
+        return {}, {}, DEFAULT_SGD_BIAS, 0
     learned: dict[str, float] = {}
+    adagrad: dict[str, float] = {}
     try:
         raw_w = json.loads(model_row.weights_json or "{}")
         if isinstance(raw_w, dict):
@@ -424,31 +400,45 @@ def _parse_persisted_sgd_row(
             )
     except (TypeError, ValueError):
         learned = {}
+    try:
+        raw_g = json.loads(getattr(model_row, "adagrad_json", "{}") or "{}")
+        if isinstance(raw_g, dict):
+            adagrad = {
+                str(k): max(0.0, min(250.0, float(v)))
+                for k, v in raw_g.items()
+                if str(k) in learned
+            }
+    except (TypeError, ValueError):
+        adagrad = {}
     bias = float(model_row.bias if model_row.bias is not None else DEFAULT_SGD_BIAS)
-    return learned, bias, int(model_row.sample_count or 0)
+    return learned, adagrad, bias, int(model_row.sample_count or 0)
 
 
 class MLFeedbackService:
-    """Thread-safe online ML feedback cache, SGD trigger classifier, and Bayesian bandit reranker."""
+    """Thread-safe online ML feedback cache, AdaGrad SGD trigger classifier, and contextual bandit reranker."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._sync_lock = threading.Lock()
         self._entries: tuple[FeedbackEntrySnapshot, ...] = ()
         self._learned_weights: dict[str, float] = {}
+        self._adagrad_sq: dict[str, float] = {}
         self._bias: float = DEFAULT_SGD_BIAS
         self._sample_count: int = 0
         self._hydrated: bool = False
+        self._sgd_hydrated: bool = False
         self._turn_traces: OrderedDict[str, TurnRetrievalTrace] = OrderedDict()
 
     def reset_in_memory_state(self) -> None:
-        """Clears cached feedback entries, learned SGD weights, and turn traces."""
+        """Clears cached feedback entries, learned SGD/AdaGrad weights, and turn traces."""
         with self._lock:
             self._entries = ()
             self._learned_weights = {}
+            self._adagrad_sq = {}
             self._bias = DEFAULT_SGD_BIAS
             self._sample_count = 0
             self._hydrated = False
+            self._sgd_hydrated = False
             self._turn_traces.clear()
 
     def is_hydrated(self) -> bool:
@@ -479,31 +469,51 @@ class MLFeedbackService:
             return self._turn_traces.get(message_id, TurnRetrievalTrace())
 
     def sync_from_db(self, db: Session) -> tuple[FeedbackEntrySnapshot, ...]:
-        """Hydrates feedback snapshots and persisted Online SGD weights under a sync lock."""
+        """Hydrates partitioned Admin/resolved + open feedback snapshots and persisted AdaGrad SGD state."""
         with self._sync_lock:
-            rows = (
+            # Partition Admin/triaged records from open user rows so open volume never evicts bandit/exemplar data
+            open_rows = (
                 db.query(MessageFeedback)
+                .filter(MessageFeedback.review_status == "open")
                 .order_by(
-                    (MessageFeedback.review_status == "open").desc(),
                     (MessageFeedback.user_role == "admin").desc(),
                     MessageFeedback.updated_at.desc(),
                 )
-                .limit(600)
+                .limit(400)
                 .all()
             )
-            snapshots = tuple(FeedbackEntrySnapshot.from_orm(r) for r in rows)
+            triaged_rows = (
+                db.query(MessageFeedback)
+                .filter(MessageFeedback.review_status != "open")
+                .order_by(
+                    (MessageFeedback.user_role == "admin").desc(),
+                    MessageFeedback.updated_at.desc(),
+                )
+                .limit(400)
+                .all()
+            )
+            seen_ids: set[str] = set()
+            merged_rows: list[MessageFeedback] = []
+            for r in (*open_rows, *triaged_rows):
+                rid = str(r.id)
+                if rid not in seen_ids:
+                    seen_ids.add(rid)
+                    merged_rows.append(r)
+            snapshots = tuple(FeedbackEntrySnapshot.from_orm(r) for r in merged_rows)
             model_row = (
                 db.query(FeedbackTriggerModelState)
                 .filter(FeedbackTriggerModelState.id == "singleton")
                 .first()
             )
-            learned, bias, samples = _parse_persisted_sgd_row(model_row)
+            learned, adagrad, bias, samples = _parse_persisted_sgd_row(model_row)
             with self._lock:
                 self._entries = snapshots
                 self._learned_weights = learned
+                self._adagrad_sq = adagrad
                 self._bias = bias
                 self._sample_count = samples
                 self._hydrated = True
+                self._sgd_hydrated = True
             return snapshots
 
     def classify_followup(
@@ -512,16 +522,18 @@ class MLFeedbackService:
         previous_question: str = "",
         previous_answer: str = "",
     ) -> ImplicitTriggerResult:
-        """Evaluates follow-up text using seeded priors + Online SGD weights."""
+        """Evaluates follow-up text using seeded priors + Online AdaGrad SGD weights."""
         if not (previous_answer or previous_question):
             return ImplicitTriggerResult(False, 0.0, 0, "", "")
-        feats = extract_trigger_features(followup_message, previous_question)
-        if not feats:
-            return ImplicitTriggerResult(False, 0.0, 0, "", "")
-
         with self._lock:
             bias = self._bias
             learned_snapshot = dict(self._learned_weights)
+
+        feats = extract_trigger_features(
+            followup_message, previous_question, learned_weights=learned_snapshot
+        )
+        if not feats:
+            return ImplicitTriggerResult(False, 0.0, 0, "", "")
 
         logit, best_feat = self._score_trigger_logit(feats, bias, learned_snapshot)
         prob = _sigmoid(logit)
@@ -582,79 +594,95 @@ class MLFeedbackService:
         target = 1.0 if label >= 0.5 else 0.0
 
         with self._sync_lock:
-            if db is not None and not self.is_hydrated():
+            with self._lock:
+                sgd_loaded = self._sgd_hydrated
+            if db is not None and not sgd_loaded:
                 row = (
                     db.query(FeedbackTriggerModelState)
                     .filter(FeedbackTriggerModelState.id == "singleton")
                     .first()
                 )
-                learned_init, bias_init, samples_init = _parse_persisted_sgd_row(row)
+                learned_init, adagrad_init, bias_init, samples_init = _parse_persisted_sgd_row(row)
                 with self._lock:
                     self._learned_weights = learned_init
+                    self._adagrad_sq = adagrad_init
                     self._bias = bias_init
                     self._sample_count = samples_init
-                    self._hydrated = True
+                    self._sgd_hydrated = True
 
             with self._lock:
-                next_weights = dict(self._learned_weights)
+                weights_cur = dict(self._learned_weights)
+                adagrad_cur = dict(self._adagrad_sq)
                 bias_cur = self._bias
                 samples_cur = self._sample_count
 
-            logit = bias_cur + sum(
-                (_BASE_TRIGGER_WEIGHTS.get(k, 0.0) + next_weights.get(k, 0.0)) * v
-                for k, v in feats.items()
+            next_weights, next_adagrad, next_bias, pred = compute_adagrad_sgd_update(
+                feats=feats,
+                base_weights=_BASE_TRIGGER_WEIGHTS,
+                learned_weights=weights_cur,
+                adagrad_sq=adagrad_cur,
+                bias=bias_cur,
+                sample_count=samples_cur,
+                target=target,
+                base_lr=learning_rate,
+                l2_reg=l2_reg,
             )
-            pred = _sigmoid(logit)
-            err = target - pred
-            for k, v in feats.items():
-                cur = next_weights.get(k, 0.0)
-                updated = (cur * (1.0 - learning_rate * l2_reg)) + (
-                    learning_rate * err * v
-                )
-                next_weights[k] = round(max(-5.0, min(5.0, updated)), 5)
             pruned_weights = _prune_sgd_vocabulary(next_weights)
-            next_bias = round(
-                max(-3.5, min(2.0, bias_cur + (learning_rate * 0.35 * err))),
-                5,
-            )
+            pruned_adagrad = {k: next_adagrad[k] for k in pruned_weights if k in next_adagrad}
             next_samples = samples_cur + 1
 
             if db is not None:
                 _persist_sgd_state(
                     db,
                     json.dumps(pruned_weights, ensure_ascii=False),
+                    json.dumps(pruned_adagrad, ensure_ascii=False),
                     next_bias,
                     next_samples,
                 )
 
             with self._lock:
                 self._learned_weights = pruned_weights
+                self._adagrad_sq = pruned_adagrad
                 self._bias = next_bias
                 self._sample_count = next_samples
             return round(pred, 4)
 
-    def get_corpus_bandit_multiplier(self, section_id: str) -> float:
-        """Returns bounded Bayesian bandit score multiplier in [0.75, 1.30] for a reference corpus section."""
+    def get_corpus_bandit_multiplier(
+        self,
+        section_id: str,
+        *,
+        query: str = "",
+    ) -> float:
+        """Returns bounded contextual Bayesian/UCB multiplier in [0.75, 1.30] for a reference corpus section."""
         if not section_id:
             return 1.0
         entries = self.get_cached_feedback()
         if not entries:
             return 1.0
-        theta = _compute_bandit_posterior(section_id, entries, is_corpus=True)
+        theta = _compute_bandit_posterior(
+            section_id, entries, is_corpus=True, query=query
+        )
         return round(max(0.75, min(1.30, 1.0 + ((theta - 0.5) * 0.6))), 4)
 
-    def get_knowledge_bandit_bonus(self, knowledge_id: str) -> float:
-        """Returns bounded Bayesian bandit score adjustment in [-2.0, +4.0] for a VerifiedKnowledge rule."""
+    def get_knowledge_bandit_bonus(
+        self,
+        knowledge_id: str,
+        *,
+        query: str = "",
+    ) -> float:
+        """Returns bounded contextual Bayesian/UCB adjustment in [-2.0, +4.0] for a VerifiedKnowledge rule."""
         if not knowledge_id:
             return 0.0
         entries = self.get_cached_feedback()
         if not entries:
             return 0.0
-        theta = _compute_bandit_posterior(knowledge_id, entries, is_corpus=False)
+        theta = _compute_bandit_posterior(
+            knowledge_id, entries, is_corpus=False, query=query
+        )
         return round(max(-2.0, min(4.0, (theta - 0.5) * 8.0)), 2)
 
     def get_learned_model_summary(self) -> dict[str, Any]:
-        """Returns top learned SGD trigger phrases and Bandit-adjusted corpus chunks for the Admin UI."""
+        """Returns top learned SGD trigger phrases, Bandit-adjusted chunks, and Brier/F1 calibration metrics."""
         with self._lock:
             weights_copy = dict(self._learned_weights)
             samples = self._sample_count
@@ -675,16 +703,7 @@ class MLFeedbackService:
                         0.75,
                         min(
                             1.30,
-                            1.0
-                            + (
-                                (
-                                    _compute_bandit_posterior(
-                                        cid, entries, is_corpus=True
-                                    )
-                                    - 0.5
-                                )
-                                * 0.6
-                            ),
+                            1.0 + ((_compute_bandit_posterior(cid, entries, is_corpus=True) - 0.5) * 0.6),
                         ),
                     ),
                     4,
@@ -693,10 +712,14 @@ class MLFeedbackService:
             for cid in corpus_ids
         ]
         bandit_ranks.sort(key=lambda item: -float(item["multiplier"]))
+        calibration = compute_trigger_calibration_metrics(
+            entries, threshold=TRIGGER_PROB_THRESHOLD
+        )
         return {
             "sgd_training_samples": samples,
             "top_learned_triggers": top_triggers,
             "corpus_bandit_weights": bandit_ranks[:8],
+            "trigger_calibration": calibration.to_dict(),
         }
 
     def build_dynamic_feedback_learning_lines(

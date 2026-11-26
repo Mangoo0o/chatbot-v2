@@ -55,6 +55,14 @@ def _enforce_feedback_rate_limit(
     now = time.monotonic()
     cutoff = now - window_sec
     with _RATE_LOCK:
+        # Opportunistically evict expired keys so guest/inactive buckets never grow unbounded
+        if len(_FEEDBACK_RATE_BUCKETS) > 256:
+            stale = [
+                uid for uid, ts_list in _FEEDBACK_RATE_BUCKETS.items()
+                if not any(ts > cutoff for ts in ts_list)
+            ]
+            for uid in stale:
+                _FEEDBACK_RATE_BUCKETS.pop(uid, None)
         history = [ts for ts in _FEEDBACK_RATE_BUCKETS.get(user_id, []) if ts > cutoff]
         if len(history) >= max_ops:
             _FEEDBACK_RATE_BUCKETS[user_id] = history
@@ -114,6 +122,14 @@ class BanditSectionWeightOut(BaseModel):
     multiplier: float
 
 
+class TriggerCalibrationOut(BaseModel):
+    evaluated_count: int = 0
+    brier_score: float | None = None
+    precision: float | None = None
+    recall: float | None = None
+    f1: float | None = None
+
+
 class AdminFeedbackSummaryOut(BaseModel):
     total: int
     total_likes: int
@@ -124,6 +140,7 @@ class AdminFeedbackSummaryOut(BaseModel):
     sgd_training_samples: int
     top_learned_triggers: list[LearnedTriggerWeightOut]
     corpus_bandit_weights: list[BanditSectionWeightOut]
+    trigger_calibration: TriggerCalibrationOut | None = None
 
 
 class AdminFeedbackItemOut(BaseModel):
@@ -271,8 +288,17 @@ def submit_message_feedback(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> SubmitFeedbackResponse:
-    """Upserts explicit `up`/`down` feedback strictly on an assistant message owned by the caller."""
+    """Upserts explicit `up`/`down` feedback strictly on an assistant message owned by an approved user."""
     _enforce_feedback_rate_limit(current_user.id)
+    email_low = str(getattr(current_user, "email", "") or "").strip().lower()
+    is_guest = email_low.startswith("guest_") and (
+        email_low.endswith("@guest.hamaka.local") or email_low.endswith("@guest.medaxis.local")
+    )
+    if getattr(current_user, "approval_status", "approved") != "approved" or is_guest:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only approved registered accounts can submit message feedback.",
+        )
     msg = (
         db.query(Message)
         .options(selectinload(Message.conversation))
@@ -451,8 +477,6 @@ def update_admin_feedback_review_status(
         and row.sgd_trained_state != payload.review_status
     )
     row.review_status = payload.review_status
-    if should_train_sgd:
-        row.sgd_trained_state = payload.review_status
     db.commit()
     db.refresh(row)
 
@@ -465,6 +489,10 @@ def update_admin_feedback_review_status(
             previous_question=row.question_text,
             db=db,
         )
+        # Mark sgd_trained_state ONLY after SGD weight persistence succeeds so transient DB errors remain retryable
+        row.sgd_trained_state = payload.review_status
+        db.commit()
+        db.refresh(row)
 
     ml_feedback_service.sync_from_db(db)
     return AdminFeedbackPatchResponse(

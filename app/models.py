@@ -268,7 +268,7 @@ class MessageFeedback(Base):
 
 
 class FeedbackTriggerModelState(Base):
-    """Singleton persisted Online L2-Regularized Logistic SGD state for trigger-word detection."""
+    """Singleton persisted Online L2-Regularized Logistic SGD + AdaGrad state for trigger-word detection."""
 
     __tablename__ = "feedback_trigger_model"
 
@@ -276,8 +276,27 @@ class FeedbackTriggerModelState(Base):
         String(32), primary_key=True, default="singleton"
     )
     weights_json: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
+    adagrad_json: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
     bias: Mapped[float] = mapped_column(Float, default=-1.15, nullable=False)
     sample_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now, onupdate=_utc_now, nullable=False
+    )
+
+
+class DenseEmbeddingCache(Base):
+    """Persistent SQLite/PostgreSQL cache for Gemini dense embedding vectors across deploys."""
+
+    __tablename__ = "dense_embedding_cache"
+
+    cache_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    model_name: Mapped[str] = mapped_column(
+        String(64), default="gemini-embedding-001", index=True, nullable=False
+    )
+    corpus_signature: Mapped[str] = mapped_column(
+        String(64), default="", index=True, nullable=False
+    )
+    vector_json: Mapped[str] = mapped_column(Text, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utc_now, onupdate=_utc_now, nullable=False
     )

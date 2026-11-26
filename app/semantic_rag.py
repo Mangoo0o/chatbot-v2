@@ -14,6 +14,7 @@ from collections import Counter, OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import functools
+import hashlib
 import logging
 import math
 import os
@@ -21,7 +22,16 @@ import re
 import threading
 from typing import Any
 
+from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.orm import Session
+
 from app.config import settings
+from app.embedding_cache_store import (
+    load_persisted_embeddings,
+    load_persisted_embeddings_by_keys,
+    make_embedding_cache_key,
+    persist_embeddings_batch,
+)
 from app.ml_types import CorpusSectionLike, TSection
 
 logger = logging.getLogger(__name__)
@@ -210,14 +220,28 @@ _CONCEPT_SYNONYM_GROUPS: tuple[tuple[frozenset[str], tuple[str, ...]], ...] = (
             "workflow", "access", "request", "protocol",
         ),
     ),
+    (
+        frozenset(
+            {
+                "interconnect", "interconnected", "interconnection", "interconnections",
+                "relational", "foreign", "prefix", "prefixes", "registry", "cabinet",
+                "locator", "rfm", "opd_rfm", "acp_rfm", "res_rfm", "mamamayan",
+                "negosyo", "gobyerno", "chargable", "c1", "c2", "c3", "pba",
+            }
+        ),
+        (
+            "worksheet", "interconnections", "relational", "schema", "registry",
+            "ccf", "prefix", "cabinet", "locator", "rfm", "discount", "tier",
+        ),
+    ),
 )
 
 
 @dataclass(frozen=True, slots=True)
 class _CorpusSparseIndex:
-    """Immutable precomputed BM25F + TF-IDF sparse index keyed by corpus content signature."""
+    """Immutable precomputed BM25F + TF-IDF sparse index keyed by deterministic SHA-256 signature."""
 
-    signature: int
+    signature: str
     avg_doc_len: float
     idf: dict[str, float]
     doc_tf: tuple[dict[str, float], ...]
@@ -228,17 +252,45 @@ class _CorpusSparseIndex:
 _EMBED_LOCK = threading.Lock()
 _EMBED_CLIENT_CACHE: dict[str, Any] = {}
 _DENSE_EMBED_CACHE: OrderedDict[str, tuple[float, ...]] = OrderedDict()
+_EMBED_DB_BIND: Engine | Connection | None = None
 _CORPUS_INDEX_LOCK = threading.Lock()
 _CORPUS_SPARSE_CACHE: _CorpusSparseIndex | None = None
-_CORPUS_DENSE_CACHE: tuple[int, tuple[tuple[float, ...], ...]] | None = None
+_CORPUS_DENSE_CACHE: tuple[str, tuple[tuple[float, ...], ...]] | None = None
+
+
+def register_embedding_db_bind(db_bind: Engine | Connection | None) -> None:
+    """Registers (or clears) a SQLAlchemy Engine/bind for persistent dense embedding caching."""
+    global _EMBED_DB_BIND
+    with _EMBED_LOCK:
+        _EMBED_DB_BIND = db_bind
+
+
+def hydrate_dense_embedding_cache(db: Session) -> int:
+    """Warms the in-memory dense embedding LRU cache from persisted corpus/knowledge vectors."""
+    loaded = load_persisted_embeddings(
+        db,
+        model_name="gemini-embedding-001",
+        limit=_MAX_EMBED_CACHE_SIZE,
+        corpus_only=True,
+    )
+    if not loaded:
+        return 0
+    with _EMBED_LOCK:
+        for cache_key, vec in loaded:
+            _DENSE_EMBED_CACHE[cache_key] = vec
+            _DENSE_EMBED_CACHE.move_to_end(cache_key)
+        while len(_DENSE_EMBED_CACHE) > _MAX_EMBED_CACHE_SIZE:
+            _DENSE_EMBED_CACHE.popitem(last=False)
+    return len(loaded)
 
 
 def clear_semantic_caches() -> None:
     """Clears cached dense, sparse, and subword caches (used in tests)."""
-    global _CORPUS_SPARSE_CACHE, _CORPUS_DENSE_CACHE
+    global _CORPUS_SPARSE_CACHE, _CORPUS_DENSE_CACHE, _EMBED_DB_BIND
     with _EMBED_LOCK:
         _DENSE_EMBED_CACHE.clear()
         _EMBED_CLIENT_CACHE.clear()
+        _EMBED_DB_BIND = None
     with _CORPUS_INDEX_LOCK:
         _CORPUS_SPARSE_CACHE = None
         _CORPUS_DENSE_CACHE = None
@@ -246,22 +298,13 @@ def clear_semantic_caches() -> None:
     phonetic_name_skeleton.cache_clear()
 
 
-def _corpus_signature(corpus: Sequence[CorpusSectionLike]) -> int:
-    """Computes a fast deterministic signature over corpus IDs, titles, keywords, and content."""
-    acc = len(corpus)
+def _corpus_signature(corpus: Sequence[CorpusSectionLike]) -> str:
+    """Computes a cross-process deterministic SHA-256 signature over full corpus content."""
+    h = hashlib.sha256()
+    h.update(f"n={len(corpus)}\n".encode("utf-8"))
     for sec in corpus:
-        acc = hash(
-            (
-                acc,
-                sec.id,
-                sec.title,
-                sec.keywords,
-                len(sec.content),
-                sec.content[:64],
-                sec.content[-64:],
-            )
-        )
-    return acc
+        h.update(f"{sec.id}\x1f{sec.title}\x1f{sec.keywords}\x1f{sec.content}\x1e".encode("utf-8"))
+    return h.hexdigest()[:32]
 
 
 def cosine_similarity(vec_a: Sequence[float], vec_b: Sequence[float]) -> float:
@@ -362,8 +405,9 @@ def char_trigram_similarity(text_a: str, text_b: str) -> float:
 
 @functools.lru_cache(maxsize=4096)
 def phonetic_name_skeleton(token: str) -> str:
-    """Normalizes Filipino/Spanish/English clinical name spelling variants (c/s/z, ph/f, k/q, y/i, repeats)."""
-    low = re.sub(r"[^a-z]", "", (token or "").lower())
+    """Normalizes Filipino/Spanish/English clinical name spelling variants (ñ/ny, c/s/z, ph/f, k/q, y/i, repeats)."""
+    pre = (token or "").lower().replace("ñ", "ny")
+    low = re.sub(r"[^a-z]", "", pre)
     if not low:
         return ""
     norm = (
@@ -371,7 +415,6 @@ def phonetic_name_skeleton(token: str) -> str:
         .replace("qu", "k")
         .replace("ck", "k")
         .replace("ll", "ly")
-        .replace("ñ", "ny")
     )
     norm = norm.translate(
         str.maketrans({"c": "s", "z": "s", "q": "k", "y": "i", "v": "b"})
@@ -419,6 +462,13 @@ def clinical_name_similarity(name_a: str, name_b: str) -> float:
         if first_tri < 0.55 and not same_phon:
             return 0.0
         given_score = max(first_tri, 0.92 if same_phon else 0.0)
+        # Guard against siblings sharing first name + surname with distinct second given names (e.g., Juan Miguel vs Juan Carlos)
+        if len(giv_a) >= 2 and len(giv_b) >= 2:
+            sec_a, sec_b = giv_a[1], giv_b[1]
+            if len(sec_a) >= 3 and len(sec_b) >= 3:
+                sec_tri = char_trigram_similarity(sec_a, sec_b)
+                if sec_tri < 0.45 and phonetic_name_skeleton(sec_a) != phonetic_name_skeleton(sec_b):
+                    given_score *= 0.45
     else:
         given_score = char_trigram_similarity(name_a, name_b)
 
@@ -488,62 +538,91 @@ def _lru_put_embed(cache_key: str, vec: tuple[float, ...]) -> None:
 
 def get_batch_dense_embeddings(
     texts: Sequence[str],
+    *,
+    corpus_sig: str = "",
 ) -> tuple[tuple[float, ...], ...]:
-    """Batch-embeds multiple texts in a single API call with OrderedDict LRU caching."""
+    """Batch-embeds deduplicated texts with RAM LRU + DB lookup + corpus-scoped persistent caching."""
     if not texts:
         return ()
     results: list[tuple[float, ...]] = [() for _ in texts]
-    missing_indices: list[int] = []
-    missing_payloads: list[str] = []
+    key_to_indices: dict[str, list[int]] = {}
+    key_to_payload: dict[str, str] = {}
 
     for idx, raw in enumerate(texts):
         cleaned = (raw or "").strip()[:512]
         if not cleaned:
             continue
-        hit = _lru_get_embed(cleaned.lower())
+        ckey = make_embedding_cache_key("gemini-embedding-001", cleaned.lower())
+        hit = _lru_get_embed(ckey)
         if hit is not None:
             results[idx] = hit
         else:
-            missing_indices.append(idx)
-            missing_payloads.append(cleaned)
+            key_to_indices.setdefault(ckey, []).append(idx)
+            key_to_payload.setdefault(ckey, cleaned)
 
-    if not missing_payloads:
+    if not key_to_indices:
+        return tuple(results)
+
+    # Check persistent SQLite/PostgreSQL cache on RAM LRU miss before calling Gemini API
+    with _EMBED_LOCK:
+        db_bind = _EMBED_DB_BIND
+    if db_bind is not None:
+        db_hits = load_persisted_embeddings_by_keys(
+            db_bind, list(key_to_indices.keys()), model_name="gemini-embedding-001"
+        )
+        for ckey, vec in db_hits.items():
+            _lru_put_embed(ckey, vec)
+            for orig_idx in key_to_indices.pop(ckey, ()):
+                results[orig_idx] = vec
+            key_to_payload.pop(ckey, None)
+
+    if not key_to_indices:
         return tuple(results)
 
     client = _get_genai_client()
     if client is None:
         return tuple(results)
 
+    missing_keys = list(key_to_indices.keys())
+    missing_payloads = [key_to_payload[k] for k in missing_keys]
+    to_persist: list[tuple[str, str, tuple[float, ...]]] = []
     try:
         for start in range(0, len(missing_payloads), 64):
             batch_texts = missing_payloads[start : start + 64]
-            batch_idxs = missing_indices[start : start + 64]
+            batch_keys = missing_keys[start : start + 64]
             resp = client.models.embed_content(
                 model="gemini-embedding-001",
                 contents=batch_texts,
             )
             emb_list = getattr(resp, "embeddings", None) or []
             for sub_i, emb in enumerate(emb_list):
-                if sub_i >= len(batch_idxs):
+                if sub_i >= len(batch_keys):
                     break
                 vals = tuple(
                     float(v) for v in (getattr(emb, "values", None) or ())
                 )
                 if vals:
-                    orig_idx = batch_idxs[sub_i]
-                    results[orig_idx] = vals
-                    _lru_put_embed(batch_texts[sub_i].lower(), vals)
+                    ckey = batch_keys[sub_i]
+                    for orig_idx in key_to_indices[ckey]:
+                        results[orig_idx] = vals
+                    _lru_put_embed(ckey, vals)
+                    if corpus_sig:
+                        to_persist.append((ckey, corpus_sig, vals))
     except Exception as exc:
         logger.debug("Batch dense embedding fallback to BM25F: %s", exc)
+
+    if to_persist and db_bind is not None:
+        persist_embeddings_batch(db_bind, to_persist, model_name="gemini-embedding-001")
     return tuple(results)
 
 
 def get_query_dense_embedding(text: str) -> tuple[float, ...]:
-    """Fetches and LRU-caches a single query embedding via `gemini-embedding-001`."""
+    """Fetches and RAM-LRU-caches a single query embedding via `gemini-embedding-001` (ephemeral, never bloats DB)."""
     cleaned = (text or "").strip()[:512]
     if not cleaned:
         return ()
-    hit = _lru_get_embed(cleaned.lower())
+    ckey = make_embedding_cache_key("gemini-embedding-001", cleaned.lower())
+    hit = _lru_get_embed(ckey)
     if hit is not None:
         return hit
     client = _get_genai_client()
@@ -561,7 +640,7 @@ def get_query_dense_embedding(text: str) -> tuple[float, ...]:
             float(v) for v in (getattr(emb_list[0], "values", None) or ())
         )
         if vals:
-            _lru_put_embed(cleaned.lower(), vals)
+            _lru_put_embed(ckey, vals)
         return vals
     except Exception as exc:
         logger.debug("Dense embedding fallback to local BM25F index: %s", exc)
@@ -571,7 +650,7 @@ def get_query_dense_embedding(text: str) -> tuple[float, ...]:
 def _ensure_corpus_dense_index(
     corpus: Sequence[CorpusSectionLike],
 ) -> tuple[tuple[float, ...], ...]:
-    """Lazily batch-embeds reference corpus sections keyed by corpus content signature."""
+    """Lazily batch-embeds reference corpus sections keyed by deterministic SHA-256 signature."""
     global _CORPUS_DENSE_CACHE
     if not corpus:
         return ()
@@ -581,10 +660,10 @@ def _ensure_corpus_dense_index(
             return _CORPUS_DENSE_CACHE[1]
 
     snippets = [
-        f"{sec.title}\nKeywords: {sec.keywords}\n{sec.content[:900]}"
+        f"{sec.title}\nKeywords: {sec.keywords}\n{sec.content[:400]}"[:512]
         for sec in corpus
     ]
-    vecs = get_batch_dense_embeddings(snippets)
+    vecs = get_batch_dense_embeddings(snippets, corpus_sig=sig)
     if not vecs or not any(vecs):
         return ()
     with _CORPUS_INDEX_LOCK:
@@ -594,7 +673,7 @@ def _ensure_corpus_dense_index(
 
 def _build_sparse_index_unlocked(
     corpus: Sequence[CorpusSectionLike],
-    sig: int,
+    sig: str,
 ) -> _CorpusSparseIndex:
     doc_maps: list[dict[str, float]] = []
     doc_lens: list[float] = []
@@ -697,9 +776,9 @@ def _compute_rrf_map(
         lists.append(
             [i for i, s in sorted(enumerate(lexical_scores), key=lambda kv: -kv[1]) if s > 0][:15]
         )
-    if any(s > 0.35 for s in dense_sims):
+    if any(s > 0.60 for s in dense_sims):
         lists.append(
-            [i for i, s in sorted(enumerate(dense_sims), key=lambda kv: -kv[1]) if s > 0.35][:15]
+            [i for i, s in sorted(enumerate(dense_sims), key=lambda kv: -kv[1]) if s > 0.60][:15]
         )
     return reciprocal_rank_fusion(lists)
 
@@ -760,11 +839,13 @@ def rank_corpus_sections_semantically(
             if (q_dense and idx < len(corpus_dense) and corpus_dense[idx])
             else 0.0
         )
+        # Center dense cosine similarity above empirical unrelated-text floor (0.55) to prevent score inflation
+        d_centered = max(0.0, (d_sim - 0.55) / 0.45) if d_sim > 0.55 else 0.0
         bm25_scores.append(bm25)
         sem_sims.append(sem_sim + (tri_sim * 0.35))
         dense_sims.append(d_sim)
         base_scores.append(
-            lex + c_boost + (bm25 * 2.2) + (sem_sim * 38.0) + (tri_sim * 14.0) + (d_sim * 26.0)
+            lex + c_boost + (bm25 * 2.2) + (sem_sim * 38.0) + (tri_sim * 14.0) + (d_centered * 26.0)
         )
 
     rrf_map = _compute_rrf_map(bm25_scores, sem_sims, lexical_scores, dense_sims)

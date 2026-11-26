@@ -303,7 +303,13 @@ def _score_entry_against_context(
         score += 3.0
 
     if score >= 2.0:
-        score = max(0.0, score + ml_feedback_service.get_knowledge_bandit_bonus(item.id))
+        score = max(
+            0.0,
+            score
+            + ml_feedback_service.get_knowledge_bandit_bonus(
+                item.id, query=ctx.cleaned_query
+            ),
+        )
 
     return round(score, 2)
 

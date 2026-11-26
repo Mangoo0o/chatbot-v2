@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from datetime import date
 import functools
 import json
+import math
 import re
 from statistics import median
 import threading
@@ -27,11 +28,18 @@ from app.ml_pipeline_stats import (
     build_multivariate_driver_and_cooccurrence_lines,
     find_fuzzy_duplicate_clients,
 )
+from app.ml_stats_math import wilson_score_ci
 from app.ml_types import SheetAnalyticsAdapters, sanitize_cell_label
+from app.trc_db_analytics import build_subcart_cc_lines
 from app.trc_terminologies import (
     SUBCART_SQD_TERMINOLOGIES,
     build_db_specific_analytics_lines,
     build_db_terminology_profile_lines,
+)
+from app.trc_worksheet_graph import (
+    build_worksheet_relational_graph_lines,
+    extract_canonical_person_name,
+    resolve_split_name_columns,
 )
 
 _MONTH_NAME_TO_NUM: dict[str, int] = {
@@ -115,7 +123,8 @@ _STAY_MONTH_DAY_RE = re.compile(
 )
 _SERVICE_CODE_LINE_RE = re.compile(r"\([A-Z]\)\s*[A-Za-z]")
 _ADMITTED_HEADER_RE = re.compile(
-    r"\b(date\s+admitted|admission\s+date|admitted)\b", re.IGNORECASE
+    r"\b(date\s+(?:of\s+)?admi(?:tted|ssion)|admission\s+date|admitted)\b",
+    re.IGNORECASE,
 )
 _PHASE_HEADER_RE = re.compile(r"\bphase\b", re.IGNORECASE)
 _SQD_CODE_RE = re.compile(r"\bsqd\s*([0-8])\b", re.IGNORECASE)
@@ -148,6 +157,7 @@ _NAME_COL_HINTS = (
 _DATE_COL_HINTS = ("date rendered", "date", "rendered", "timestamp", "admitted")
 _SKIP_METRIC_HINTS = (
     "_tab",
+    "(helper_",
     "name",
     "time of duty",
     "date",
@@ -161,6 +171,7 @@ _SKIP_METRIC_HINTS = (
 )
 _EXACT_HELPER_COL_NAMES = frozenset(
     {
+        "_program_block",
         "day",
         "month",
         "year",
@@ -168,9 +179,11 @@ _EXACT_HELPER_COL_NAMES = frozenset(
         "all services availed",
         "remarks",
         "done",
+        "extension",
     }
 )
 _CAT_COL_HINTS = (
+    "_program_block",
     "province",
     "municipality",
     "city",
@@ -279,6 +292,13 @@ class WorkbookSchema:
     def primary_name(self) -> str | None:
         return self.name_cols[0] if self.name_cols else None
 
+    def extract_person_name(self, row: dict[str, str], max_len: int = 64) -> str:
+        """Extracts canonical 'Last, First Middle Ext' across split, combined, or mixed multi-tab schemas."""
+        return sanitize_prompt_label(
+            extract_canonical_person_name(row, self.headers, self.primary_name),
+            max_len,
+        )
+
     @property
     def primary_date(self) -> str | None:
         return self.date_cols[0] if self.date_cols else None
@@ -345,7 +365,18 @@ _INSTITUTIONAL_DATABASE_DIRECTORY: tuple[InstitutionalDatabaseSpec, ...] = (
         request_protocol="Case Managers, Nurses, and Medical Doctors may request client or patient information upon approval of the HIMS Head.",
         connections="Receives intake from Form 1 (ER, Admission, MedDetox); feeds Services (Form 3 OPD/ACP/ABIP & Form 4 Residential); updated upon Graduation and routes to Internal Monitoring Folders (CCF Monitoring).",
         title_patterns=("pwuds dashboard", "pwud dashboard", "pwuds_dashboard"),
-        header_signatures=("registration number", "ccf number", "dde"),
+        header_signatures=(
+            "registration number",
+            "registry no",
+            "client casefile no",
+            "ccf number",
+            "final name",
+            "primary trd",
+            "(report) dde",
+            "(report) opd",
+            "(report) res",
+            "report(acp)",
+        ),
     ),
     InstitutionalDatabaseSpec(
         db_number=2,
@@ -386,8 +417,29 @@ _INSTITUTIONAL_DATABASE_DIRECTORY: tuple[InstitutionalDatabaseSpec, ...] = (
         access="PCSU personnel and the Statistician.",
         request_protocol="Medical Doctors may request information as needed.",
         connections="Receives Non-PWUDs directly from Pre-TRC and cross-referrals from Form 3/Form 4; links when needed to Internal Monitoring (YAKAP Enlistment / PWUDs List & Pharmacy Dashboard) and Social Services (Social Classification).",
-        title_patterns=("form 2", "form_2", "form2", "konsulta", "pcsu"),
-        header_signatures=("first patient encounter", "fpe", "mental health package", "enlisted in the center", "for enlistment", "first tranche", "follow-up checkup"),
+        title_patterns=(
+            "form 2 - yakap",
+            "form 2 yakap",
+            "form_2_yakap",
+            "form 2",
+            "form_2",
+            "form2",
+            "konsulta",
+            "pcsu",
+        ),
+        header_signatures=(
+            "first patient encounter",
+            "fpe",
+            "mental health package",
+            "enlisted in the center",
+            "for enlistment",
+            "first tranche",
+            "follow-up checkup",
+            "for consultation/check-up",
+            "if pwud",
+            "attending physician",
+            "enlistment referral",
+        ),
     ),
     InstitutionalDatabaseSpec(
         db_number=5,
@@ -400,8 +452,8 @@ _INSTITUTIONAL_DATABASE_DIRECTORY: tuple[InstitutionalDatabaseSpec, ...] = (
         access="All Case Managers (CMs) assigned to OPD, ACP, and ABIP.",
         request_protocol="Personnel involved in direct patient care may request information, subject to the approval of the respective Section Head and the Statistician.",
         connections="Receives registered PWUDs from Form 1 / PWUDs Dashboard; cross-refers with Form 2 (PCSU), Form 6 (Laboratory), and Social Classification; consolidated into Form 5; graduates update PWUDs Dashboard and route to CCF Monitoring.",
-        title_patterns=("form 3", "form_3", "form3", "opd/ap", "opd_ap", "opd acp"),
-        header_signatures=("structured outpatient", "aftercare modalities", "abip"),
+        title_patterns=("form 3 - opd_acp", "form 3", "form_3", "form3", "opd/ap", "opd_ap", "opd_acp", "opd acp"),
+        header_signatures=("structured outpatient", "aftercare modalities", "abip", "opd services", "acp services", "for acp phases", "nature of entry"),
     ),
     InstitutionalDatabaseSpec(
         db_number=6,
@@ -470,8 +522,8 @@ _INSTITUTIONAL_DATABASE_DIRECTORY: tuple[InstitutionalDatabaseSpec, ...] = (
         access="MSWS and BCOS personnel.",
         request_protocol="Accessible to MSWS, BCOS, and the Section Heads of Accounting, Budget, and Laboratory.",
         connections="Triggered when needed from Services (Form 2, Form 3, Form 4, Form 6) for discounts, financial assistance, and MAIFIP coverage.",
-        title_patterns=("social classification", "social_classification", "msws", "maifip"),
-        header_signatures=("discount tier", "maifip", "bcos"),
+        title_patterns=("social classification", "social_classification", "social class", "social_class", "msws", "maifip"),
+        header_signatures=("discount tier", "social classification", "charge to maifip", "chargable to maifip", "chargeable to maifip", "maifip", "bcos"),
     ),
     InstitutionalDatabaseSpec(
         db_number=11,
@@ -498,8 +550,27 @@ _INSTITUTIONAL_DATABASE_DIRECTORY: tuple[InstitutionalDatabaseSpec, ...] = (
         access="HIMS personnel.",
         request_protocol="Case Managers and HIMS personnel.",
         connections="Receives program graduates after treatment completion in Services (Form 3 / Form 4) and status update in the master PWUDs Dashboard.",
-        title_patterns=("ccf monitoring", "ccf_monitoring", "casefile folder"),
-        header_signatures=("ccf submission", "certification of completeness", "discharge date"),
+        title_patterns=(
+            "ccf monitoring",
+            "ccf_monitoring",
+            "casefile folder",
+            "ccf submission to hims",
+            "opd rfm",
+            "acp rfm",
+            "res rfm",
+            "cabinet locator",
+        ),
+        header_signatures=(
+            "ccf submission",
+            "certification of completeness",
+            "hims date certified complete",
+            "hims date recieved",
+            "hims reviewer",
+            "date fowarded to hims",
+            "date of discharge",
+            "cabinet location",
+            "discharge date",
+        ),
     ),
     InstitutionalDatabaseSpec(
         db_number=13,
@@ -539,21 +610,31 @@ def match_institutional_database(
     tab_names: Sequence[str] = (),
 ) -> InstitutionalDatabaseSpec | None:
     """Matches a connected Google Sheet to one of the 14 official TRC Institutional Databases by title, mention, or column headers."""
-    title_haystack = " ".join(
-        part.lower().replace("_", " ").replace("-", " ")
-        for part in (workbook_title, mention_key, *tab_names)
-        if part
-    )
-    headers_haystack = " ".join(str(h).lower() for h in headers if h)
+    title_haystack = _WHITESPACE_RE.sub(
+        " ",
+        " ".join(
+            part.lower().replace("_", " ").replace("-", " ")
+            for part in (workbook_title, mention_key, *tab_names)
+            if part
+        ),
+    ).strip()
+    headers_haystack = _WHITESPACE_RE.sub(
+        " ", " ".join(str(h).lower() for h in headers if h)
+    ).strip()
 
     best_spec: InstitutionalDatabaseSpec | None = None
     best_score = 0
     for spec in _INSTITUTIONAL_DATABASE_DIRECTORY:
         score = 0
+        seen_norm_pats: set[str] = set()
         for pat in spec.title_patterns:
-            norm_pat = pat.lower().replace("_", " ").replace("-", " ")
-            if norm_pat in title_haystack:
-                score += 10
+            norm_pat = _WHITESPACE_RE.sub(
+                " ", pat.lower().replace("_", " ").replace("-", " ")
+            ).strip()
+            if norm_pat and norm_pat not in seen_norm_pats:
+                seen_norm_pats.add(norm_pat)
+                if norm_pat in title_haystack:
+                    score += 10
         for sig in spec.header_signatures:
             if sig.lower() in headers_haystack:
                 score += 4
@@ -644,7 +725,8 @@ def is_unencoded_template_row(
     schema: WorkbookSchema,
 ) -> bool:
     """Detects unencoded Google Sheets template rows containing only dragged-down 1899/1900 zero-date formulas and dropdown defaults."""
-    if schema.primary_name and is_non_empty_entry(str(row.get(schema.primary_name, ""))):
+    person_name = schema.extract_person_name(row)
+    if person_name and is_non_empty_entry(person_name):
         return False
     if schema.primary_date and is_non_empty_entry(str(row.get(schema.primary_date, ""))):
         return False
@@ -678,8 +760,8 @@ def _normalize_client_name(raw: str) -> str:
 
 def is_summary_total_row(row: dict[str, str], headers: tuple[str, ...] | list[str]) -> bool:
     """Detects spreadsheet TOTAL / GRAND TOTAL summary rows so they are not double-counted as client rows."""
-    for h in headers[:4]:
-        if h == "_Tab":
+    for h in headers[:6]:
+        if h in {"_Tab", "_Program_Block"}:
             continue
         val = _WHITESPACE_RE.sub(" ", str(row.get(h, "")).strip()).lower().rstrip(":")
         if val in _SUMMARY_ROW_LABELS:
@@ -802,9 +884,10 @@ def _age_to_bracket(age: float) -> str:
 def _try_parse_float(raw: str) -> float | None:
     cleaned = raw.replace(",", "").replace("₱", "").strip()
     try:
-        return float(cleaned)
+        val = float(cleaned)
     except ValueError:
         return None
+    return val if math.isfinite(val) else None
 
 
 def _find_date_columns(headers: list[str]) -> list[str]:
@@ -933,12 +1016,18 @@ def _filter_rows_by_time(
 def _collect_scope_clients(
     rows: list[dict[str, str]],
     name_col: str | None,
+    headers: Sequence[str] = (),
 ) -> dict[str, str]:
-    if not name_col:
+    use_split = bool(headers and resolve_split_name_columns(headers) is not None)
+    if not name_col and not use_split:
         return {}
     scope_clients: dict[str, str] = {}
     for r in rows:
-        raw_n = sanitize_prompt_label(r.get(name_col, ""), 64)
+        raw_n = (
+            sanitize_prompt_label(extract_canonical_person_name(r, headers, name_col), 64)
+            if use_split
+            else sanitize_prompt_label(r.get(name_col or "", ""), 64)
+        )
         if is_non_empty_entry(raw_n):
             scope_clients.setdefault(_normalize_client_name(raw_n), raw_n)
     return scope_clients
@@ -954,9 +1043,12 @@ def _build_category_and_age_sex_crosstab_lines(
         return []
     out: list[str] = []
     name_col = schema.primary_name
+    split_cols = resolve_split_name_columns(schema.headers)
+    has_person_name = bool(name_col or split_cols is not None)
+    skip_name_cols = {name_col} | ({c for c in split_cols if c} if split_cols else set())
 
     for col in schema.headers:
-        if col in {"_Tab", schema.sex_col, name_col} or col in schema.date_cols:
+        if col in {"_Tab", schema.sex_col} or col in skip_name_cols or col in schema.date_cols:
             continue
 
         if _AGE_HEADER_RE.search(col):
@@ -969,8 +1061,8 @@ def _build_category_and_age_sex_crosstab_lines(
                 b_label = _age_to_bracket(av)
                 s_val = _normalize_sex(str(r.get(schema.sex_col, "")))
                 b_sex[b_label][s_val] += 1
-                if name_col and is_non_empty_entry(str(r.get(name_col, ""))):
-                    b_clients[b_label].add(_normalize_client_name(str(r.get(name_col, ""))))
+                if has_person_name and is_non_empty_entry(p_nm := schema.extract_person_name(r)):
+                    b_clients[b_label].add(_normalize_client_name(p_nm))
             if b_sex:
                 parts = []
                 for b_label, s_counts in sorted(
@@ -980,7 +1072,7 @@ def _build_category_and_age_sex_crosstab_lines(
                     s_str = ", ".join(f"{g}={s_counts.get(g, 0)}" for g in group_order)
                     u_str = (
                         f", uniq={len(b_clients[b_label])}"
-                        if name_col and len(b_clients[b_label]) < tot
+                        if has_person_name and len(b_clients[b_label]) < tot
                         else ""
                     )
                     parts.append(f"{b_label} ({s_str}, Total={tot}{u_str})")
@@ -999,8 +1091,8 @@ def _build_category_and_age_sex_crosstab_lines(
                 non_numeric_count += 1
             s_val = _normalize_sex(str(r.get(schema.sex_col, "")))
             val_sex[rv][s_val] += 1
-            if name_col and is_non_empty_entry(str(r.get(name_col, ""))):
-                val_clients[rv].add(_normalize_client_name(str(r.get(name_col, ""))))
+            if has_person_name and is_non_empty_entry(p_nm := schema.extract_person_name(r)):
+                val_clients[rv].add(_normalize_client_name(p_nm))
 
         if (is_cat_hint and 1 <= len(val_sex) <= 15) or (
             non_numeric_count > 0 and 2 <= len(val_sex) <= 10
@@ -1013,7 +1105,7 @@ def _build_category_and_age_sex_crosstab_lines(
                 s_str = ", ".join(f"{g}={s_counts.get(g, 0)}" for g in group_order)
                 u_str = (
                     f", uniq={len(val_clients[v_label])}"
-                    if name_col and len(val_clients[v_label]) < tot
+                    if has_person_name and len(val_clients[v_label]) < tot
                     else ""
                 )
                 parts.append(f"{v_label} ({s_str}, Total={tot}{u_str})")
@@ -1048,10 +1140,11 @@ def _build_sex_crosstab_lines(
     )
 
     name_col = schema.primary_name
-    scope_clients = _collect_scope_clients(rows, name_col)
-    if name_col:
+    has_person_name = bool(name_col or resolve_split_name_columns(schema.headers) is not None)
+    scope_clients = _collect_scope_clients(rows, name_col, schema.headers)
+    if has_person_name:
         uniq_by_sex = [
-            f"{g}={len({_normalize_client_name(str(r.get(name_col, ''))) for r in groups[g] if is_non_empty_entry(str(r.get(name_col, '')))})}"
+            f"{g}={len({_normalize_client_name(nm) for r in groups[g] if is_non_empty_entry(nm := schema.extract_person_name(r))})}"
             for g in group_order
         ]
         out.append("  Unique Clients by Sex: " + ", ".join(uniq_by_sex))
@@ -1071,7 +1164,7 @@ def _build_sex_crosstab_lines(
 
     for col in metric_cols:
         line, covered_all = _format_sex_metric_column(
-            col, groups, group_order, name_col, scope_clients, total_rows
+            col, groups, group_order, schema, scope_clients, total_rows
         )
         if line:
             table_rows.append(line)
@@ -1093,10 +1186,13 @@ def _format_sex_metric_column(
     col: str,
     groups: dict[str, list[dict[str, str]]],
     group_order: list[str],
-    name_col: str | None,
+    schema: WorkbookSchema,
     scope_clients: dict[str, str],
     total_scope_rows: int,
 ) -> tuple[str | None, bool]:
+    has_person_name = bool(
+        schema.primary_name or resolve_split_name_columns(schema.headers) is not None
+    )
     per_group_rows: dict[str, int] = {}
     per_group_sum: dict[str, float] = {}
     per_group_clients: dict[str, set[str]] = {g: set() for g in group_order}
@@ -1112,8 +1208,8 @@ def _format_sex_metric_column(
                 continue
             cnt += 1
             any_present = True
-            if name_col:
-                raw_n = str(r.get(name_col, "")).strip()
+            if has_person_name:
+                raw_n = schema.extract_person_name(r)
                 if is_non_empty_entry(raw_n):
                     per_group_clients[g].add(_normalize_client_name(raw_n))
             parsed_num = _try_parse_float(raw_val)
@@ -1129,12 +1225,12 @@ def _format_sex_metric_column(
 
     short_col = compact_header_label(col, 48)
     total_c = sum(per_group_rows.values())
-    all_col_clients = set().union(*per_group_clients.values()) if name_col else set()
+    all_col_clients = set().union(*per_group_clients.values()) if has_person_name else set()
     uniq_suffix = (
         " (unique clients: "
         + ", ".join(f"{g}={len(per_group_clients[g])}" for g in group_order)
         + f", Total={len(all_col_clients)})"
-        if name_col and all_col_clients and len(all_col_clients) < total_c
+        if has_person_name and all_col_clients and len(all_col_clients) < total_c
         else ""
     )
 
@@ -1170,20 +1266,24 @@ def _build_tab_crosstab_lines(
     if len(tab_rows) <= 1:
         return []
     out: list[str] = ["\n  [Per-Tab Detailed Breakdown]:"]
+    split_cols = resolve_split_name_columns(schema.headers)
+    has_person_name = bool(schema.primary_name or split_cols is not None)
+    skip_name_cols = {schema.primary_name} | ({c for c in split_cols if c} if split_cols else set())
     extra_cat_cols = [
         h
         for h in schema.headers
-        if h not in {"_Tab", schema.sex_col, schema.primary_name}
+        if h not in {"_Tab", schema.sex_col}
+        and h not in skip_name_cols
         and any(k in h.lower() for k in _CAT_COL_HINTS)
     ][:4]
 
     for t_name, t_list in tab_rows.items():
         parts: list[str] = [f"rows={len(t_list)}"]
-        if schema.primary_name:
+        if has_person_name:
             u_names = {
-                _normalize_client_name(str(r.get(schema.primary_name, "")))
+                _normalize_client_name(nm)
                 for r in t_list
-                if is_non_empty_entry(str(r.get(schema.primary_name, "")))
+                if is_non_empty_entry(nm := schema.extract_person_name(r))
             }
             parts.append(f"unique_clients={len(u_names)}")
         if schema.sex_col:
@@ -1217,13 +1317,14 @@ def _build_client_dossiers(
 ) -> list[str]:
     """Generates a 1-line consolidated clinical & service dossier per client when unique clients <= 35."""
     name_col = schema.primary_name
-    if not name_col or not rows:
+    split_cols = resolve_split_name_columns(schema.headers)
+    if (not name_col and split_cols is None) or not rows:
         return []
 
     client_rows: dict[str, list[dict[str, str]]] = defaultdict(list)
     display_names: dict[str, str] = {}
     for r in rows:
-        raw_n = sanitize_prompt_label(r.get(name_col, ""), 64)
+        raw_n = schema.extract_person_name(r, 64)
         if not is_non_empty_entry(raw_n):
             continue
         norm_n = _normalize_client_name(raw_n)
@@ -1246,10 +1347,12 @@ def _build_client_dossiers(
         None,
     )
     phase_col = next((h for h in schema.headers if _PHASE_HEADER_RE.search(h)), None)
+    skip_name_cols = {name_col} | ({c for c in split_cols if c} if split_cols else set())
     service_cols = [
         h
         for h in schema.headers
-        if h not in {"_Tab", name_col, schema.sex_col, age_col, loc_col, phase_col, schema.stay_col}
+        if h not in {"_Tab", schema.sex_col, age_col, loc_col, phase_col, schema.stay_col}
+        and h not in skip_name_cols
         and h not in schema.date_cols
         and not _is_non_service_helper_column(h)
         and not any(k in h.lower() for k in _CAT_COL_HINTS)
@@ -1388,6 +1491,7 @@ def _build_query_value_filter_lines(
     if len(cleaned_q) < 3 or not rows:
         return []
 
+    query_word_set = frozenset(t for t in _NON_ALNUM_RE.split(cleaned_q) if len(t) >= 4)
     query_tokens = list(
         dict.fromkeys(
             t
@@ -1421,13 +1525,10 @@ def _build_query_value_filter_lines(
                 continue
             matched = len(low_v) <= 64 and low_v in cleaned_q
             if not matched and col in schema.name_cols:
-                tokens = [
-                    t
-                    for t in _NON_ALNUM_RE.split(low_v)
-                    if len(t) >= 4 and t not in _IGNORE_QUERY_TERMS
-                ]
                 matched = any(
-                    re.search(rf"\b{re.escape(tok)}\b", cleaned_q) for tok in tokens
+                    tok in query_word_set
+                    for tok in _NON_ALNUM_RE.split(low_v)
+                    if len(tok) >= 4 and tok not in _IGNORE_QUERY_TERMS
                 )
             if matched and 0 < len(bucket) < len(rows):
                 seen_col_filters.add((col, low_v))
@@ -1595,10 +1696,10 @@ def _profile_admission_cohorts(
         a_yr, a_mo = parse_year_month(str(r.get(schema.admitted_col, "")))
         if not r_yr or not a_yr:
             continue
+        raw_c_name = schema.extract_person_name(r)
         c_name = (
-            _normalize_client_name(str(r.get(schema.primary_name, "")))
-            if schema.primary_name
-            and is_non_empty_entry(str(r.get(schema.primary_name, "")))
+            _normalize_client_name(raw_c_name)
+            if is_non_empty_entry(raw_c_name)
             else ""
         )
         if (a_yr, a_mo or 0) == (r_yr, r_mo or 0):
@@ -1633,12 +1734,13 @@ def _profile_client_attendance(
     schema: WorkbookSchema,
 ) -> tuple[int, list[str]]:
     primary_name = schema.primary_name
-    if not primary_name:
+    has_split = resolve_split_name_columns(schema.headers) is not None
+    if not primary_name and not has_split:
         return 0, []
 
     footprints: dict[str, ClientFootprint] = {}
     for r in rows:
-        raw_n = sanitize_prompt_label(r.get(primary_name, ""), 64)
+        raw_n = schema.extract_person_name(r, 64)
         if not is_non_empty_entry(raw_n):
             continue
         norm_n = _normalize_client_name(raw_n)
@@ -1668,7 +1770,7 @@ def _profile_client_attendance(
 
     total_unique = len(footprints)
     total_named = sum(fp.total_rows for fp in footprints.values())
-    short_n = compact_header_label(primary_name, 32)
+    short_n = compact_header_label(primary_name or "Full Name", 32)
     top_clients = sorted(
         footprints.items(), key=lambda kv: (-kv[1].total_rows, kv[0])
     )[:30]
@@ -1706,13 +1808,16 @@ def _profile_client_attendance(
 def _profile_single_column(
     col: str,
     rows: list[dict[str, str]],
-    primary_name: str | None,
+    schema: WorkbookSchema,
     total_unique_clients: int,
 ) -> tuple[str | None, bool]:
     freq: Counter[str] = Counter()
     cat_clients: dict[str, set[str]] = defaultdict(set)
     numeric_vals: list[float] = []
     non_empty = 0
+    has_person_name = bool(
+        schema.primary_name or resolve_split_name_columns(schema.headers) is not None
+    )
 
     for r in rows:
         raw = sanitize_prompt_label(r.get(col, ""), 120)
@@ -1724,8 +1829,8 @@ def _profile_single_column(
             numeric_vals.append(parsed_num)
         if len(raw) <= 64:
             freq[raw] += 1
-            if primary_name:
-                rn = str(r.get(primary_name, "")).strip()
+            if has_person_name:
+                rn = schema.extract_person_name(r)
                 if is_non_empty_entry(rn):
                     cat_clients[raw].add(_normalize_client_name(rn))
 
@@ -1761,7 +1866,7 @@ def _profile_single_column(
     if 1 <= len(freq) <= 45:
         top_items = sorted(freq.items(), key=lambda kv: (-kv[1], kv[0]))[:20]
         show_uniq = (
-            primary_name is not None
+            has_person_name
             and total_unique_clients > 0
             and len(rows) > total_unique_clients
         )
@@ -1851,8 +1956,12 @@ def _profile_csm_sqd_ratings(
         csm_pct = (top2 / total_valid) * 100.0
         adj = _csm_adjectival_rating(csm_pct)
         label = _format_sqd_column_label(col)
+        ci_str = ""
+        if total_valid < 30:
+            lo_d, hi_d = wilson_score_ci(top2, total_valid)
+            ci_str = f" [95% Wilson CI: {lo_d:.1f}%–{hi_d:.1f}%]"
         dim_lines.append(
-            f"    - {label}: CSM Rating={csm_pct:.1f}% ({adj}) [{top2}/{total_valid} clients rated 5 or 4] | "
+            f"    - {label}: CSM Rating={csm_pct:.1f}% ({adj}) [{top2}/{total_valid} clients rated 5 or 4]{ci_str} | "
             f"(5 Strongly Agree={counts[5]}, 4 Agree={counts[4]}, 3 Neither={counts[3]}, "
             f"2 Disagree={counts[2]}, 1 Strongly Disagree={counts[1]}; Total Clients={total_valid})"
         )
@@ -1897,6 +2006,7 @@ def _profile_csm_sqd_ratings(
                 c for c in sqd_cols if "sqd0" not in c.lower()
             ] or sqd_cols
             scored_sections: list[tuple[float, int, str, str]] = []
+            small_n_cis: list[str] = []
             for s_name, s_list in sec_rows.items():
                 s_top2 = 0
                 s_tot = 0
@@ -1917,12 +2027,20 @@ def _profile_csm_sqd_ratings(
                             f"{s_name}: {s_pct:.1f}% ({_csm_adjectival_rating(s_pct)}, {s_top2}/{s_tot} rated 5 or 4 across {len(s_list)} clients)",
                         )
                     )
+                    if s_tot < 30:
+                        lo_s, hi_s = wilson_score_ci(s_top2, s_tot)
+                        small_n_cis.append(f"{s_name}: 95% Wilson CI {lo_s:.1f}%–{hi_s:.1f}% (n={s_tot})")
             if scored_sections:
                 scored_sections.sort(key=lambda item: (-item[0], -item[1], item[2]))
                 out.append(
                     f"    * CSM Rating by {compact_header_label(section_col, 24)}: "
                     + " | ".join(item[3] for item in scored_sections[:12])
                 )
+                if small_n_cis:
+                    out.append(
+                        "    * Small-Sample Section 95% Wilson CIs (n<30): "
+                        + " | ".join(small_n_cis[:12])
+                    )
     return out
 
 
@@ -1978,12 +2096,18 @@ def _profile_all_columns(
     lines.extend(client_lines)
     lines.extend(
         build_disengagement_risk_lines(
-            rows, schema.headers, (schema.primary_name, schema.primary_date), adapters
+            rows,
+            schema.headers,
+            (schema.primary_name, schema.primary_date),
+            adapters,
+            db_number=db_spec.db_number if db_spec else None,
         )
     )
     lines.extend(_build_client_dossiers(rows, schema))
     lines.extend(_build_executive_rankings(rows, schema))
     lines.extend(_profile_csm_sqd_ratings(rows, schema))
+    if db_spec is None or db_spec.db_number != 2:
+        lines.extend(build_subcart_cc_lines(rows, schema.headers, adapters))
     lines.extend(
         build_anomaly_and_kmg_audit_lines(rows, schema.headers, core_cols, adapters)
     )
@@ -2001,7 +2125,7 @@ def _profile_all_columns(
         if col == "_Tab":
             continue
         col_line, is_empty = _profile_single_column(
-            col, rows, schema.primary_name, total_unique_clients
+            col, rows, schema, total_unique_clients
         )
         if is_empty and col_line:
             empty_cols.append(col_line)
@@ -2052,9 +2176,22 @@ def _build_cross_workbook_client_summary(
     if cached is not None:
         return list(cached)
 
-    continuum_lines = build_continuum_funnel_and_reconciliation_lines(
-        safe_workbooks, _get_ml_adapters()
-    )
+    clean_workbooks: list[dict[str, Any]] = []
+    partitioned_wbs: list[tuple[str, WorkbookSchema, list[dict[str, str]]]] = []
+    for wb in safe_workbooks:
+        title = sanitize_prompt_label(wb.get("workbookTitle", "Untitled"), 64) or "Untitled"
+        schema, active_rows, _sum_cnt, _tpl_cnt = partition_active_workbook_rows(wb)
+        clean_workbooks.append({**wb, "rows": active_rows})
+        partitioned_wbs.append((title, schema, active_rows))
+
+    continuum_lines = [
+        *build_continuum_funnel_and_reconciliation_lines(
+            clean_workbooks, _get_ml_adapters()
+        ),
+        *build_worksheet_relational_graph_lines(
+            clean_workbooks, _get_ml_adapters()
+        ),
+    ]
     if len(safe_workbooks) <= 1:
         res = (
             ["\n=== INSTITUTIONAL PIPELINE & TURNAROUND ANALYTICS ===", *continuum_lines]
@@ -2068,17 +2205,11 @@ def _build_cross_workbook_client_summary(
         return res
 
     global_clients: dict[str, ClientFootprint] = {}
-    for wb in safe_workbooks:
-        title = sanitize_prompt_label(wb.get("workbookTitle", "Untitled"), 64) or "Untitled"
-        headers: list[str] = wb.get("headers", [])
-        schema = WorkbookSchema.from_headers(headers)
-        if not schema.primary_name:
+    for title, schema, active_rows in partitioned_wbs:
+        if not schema.primary_name and resolve_split_name_columns(schema.headers) is None:
             continue
-        p_name = schema.primary_name
-        for r in wb.get("rows", []):
-            if is_summary_total_row(r, headers) or is_unencoded_template_row(r, schema):
-                continue
-            raw_n = sanitize_prompt_label(r.get(p_name, ""), 64)
+        for r in active_rows:
+            raw_n = schema.extract_person_name(r, 64)
             if not is_non_empty_entry(raw_n):
                 continue
             norm_n = _normalize_client_name(raw_n)
@@ -2149,8 +2280,8 @@ def build_chart_candidates_context(
     kpis: list[dict[str, str]] = [
         {"label": "Active Rows", "value": f"{len(rows):,}"},
     ]
-    if schema.primary_name:
-        uniq = len(_collect_scope_clients(rows, schema.primary_name))
+    if schema.primary_name or resolve_split_name_columns(schema.headers) is not None:
+        uniq = len(_collect_scope_clients(rows, schema.primary_name, schema.headers))
         kpis.append({"label": "Unique Clients", "value": f"{uniq:,}"})
     if schema.sex_col:
         sex_c = Counter(_normalize_sex(str(r.get(schema.sex_col, ""))) for r in rows)
@@ -2295,11 +2426,14 @@ def _get_cached_base_workbook_lines(
     for r in rows:
         tab_rows[sanitize_prompt_label(r.get("_Tab", ""), 48) or "Primary Tab"].append(r)
     if len(tab_rows) > 1:
+        has_person_name = bool(
+            schema.primary_name or resolve_split_name_columns(schema.headers) is not None
+        )
         tab_summaries = [
             f"{t_name}: {len(t_list)} rows"
             + (
-                f" ({len(_collect_scope_clients(t_list, schema.primary_name))} unique clients)"
-                if schema.primary_name
+                f" ({len(_collect_scope_clients(t_list, schema.primary_name, schema.headers))} unique clients)"
+                if has_person_name
                 else ""
             )
             for t_name, t_list in tab_rows.items()
@@ -2356,11 +2490,11 @@ def _build_compact_workbook_summary_lines(
             adapters,
         )
     )
-    if schema.primary_name:
-        uniq_clients = _collect_scope_clients(rows, schema.primary_name)
+    if schema.primary_name or resolve_split_name_columns(schema.headers) is not None:
+        uniq_clients = _collect_scope_clients(rows, schema.primary_name, schema.headers)
         if uniq_clients:
             lines.append(
-                f"  Unique Clients in '{compact_header_label(schema.primary_name, 32)}': {len(uniq_clients)} unique clients across {len(rows)} rows"
+                f"  Unique Clients in '{compact_header_label(schema.primary_name or 'Full Name', 32)}': {len(uniq_clients)} unique clients across {len(rows)} rows"
             )
     if schema.sex_col:
         sex_counts = Counter(

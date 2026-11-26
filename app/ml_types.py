@@ -7,12 +7,14 @@ from datetime import date
 import re
 from typing import Any, Callable, Protocol, Sequence, TypeVar
 
-_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+_CONTROL_CHARS_RE = re.compile(
+    r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]+"
+)
 _WHITESPACE_RE = re.compile(r"\s+")
 
 
 def sanitize_cell_label(value: Any, max_len: int = 0) -> str:
-    """Strips C0/C1 control characters and newlines, collapses whitespace, and optionally bounds length."""
+    """Strips control, zero-width, and bidi override characters, collapses whitespace, and bounds length."""
     cleaned = _CONTROL_CHARS_RE.sub(" ", str(value or ""))
     cleaned = _WHITESPACE_RE.sub(" ", cleaned).strip()
     if max_len > 0 and len(cleaned) > max_len:

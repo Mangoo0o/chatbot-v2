@@ -8,6 +8,7 @@ from typing import Any
 
 from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import OperationalError, ProgrammingError
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from app.config import settings
@@ -127,6 +128,21 @@ def ensure_schema_migrations(target_engine: Engine) -> None:
                         "ON message_feedback (review_status, signal_source, rating)"
                     )
                 )
+        if inspector.has_table("feedback_trigger_model"):
+            ftm_cols = {
+                col["name"]
+                for col in inspector.get_columns("feedback_trigger_model")
+            }
+            if "adagrad_json" not in ftm_cols:
+                try:
+                    with conn.begin_nested():
+                        conn.execute(
+                            text(
+                                "ALTER TABLE feedback_trigger_model ADD COLUMN adagrad_json TEXT NOT NULL DEFAULT '{}'"
+                            )
+                        )
+                except (OperationalError, ProgrammingError):
+                    logger.debug("adagrad_json column already migrated by concurrent worker.")
 
 
 def get_db() -> Generator[Session, None, None]:

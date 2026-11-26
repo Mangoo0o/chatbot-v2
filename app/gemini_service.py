@@ -16,6 +16,8 @@ from google import genai
 from google.genai import types
 
 from app.config import settings
+from app.ml_types import sanitize_cell_label
+from app.numeric_verifier import verify_numeric_grounding
 from app.sheet_analytics import (
     WorkbookSchema,
     compact_header_label,
@@ -197,7 +199,7 @@ def _build_local_chart_answer(
 ) -> str:
     """Synthesizes a deterministic, valid ```chart JSON block directly from Python sheet counts when Gemini is overloaded."""
     wb = workbooks[0]
-    wb_title = wb.get("workbookTitle", "Workbook")
+    wb_title = sanitize_cell_label(wb.get("workbookTitle", "Workbook"), 64) or "Workbook"
     headers: list[str] = wb.get("headers", [])
     schema = WorkbookSchema.from_headers(headers)
     rows = [
@@ -238,10 +240,10 @@ def _build_local_chart_answer(
         if col in {"_Tab", schema.primary_name} or col in schema.date_cols:
             continue
         freq: Counter[str] = Counter(
-            str(r.get(col, "")).strip()
+            safe_val
             for r in rows
-            if is_non_empty_entry(str(r.get(col, "")))
-            and len(str(r.get(col, "")).strip()) <= 48
+            for safe_val in (sanitize_cell_label(r.get(col, ""), 48),)
+            if is_non_empty_entry(safe_val)
         )
         if not (1 <= len(freq) <= 20):
             continue
@@ -366,8 +368,9 @@ def _build_local_sheet_answer(
     matched_entries: list[str] = []
 
     for wb in workbooks:
-        wb_title = wb.get("workbookTitle", "Workbook")
-        mention = wb.get("mentionKey", "Sheet")
+        wb_title = sanitize_cell_label(wb.get("workbookTitle", "Workbook"), 64) or "Workbook"
+        mention = sanitize_cell_label(wb.get("mentionKey", "Sheet"), 48) or "Sheet"
+        tabs_summary = sanitize_cell_label(wb.get("tabsSummary", "Primary Tab"), 64) or "Primary Tab"
         headers = wb.get("headers", [])
         schema = WorkbookSchema.from_headers(headers)
         raw_rows = wb.get("rows", [])
@@ -391,16 +394,16 @@ def _build_local_sheet_answer(
                 wb_matches += 1
                 if len(matched_entries) < 8:
                     pairs = [
-                        f"**{compact_header_label(k, 28)}**: {v}"
+                        f"**{compact_header_label(k, 28)}**: {safe_v}"
                         for k, v in list(row.items())[:8]
-                        if str(v).strip()
+                        if (safe_v := sanitize_cell_label(v, 60))
                     ]
                     matched_entries.append(
                         f"- **{wb_title}** (Row {idx + 1}): " + " · ".join(pairs)
                     )
         if not terms or wb_matches > 0 or len(workbooks) == 1:
             summary_lines.append(
-                f"- **{wb_title}** (`@{mention}`) — {len(rows)} active row(s), {len(headers)} column(s) (`{wb.get('tabsSummary', 'Primary Tab')}`)"
+                f"- **{wb_title}** (`@{mention}`) — {len(rows)} active row(s), {len(headers)} column(s) (`{tabs_summary}`)"
             )
 
     response_parts: list[str] = []
@@ -915,6 +918,24 @@ def generate_chat_sse_stream(
         "conversation_id": resolved.conversation_id,
         "interaction_id": latest_interaction_id,
     }
+    has_sheet_analytics = (
+        "[DETERMINISTIC PYTHON FULL-SHEET ANALYTICS" in system_instruction
+        or "[QUERY-FILTERED PYTHON ANALYTICS" in system_instruction
+    )
+    if used_live_gemini and has_sheet_analytics:
+        num_check = verify_numeric_grounding(full_text, system_instruction)
+        done_payload["numeric_grounding"] = num_check.to_dict()
+        if not num_check.verified:
+            safe_conv_id = sanitize_cell_label(resolved.conversation_id, 64)
+            safe_claims = ", ".join(
+                sanitize_cell_label(c, 24) for c in num_check.ungrounded_claims[:5]
+            )
+            logger.warning(
+                "Numeric grounding audit flagged %d ungrounded claim(s) in %s: %s",
+                len(num_check.ungrounded_claims),
+                safe_conv_id,
+                safe_claims,
+            )
     if persisted_message_id:
         done_payload["message_id"] = persisted_message_id
     if resolved.implicit_feedback_flagged:

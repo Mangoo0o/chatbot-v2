@@ -11,11 +11,23 @@ import re
 from types import MappingProxyType
 
 from app.ml_types import SheetAnalyticsAdapters, sanitize_cell_label
+from app.trc_db_analytics import (
+    build_case_manager_decking_lines,
+    build_ccf_monitoring_lines,
+    build_form1_er_analytics_lines,
+    build_form3_opd_acp_session_lines,
+    build_form6_dfw_analytics_lines,
+    build_opcr_discharge_and_dde_lines,
+    build_social_classification_lines,
+    build_subcart_cc_lines,
+)
+from app.trc_worksheet_graph import extract_canonical_person_name
 
 TRC_AUTHORIZED_BEDS_TOTAL = 106
 TRC_AUTHORIZED_BEDS_MALE = 100
 TRC_AUTHORIZED_BEDS_FEMALE = 6
 PCSU_FPE_FIRST_TRANCHE_PHP = 680.0
+PCSU_SECOND_TRANCHE_PHP = 1020.0
 
 _FPE_HEADER_RE = re.compile(
     r"\b(first\s+patient\s+encounter|fpe|first\s+tranche)\b",
@@ -29,10 +41,17 @@ _ENLISTMENT_HEADER_RE = re.compile(
     r"\b(enlistment|empanelment|yakap\s+status|philhealth\s+(?:enlistment\s+)?status)\b",
     re.IGNORECASE,
 )
-_ENLISTMENT_BOOL_COL_RE = re.compile(
-    r"^\s*(enlisted(?:\s+in\s+(?:the\s+)?center)?|for\s+enlistment|for\s+enrollment|for\s+transfer|no\s+philhealth)\s*$",
+_ENLISTMENT_STATUS_VAL_RE = re.compile(
+    r"\b(for\s+enlist?ment|for\s+enrollment|for\s+transfer|enlisted|no\s+philhealth|no\s+action)\b",
     re.IGNORECASE,
 )
+_ENLISTMENT_BOOL_COL_RE = re.compile(
+    r"^\s*(enlisted(?:\s+in\s+(?:the\s+)?center)?|for\s+enlist?ment|for\s+enrollment|for\s+transfer|no\s+philhealth)\s*$",
+    re.IGNORECASE,
+)
+_IF_PWUD_HEADER_RE = re.compile(r"\bif\s+pwud\b", re.IGNORECASE)
+_NON_PWUD_VAL_RE = re.compile(r"^\s*(?:non[\s-]*pwuds?|not\s+pwud|not\s+applicable)\s*$", re.IGNORECASE)
+_CONSULT_PKG_HEADER_RE = re.compile(r"\bfor\s+consultation/check[\s-]*up\b", re.IGNORECASE)
 _SERVICE_TYPE_HEADER_RE = re.compile(
     r"\b(services?|consultations?|visit\s+types?|availments?|encounters?|check[\s-]*ups?)\b",
     re.IGNORECASE,
@@ -240,7 +259,9 @@ def _collect_daily_census_by_date(
         dt = adapters.parse_date(str(row.get(primary_date, "")))
         if dt is None:
             continue
-        raw_name = sanitize_cell_label(row.get(primary_name, ""), 64) if primary_name else ""
+        raw_name = sanitize_cell_label(
+            extract_canonical_person_name(row, headers, primary_name), 64
+        )
         person_key = (
             adapters.norm_name(raw_name)
             if adapters.non_empty(raw_name)
@@ -319,13 +340,14 @@ def build_residential_occupancy_lines(
 
 def _count_matching_encounters(
     rows: Sequence[dict[str, str]],
+    headers: Sequence[str],
     spec: _EncounterSpec,
     primary_name: str | None,
     adapters: SheetAnalyticsAdapters,
-) -> tuple[int, int]:
-    """Counts matching encounter rows and deduplicated client names."""
+) -> tuple[int, dict[str, str]]:
+    """Counts matching encounter rows and deduplicated client display names keyed by normalized name."""
     hit_rows = 0
-    uniq_names: set[str] = set()
+    uniq_clients: dict[str, str] = {}
     for row in rows:
         matched = (
             adapters.non_empty(str(row.get(spec.dedicated_col, "")))
@@ -335,11 +357,12 @@ def _count_matching_encounters(
         if not matched:
             continue
         hit_rows += 1
-        if primary_name:
-            raw_n = sanitize_cell_label(row.get(primary_name, ""), 64)
-            if adapters.non_empty(raw_n):
-                uniq_names.add(adapters.norm_name(raw_n))
-    return hit_rows, len(uniq_names)
+        raw_n = sanitize_cell_label(
+            extract_canonical_person_name(row, headers, primary_name), 64
+        )
+        if adapters.non_empty(raw_n):
+            uniq_clients.setdefault(adapters.norm_name(raw_n), raw_n)
+    return hit_rows, uniq_clients
 
 
 def _collect_enlistment_counts(
@@ -348,16 +371,33 @@ def _collect_enlistment_counts(
     adapters: SheetAnalyticsAdapters,
 ) -> Counter[str]:
     """Aggregates YAKAP enlistment statuses across categorical or boolean status columns."""
-    enl_col = next((h for h in headers if _ENLISTMENT_HEADER_RE.search(h)), None)
+    bool_cols = [h for h in headers if _ENLISTMENT_BOOL_COL_RE.match(h)]
+    explicit_enl_cols = [
+        h for h in headers if _ENLISTMENT_HEADER_RE.search(h) and "referral" not in h.lower()
+    ]
+    status_cols = [h for h in headers if h.strip().lower() == "status" and h not in explicit_enl_cols]
+
+    best_col: str | None = None
+    best_lifecycle_hits = 0
+    for col in (*explicit_enl_cols, *status_cols):
+        hits = sum(
+            1 for r in rows if _ENLISTMENT_STATUS_VAL_RE.search(str(r.get(col, "")))
+        )
+        if hits > best_lifecycle_hits:
+            best_lifecycle_hits = hits
+            best_col = col
+
+    if best_col is None and not bool_cols and explicit_enl_cols:
+        best_col = explicit_enl_cols[0]
+
     counts: Counter[str] = Counter()
-    if enl_col:
+    if best_col is not None:
         for row in rows:
-            val = sanitize_cell_label(row.get(enl_col, ""), 48)
+            val = sanitize_cell_label(row.get(best_col, ""), 48)
             if adapters.non_empty(val):
                 counts[val] += 1
         return counts
 
-    bool_cols = [h for h in headers if _ENLISTMENT_BOOL_COL_RE.match(h)]
     for col in bool_cols:
         label = sanitize_cell_label(col, 48)
         hit = sum(1 for row in rows if adapters.non_empty(str(row.get(col, ""))))
@@ -367,13 +407,15 @@ def _collect_enlistment_counts(
 
 
 def _format_pcsu_summary_lines(
-    fpe_counts: tuple[int, int],
-    fup_counts: tuple[int, int],
+    fpe_counts: tuple[int, dict[str, str]],
+    fup_counts: tuple[int, dict[str, str]],
     enl_counts: Counter[str],
 ) -> list[str]:
-    """Formats bounded PCSU FPE First Tranche, Follow-up Second Tranche, and YAKAP status lines."""
-    fpe_rows, fpe_uniq = fpe_counts
-    fup_rows, fup_uniq = fup_counts
+    """Formats bounded PCSU FPE First Tranche, Follow-up Second Tranche conversion/leakage, and YAKAP status lines."""
+    fpe_rows, fpe_clients = fpe_counts
+    fup_rows, fup_clients = fup_counts
+    fpe_uniq = len(fpe_clients)
+    fup_uniq = len(fup_clients)
     lines = ["  [PCSU YAKAP Enlistment & PhilHealth Capitation Summary (Terminologies.docx)]:"]
     if fpe_rows > 0:
         tranche1_php = fpe_rows * PCSU_FPE_FIRST_TRANCHE_PHP
@@ -390,14 +432,39 @@ def _format_pcsu_summary_lines(
     if fup_rows > 0:
         fup_noun = "client" if fup_uniq == 1 else "clients"
         fup_uniq_note = f" ({fup_uniq} unique {fup_noun})" if fup_uniq else ""
+        tranche2_php = (fup_uniq or fup_rows) * PCSU_SECOND_TRANCHE_PHP
         lines.append(
-            f"    - Follow-up Checkups (Eligible for Second Tranche 60% Capitation): {fup_rows} row(s){fup_uniq_note}"
+            f"    - Follow-up Checkups (Eligible for Second Tranche 60% Capitation): {fup_rows} row(s){fup_uniq_note} -> ₱{tranche2_php:,.2f} est. @ ₱{PCSU_SECOND_TRANCHE_PHP:,.2f}"
+        )
+    if fpe_clients:
+        converted = set(fpe_clients) & set(fup_clients)
+        unclaimed_keys = sorted(set(fpe_clients) - set(fup_clients))
+        conv_pct = (len(converted) / float(fpe_uniq)) * 100.0
+        leakage_php = len(unclaimed_keys) * PCSU_SECOND_TRANCHE_PHP
+        pending_sample = ", ".join(fpe_clients[k] for k in unclaimed_keys[:6])
+        pending_note = f" | Pending Follow-up: {pending_sample}" if pending_sample else ""
+        lines.append(
+            f"    - FPE-to-Follow-up Second-Tranche Conversion: {len(converted)}/{fpe_uniq} ({conv_pct:.1f}%) | "
+            f"Unclaimed 60% Second-Tranche Revenue Gap: {len(unclaimed_keys)} FPE client(s) = ₱{leakage_php:,.2f}{pending_note}"
         )
     if enl_counts:
         ordered = sorted(enl_counts.items(), key=lambda kv: (-kv[1], kv[0]))
         status_str = ", ".join(f"{status}={cnt}" for status, cnt in ordered[:15])
         extra = f" (+{len(ordered) - 15} more)" if len(ordered) > 15 else ""
         lines.append(f"    - YAKAP / PhilHealth Enlistment Status Breakdown: {status_str}{extra}")
+        tot_enl = sum(enl_counts.values())
+        backlog = sum(
+            cnt
+            for st, cnt in enl_counts.items()
+            if any(
+                k in st.lower()
+                for k in ("for enlistment", "for enlisment", "for enrollment", "for transfer")
+            )
+        )
+        if backlog > 0 and tot_enl > 0:
+            lines.append(
+                f"    - YAKAP Enlistment Action Backlog (For Enlistment/Enrollment/Transfer): {backlog}/{tot_enl} ({(backlog / tot_enl) * 100.0:.1f}%)"
+            )
     return lines
 
 
@@ -407,7 +474,7 @@ def build_pcsu_yakap_tranche_lines(
     primary_name: str | None,
     adapters: SheetAnalyticsAdapters,
 ) -> list[str]:
-    """Computes deterministic Form 2 PCSU First Tranche (₱680.00 x FPE) capitation, Follow-up Second Tranche counts, and YAKAP statuses."""
+    """Computes deterministic Form 2 PCSU First Tranche (₱680.00 x FPE) capitation, Follow-up Second Tranche leakage, and YAKAP statuses."""
     if not rows:
         return []
     fpe_col = next(
@@ -428,15 +495,42 @@ def build_pcsu_yakap_tranche_lines(
         )
     )
     fpe_counts = _count_matching_encounters(
-        rows, _EncounterSpec(fpe_col, svc_cols, _FPE_HEADER_RE), primary_name, adapters
+        rows, headers, _EncounterSpec(fpe_col, svc_cols, _FPE_HEADER_RE), primary_name, adapters
     )
     fup_counts = _count_matching_encounters(
-        rows, _EncounterSpec(fup_col, svc_cols, _FOLLOWUP_HEADER_RE), primary_name, adapters
+        rows, headers, _EncounterSpec(fup_col, svc_cols, _FOLLOWUP_HEADER_RE), primary_name, adapters
     )
     enl_counts = _collect_enlistment_counts(rows, headers, adapters)
     if not (fpe_counts[0] or fup_counts[0] or enl_counts):
         return []
-    return _format_pcsu_summary_lines(fpe_counts, fup_counts, enl_counts)
+    lines = _format_pcsu_summary_lines(fpe_counts, fup_counts, enl_counts)
+
+    pkg_col = next((h for h in headers if _CONSULT_PKG_HEADER_RE.search(h)), None)
+    if pkg_col:
+        pkgs = Counter(
+            pv
+            for r in rows
+            if adapters.non_empty(pv := sanitize_cell_label(r.get(pkg_col, ""), 40))
+        )
+        if pkgs:
+            lines.append(
+                "    - PCSU Consultation / Package Mix: "
+                + ", ".join(f"{k}={v}" for k, v in pkgs.most_common(6))
+            )
+    pwud_col = next((h for h in headers if _IF_PWUD_HEADER_RE.search(h)), None)
+    if pwud_col:
+        pwud_refs = Counter(
+            rv
+            for r in rows
+            if adapters.non_empty(rv := sanitize_cell_label(r.get(pwud_col, ""), 32))
+            and not _NON_PWUD_VAL_RE.match(rv)
+        )
+        if pwud_refs:
+            lines.append(
+                "    - Active PWUD Cross-Referrals ('If PWUD'): "
+                + ", ".join(f"{k}={v}" for k, v in pwud_refs.most_common(6))
+            )
+    return lines
 
 
 def build_db_specific_analytics_lines(
@@ -446,9 +540,34 @@ def build_db_specific_analytics_lines(
     cols: tuple[str | None, str | None, str | None],
     adapters: SheetAnalyticsAdapters,
 ) -> list[str]:
-    """Dispatches DB-specific deterministic analytics (Residential Occupancy for DB #6, PCSU Tranches for DB #4)."""
-    if db_number == 6:
-        return build_residential_occupancy_lines(rows, headers, cols, adapters)
+    """Dispatches DB-specific deterministic analytics across matched TRC Institutional Databases (#1–#14)."""
+    if db_number == 1:
+        return build_opcr_discharge_and_dde_lines(rows, headers, cols[0], adapters, db_number=1)
+    if db_number == 2:
+        return build_subcart_cc_lines(rows, headers, adapters)
+    if db_number == 3:
+        return build_form1_er_analytics_lines(rows, headers, cols[0], adapters)
     if db_number == 4:
         return build_pcsu_yakap_tranche_lines(rows, headers, cols[0], adapters)
+    if db_number == 5:
+        return [
+            *build_form3_opd_acp_session_lines(rows, headers, adapters),
+            *build_opcr_discharge_and_dde_lines(rows, headers, cols[0], adapters, db_number=5),
+        ]
+    if db_number == 6:
+        return [
+            *build_residential_occupancy_lines(rows, headers, cols, adapters),
+            *build_opcr_discharge_and_dde_lines(rows, headers, cols[0], adapters, db_number=6),
+        ]
+    if db_number == 8:
+        return build_form6_dfw_analytics_lines(rows, headers, cols[0], adapters)
+    if db_number == 10:
+        return build_social_classification_lines(rows, headers, cols[0], adapters)
+    if db_number == 11:
+        enl_counts = _collect_enlistment_counts(rows, headers, adapters)
+        return _format_pcsu_summary_lines((0, {}), (0, {}), enl_counts) if enl_counts else []
+    if db_number == 12:
+        return build_ccf_monitoring_lines(rows, headers, adapters)
+    if db_number == 14:
+        return build_case_manager_decking_lines(rows, headers, cols[0], adapters)
     return []

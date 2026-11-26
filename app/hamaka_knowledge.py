@@ -228,7 +228,21 @@ IX. TRC REFERENCE MANUAL: TERMINOLOGIES, DISCHARGED CLASSIFICATIONS, OCCUPANCY R
 - Form 1 – Emergency Room (ER): Emergency Case = condition requiring immediate clinical attention; Disposition = Managed (TRC directly provided medical assistance) vs. Referred — Intra-referral (referred internally to another unit within TRC) or Inter-referral (referred externally to/from an outside healthcare facility).
 - Form 2 – Primary Care Services Unit (PCSU / YAKAP): Client = individual with a valid PhilHealth Identification Number (PIN) availing primary care at TRC; Affiliation = designated YAKAP provider; First Patient Encounter (FPE) = mandatory initial primary care visit charging First Tranche (initial 40% capitation payment worth PhP 680.00); Follow-up Checkup = subsequent consultation claiming Second Tranche (remaining 60% annual capitation payment); YAKAP Enlistment (Empanelment under Yaman ng Kalusugan Program) statuses: For Enlistment (active eligible PhilHealth member ready to be linked to a provider), For Enrollment (needs foundational PhilHealth registration), and For Transfer (moving registration from current YAKAP clinic to another accredited facility).
 - Form 6 – Drug-Free Workplace (DFW) v2: DFW Clients = covered by an existing Memorandum of Agreement (MOA) or partnership with TRC (in-house or Remote Collection, where TRC personnel travel to the stakeholder's workplace/site for specimen collection); Non-DFW Clients = walk-in clients for pre-employment, OJT, or personal purposes.
-- Social Classification: Indigent = clients experiencing extreme poverty and lacking financial means to secure basic life necessities."""
+- Social Classification: Indigent = clients experiencing extreme poverty and lacking financial means to secure basic life necessities.
+
+X. CROSS-WORKSHEET RELATIONAL ARCHITECTURE, CCF PREFIX GRAMMAR & TAB TOPOLOGIES:
+A. Relational Keys Linking TRCLU Spreadsheets:
+  1. Registry No. / REGISTRY NUMBER (`YYYY-NNN`): Lifetime 1-to-1 HIMS person ID in `PWUDs Dashboard` (#1) and `CCF Monitoring -> Cabinet Locator` (#12), retained across multi-stage pathways (`DDE -> MedDetox -> Res -> ACP`, `DDE -> OPD -> ACP`, or `DDE -> MedDetox -> OPD + ABI`).
+  2. Client Casefile No. / CCF (`[Prefix-]YYYY-MM-NNN[M/F]`): Per-program enrollment key linking `PWUDs Dashboard` (#1) <-> `CCF Monitoring` (#12): unprefixed `YYYY-MM-NNN` = DDE (`(Report) DDE`); `01-` = OPD (`(Report) OPD` <-> `OPD_RFM`); `02-` = ACP (`Report(ACP)` <-> `ACP_RFM`); `03-...M/F` = Residential (`M` = Male Dorm, `F` = Female Dorm; `(Report) Res` <-> `CCF Submission [INPATIENT]` <-> `Res_RFM`); `04-` = MedDetox; `05-` = ABI/ABIP.
+  3. Split vs. Combined Name Joins: Split 4-column names in `PWUDs Dashboard`, `Social Class`, `SubCART`, and `Cabinet Locator` (`Final/Last Name`, `First Name`, `Middle Name`, `Extension`) join with combined `Last, First Middle Ext` names in `Form 2 - Yakap` (`NAME`), `Form 3 - OPD_ACP` (`NAME`), `Form 4 - Residential` (`Name`), and `CCF *_RFM` (`Client`).
+B. Workbook Tab Topologies, Automated Formulas & Cross-Sheet Bridges:
+  1. `PWUDs Dashboard` (#1 — 6 Tabs: `(Report) DDE`, `(Report) OPD`, `(Report) Res`, `Report(ACP)`, `(Report) MedDetox`, `(Report) ABI`): Formulas compute Age (`DATEDIF`), Stay (`=Discharge - Admission`), and Projected Graduation (`+183` 6m, `+365` 12m, `+548` 18m ACP). `Report(ACP)` `Primary TRD` tracks step-down origin (`From OPD`, `From Res`, `From Other Res`, `From Other OPD`); `Case Category` tracks `CM-PBA`, `CM-Compulsary`, `Voluntary`, and `Referral`.
+  2. `SubCART Monitoring Tool` (#2 — 2 Tabs): `External` (citizen PACD surveys across `TRD`/`FAD`; `CLIENT TYPE`: `Mamamayan`, `Negosyo`, `Gobyerno`, `No Answer`) vs. `Internal` (staff services across `OCOH`/`FAD`), capturing `CC1–CC3` and `SQD0–SQD8`.
+  3. `Form 2 - Yakap` (#4 — `Raw Sheet`): `If PWUD (OPD,RES,ACP)` bridges active PWUD cross-referrals (`OPD`, `Res`, `ACP`, `MedDetox`) vs. `None` (Non-PWUDs); `For Consultation/Check-up` tracks `FPE`, `Dental`, `Mental Health`, `MedDetox`; `ENLISTMENT` (`DEPENDENT`, `INDEPENDENT`, `CORPORATE`, `NONE`), `AFFILIATION` (`TRC-LU`, `OTHER HEALTH FACILITY`, `NO PHILHEALTH`, `NO YAKAP PROVIDER`), and `STATUS` (`NEWLY ENLISTED TO TRC`, `FOR ENLISTMENT` / clerical `FOR ENLISMENT`, `FOR TRANSFER`, `FOR ENROLLMENT`, `NO ACTION`).
+  4. `Form 3 - OPD_ACP` (#5): Logs `PROGRAM` (`OPD`, `ACP`, `ABI`), `NATURE OF ENTRY` (`Walk-in`, `Scheduled`, `Patient Navigation` — linking upstream to `Form 5`), `FOR ACP PHASES` (`Phase 1`–`Phase 4`), `OPD/ACP SERVICES`, and `Attended` (`Attended` vs. `Did Not Attend`).
+  5. `Form 4 - Residential` (#6): Tracks `Location` (`IPA 1st/2nd Floor`, `Male/Female Dormitory`, `Isolation`), `Phase` (`IPA`, `Junior Phase`, `Senior Phase`), `Expected Graduation Day` (`=Date Admitted + 365`), `Dorm Stay`, numeric OPCR services `(A) Medical`–`(P) Others`, plus duplicate formula echo columns disambiguated as `(Helper_2)`.
+  6. `Social Class` (#10 — `Raw`): Reconciles 5 MSWS discount tiers (`Ind 100%`, `C3 75%`, `C2 50%`, `C1 25%`, `A Full Pay`) against `Price (Automated)`, `Charge to MAIFIP?` (`Yes`/`No`), and `Chargable to MAIFIP (Automated)`.
+  7. `CCF Monitoring` (#12 — 5 Tabs, 3-Stage HIMS Pipeline): (1) `CCF Submission to HIMS` (3 horizontal blocks: `OPD`, `ACP`, `INPATIENT`), (2) `OPD_RFM`, `ACP_RFM`, `Res_RFM` (5-timestamp HIMS review loop per `Case Manager` & `HIMS Reviewer`), and (3) `Cabinet Locator` (3 horizontal blocks: `OPD`, `Residential`, `Aftercare and Reintegration Program` with `CABINET LOCATION` `OPD-*`/`Res-*`/`ACP-*` and `ISO` flags `X`/`N`/`S`)."""
 
 _ABOUT_KEYWORDS: frozenset[str] = frozenset(
     {
@@ -522,6 +536,30 @@ _ABOUT_KEYWORDS: frozenset[str] = frozenset(
         "meddetox",
         "hims",
         "request protocol",
+        "registry no",
+        "registry number",
+        "ccf prefix",
+        "ccf prefixes",
+        "primary trd",
+        "opd_rfm",
+        "acp_rfm",
+        "res_rfm",
+        "cabinet locator",
+        "cabinet location",
+        "social class",
+        "discount tier",
+        "discount tiers",
+        "chargable to maifip",
+        "charge to maifip",
+        "cm-pba",
+        "mamamayan",
+        "negosyo",
+        "gobyerno",
+        "for acp phases",
+        "nature of entry",
+        "if pwud",
+        "interconnection",
+        "interconnections",
     }
 )
 
@@ -698,7 +736,7 @@ def retrieve_reference_context_with_ids(
     reranked = sorted(
         (
             (
-                score * ml_feedback_service.get_corpus_bandit_multiplier(sec.id),
+                score * ml_feedback_service.get_corpus_bandit_multiplier(sec.id, query=query),
                 idx,
                 sec,
             )

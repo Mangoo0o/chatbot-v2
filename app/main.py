@@ -21,6 +21,10 @@ from app.routes.auth_routes import router as auth_router
 from app.routes.chat_routes import router as chat_router
 from app.routes.feedback_routes import router as feedback_router
 from app.routes.knowledge_routes import router as knowledge_router
+from app.semantic_rag import (
+    hydrate_dense_embedding_cache,
+    register_embedding_db_bind,
+)
 from app.sheets_service import sheet_service
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -39,13 +43,18 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     """Initializes database schema, seeds initial Admin user, and hydrates Google Sheet cache."""
     Base.metadata.create_all(bind=engine)
     ensure_schema_migrations(engine)
+    register_embedding_db_bind(engine)
     sheet_service.register_refresh_callback(_refresh_sheet_cache_from_db)
     with SessionLocal() as db:
         seed_initial_admin(db)
         sync_memory_cache_from_db(db)
         knowledge_service.sync_from_db(db)
         ml_feedback_service.sync_from_db(db)
-    yield
+        hydrate_dense_embedding_cache(db)
+    try:
+        yield
+    finally:
+        register_embedding_db_bind(None)
 
 
 app = FastAPI(
@@ -81,7 +90,7 @@ def health_check() -> dict[str, Any]:
     return {
         "status": "ok",
         "service": "hamaka-clinical-ai",
-        "connected_sheets": len(sheet_service.get_cached_workbooks()),
+        "connected_sheets": sheet_service.get_cached_workbook_count(),
     }
 
 

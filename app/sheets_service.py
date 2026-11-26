@@ -172,6 +172,10 @@ _PURE_KNOWLEDGE_INTENT_RE = re.compile(
             "pricelist", "citizen's charter", "citizens charter",
             "request protocol", "who has access", "access permissions",
             "system workflow", "how the databases connect", "how do the databases connect",
+            "how the worksheets connect", "how do the worksheets connect",
+            "worksheet interconnection", "worksheet interconnections",
+            "ccf prefix", "ccf prefixes", "cabinet locator", "primary trd",
+            "opd_rfm", "acp_rfm", "res_rfm", "discount tier", "discount tiers",
             "define sqd", "likert", "csm rating formula", "how is csm",
             "opcr", "manual book ii", "kmg guideline", "arta mc", "acronyms",
             "released against rehabilitation advice",
@@ -193,7 +197,7 @@ _DATA_OPERATION_INTENT_RE = re.compile(
 )
 
 _EXPLICIT_POLICY_IN_SHEET_RE = re.compile(
-    r"\b(?:hamaka|objective|objectives|rationale|pricelist|fee|fees|how\s+much|opcr|charter|manual|book\s+ii|kmg|arta|workflow|access\s+permissions?|request\s+protocol|who\s+has\s+access|acronyms?|mandate|vision|mission|terminolog(?:y|ies)|rara|early\s+release|escape|non[\s-]+compliance|discharged?|occupancy|bed\s+capacity|authorized\s+beds?|tranche|capitation|fpe|first\s+patient\s+encounter|follow[\s-]*up|yakap|empanelment|enlistment|for\s+enrollment|for\s+transfer|disposition|intra[\s-]+referral|inter[\s-]+referral|remote\s+collection|non[\s-]+dfw|moa|indigent|cc[123]|sqd[0-8]?|csm|likert)\b",
+    r"\b(?:hamaka|objective|objectives|rationale|pricelist|fee|fees|how\s+much|opcr|charter|manual|book\s+ii|kmg|arta|workflow|interconnect(?:ion|ions|ed)?|ccf\s+prefix(?:es)?|registry\s+(?:no|number)|primary\s+trd|cabinet\s+locator|(?:opd|acp|res)_rfm|discount\s+tiers?|access\s+permissions?|request\s+protocol|who\s+has\s+access|acronyms?|mandate|vision|mission|terminolog(?:y|ies)|rara|early\s+release|escape|non[\s-]+compliance|discharged?|occupancy|bed\s+capacity|authorized\s+beds?|tranche|capitation|fpe|first\s+patient\s+encounter|follow[\s-]*up|yakap|empanelment|enlistment|for\s+enrollment|for\s+transfer|disposition|intra[\s-]+referral|inter[\s-]+referral|remote\s+collection|non[\s-]+dfw|moa|indigent|cc[123]|sqd[0-8]?|csm|likert)\b",
     re.IGNORECASE,
 )
 
@@ -271,7 +275,10 @@ def _clean_google_workbook_title(raw_title: str) -> str:
 
 
 _NON_ALNUM_COL_RE = re.compile(r"[^a-z0-9]+")
+_HELPER_COL_SUFFIX_RE = re.compile(r"_?\(helper_\d+\)$", re.IGNORECASE)
 _PRIORITY_ROLE_COLUMNS = frozenset({"access_role", "access_level"})
+_MAX_HORIZONTAL_BLOCKS = 8
+_MAX_UNPIVOTED_ROWS = 10_000
 
 
 @functools.lru_cache(maxsize=2048)
@@ -308,16 +315,32 @@ def _is_restricted_tab_name(tab_name: str) -> bool:
     return any(f"_{kw}_" in padded for kw in RESTRICTED_TAB_KEYWORDS)
 
 
+def _role_strictness_rank(norm_role: str) -> int:
+    if not norm_role:
+        return 0
+    if norm_role in _LEVEL_1_ALLOWED_ROW_ROLES:
+        return 1
+    if norm_role in _LEVEL_2_ALLOWED_ROW_ROLES:
+        return 2
+    return 3
+
+
 def _extract_row_access_role(row: dict[str, Any]) -> str:
-    """Extracts normalized row access role, prioritizing explicit access_role/access_level headers."""
-    fallback_role = ""
+    """Extracts normalized row access role across primary and disambiguated (Helper_N) role headers (fail-closed)."""
+    best_priority_role = ""
+    best_fallback_role = ""
     for raw_key, raw_val in row.items():
-        norm_key = _normalize_col_key(str(raw_key))
-        if norm_key in _PRIORITY_ROLE_COLUMNS:
-            return _normalize_col_key(str(raw_val or ""))
-        if not fallback_role and norm_key in ROLE_COLUMN_CANDIDATES:
-            fallback_role = _normalize_col_key(str(raw_val or ""))
-    return fallback_role
+        base_key = _HELPER_COL_SUFFIX_RE.sub("", _normalize_col_key(str(raw_key))).strip("_")
+        norm_val = _normalize_col_key(str(raw_val or ""))
+        if not norm_val:
+            continue
+        if base_key in _PRIORITY_ROLE_COLUMNS:
+            if _role_strictness_rank(norm_val) > _role_strictness_rank(best_priority_role):
+                best_priority_role = norm_val
+        elif base_key in ROLE_COLUMN_CANDIDATES:
+            if _role_strictness_rank(norm_val) > _role_strictness_rank(best_fallback_role):
+                best_fallback_role = norm_val
+    return best_priority_role or best_fallback_role
 
 
 _LEVEL_1_ALLOWED_ROW_ROLES = frozenset(
@@ -376,6 +399,8 @@ def filter_records_for_role(
             row_tab = str(row.get("_Tab", "")) or single_tab_fallback
             if row_tab and _is_restricted_tab_name(row_tab):
                 continue
+            if _is_restricted_tab_name(str(row.get("_Program_Block", ""))):
+                continue
             if _extract_row_access_role(row) not in allowed_row_roles:
                 continue
             safe_rows.append(
@@ -410,11 +435,110 @@ def _parse_csv_text(csv_text: str) -> list[list[str]]:
     ]
 
 
+def _detect_horizontal_table_blocks(
+    raw_headers: list[str],
+    banner_row: list[str] | None,
+) -> list[tuple[str, list[tuple[int, str]]]] | None:
+    """Detects side-by-side repeated table blocks (e.g. CCF Submission OPD/ACP/INPATIENT or Cabinet Locator)."""
+    norm_headers = [re.sub(r"\s+", " ", h.strip()).lower() for h in raw_headers]
+    anchor_indices = [
+        idx for idx, nh in enumerate(norm_headers) if nh in {"no.", "no"}
+    ]
+    if not (2 <= len(anchor_indices) <= _MAX_HORIZONTAL_BLOCKS) or anchor_indices[0] > 2:
+        return None
+
+    blocks: list[tuple[str, list[tuple[int, str]]]] = []
+    block_norm_sets: list[set[str]] = []
+    for b_pos, start_idx in enumerate(anchor_indices):
+        end_idx = (
+            anchor_indices[b_pos + 1]
+            if b_pos + 1 < len(anchor_indices)
+            else len(raw_headers)
+        )
+        raw_slice = [
+            (c_i, raw_headers[c_i])
+            for c_i in range(start_idx, end_idx)
+            if raw_headers[c_i].strip() != ""
+        ]
+        if len(raw_slice) < 3:
+            continue
+        disambig_names = _disambiguate_headers([h for _i, h in raw_slice])
+        cols = [(raw_slice[k][0], disambig_names[k]) for k in range(len(raw_slice))]
+        block_norm_sets.append(
+            {
+                re.sub(r"\s+", " ", h.strip()).lower()
+                for _i, h in raw_slice
+                if re.sub(r"\s+", " ", h.strip()).lower() not in {"no.", "no"}
+            }
+        )
+        block_label = f"Block_{b_pos + 1}"
+        if banner_row:
+            for c_i in range(start_idx, min(end_idx, len(banner_row))):
+                if banner_row[c_i].strip():
+                    block_label = sanitize_prompt_label(banner_row[c_i], 64) or block_label
+                    break
+        blocks.append((block_label, cols))
+
+    if len(blocks) < 2:
+        return None
+    shared_schema = len(block_norm_sets[0] & block_norm_sets[1]) >= 2
+    return blocks if shared_schema else None
+
+
+def _disambiguate_headers(raw_headers: list[str]) -> list[str]:
+    """Prevents later duplicate helper columns (e.g. Form 4 letter-echo cols) from overwriting primary data cols."""
+    seen: dict[str, int] = {}
+    unique_headers: list[str] = []
+    for idx, col in enumerate(raw_headers):
+        base = col.strip() if col.strip() != "" else f"Column_{idx + 1}"
+        norm = base.lower()
+        cnt = seen.get(norm, 0) + 1
+        seen[norm] = cnt
+        unique_headers.append(base if cnt == 1 else f"{base} (Helper_{cnt})")
+    return unique_headers
+
+
+def _unpivot_horizontal_blocks(
+    grid_rows: list[list[str]],
+    horiz_blocks: list[tuple[str, list[tuple[int, str]]]],
+    tab_label: str | None,
+) -> tuple[list[str], list[dict[str, str]]]:
+    headers: list[str] = ["_Tab", "_Program_Block"] if tab_label else ["_Program_Block"]
+    norm_to_canonical: dict[str, str] = {h.lower(): h for h in headers}
+    for _b_lbl, cols in horiz_blocks:
+        for _c_i, col_name in cols:
+            norm_c = col_name.strip().lower()
+            if norm_c not in norm_to_canonical:
+                norm_to_canonical[norm_c] = col_name
+                headers.append(col_name)
+
+    records: list[dict[str, str]] = []
+    for row in grid_rows:
+        for b_lbl, cols in horiz_blocks:
+            block_vals = {
+                norm_to_canonical[col_name.strip().lower()]: (row[c_i] if c_i < len(row) else "")
+                for c_i, col_name in cols
+            }
+            if not any(
+                v.strip() != ""
+                for k, v in block_vals.items()
+                if k.strip().lower() not in {"no.", "no"}
+            ):
+                continue
+            rec: dict[str, str] = {"_Tab": tab_label} if tab_label else {}
+            rec["_Program_Block"] = b_lbl
+            rec.update(block_vals)
+            records.append(rec)
+            if len(records) >= _MAX_UNPIVOTED_ROWS:
+                return headers, records
+    return headers, records
+
+
 def _extract_headers_and_records(
     grid: list[list[str]],
     tab_label: str | None = None,
 ) -> tuple[list[str], list[dict[str, str]]]:
-    """Finds the best header row in the top 10 lines and converts subsequent rows to dicts."""
+    """Finds the header row, unpivots horizontal multi-table blocks when present, and preserves duplicate cols."""
     if not grid:
         return [], []
 
@@ -425,20 +549,20 @@ def _extract_headers_and_records(
     )
 
     raw_headers = grid[header_idx]
-    headers = [
-        col if col != "" else f"Column_{i + 1}"
-        for i, col in enumerate(raw_headers)
-    ]
-    if tab_label and "_Tab" not in headers:
-        headers = ["_Tab", *headers]
+    banner_row = grid[header_idx - 1] if header_idx > 0 else None
+    horiz_blocks = _detect_horizontal_table_blocks(raw_headers, banner_row)
+    if horiz_blocks is not None:
+        return _unpivot_horizontal_blocks(grid[header_idx + 1 :], horiz_blocks, tab_label)
 
-    records: list[dict[str, str]] = []
+    disambiguated = _disambiguate_headers(raw_headers)
+    headers = ["_Tab", *disambiguated] if (tab_label and "_Tab" not in disambiguated) else list(disambiguated)
+
+    records = []
     for row in grid[header_idx + 1 :]:
         if not any(cell != "" for cell in row):
             continue
         record: dict[str, str] = {"_Tab": tab_label} if tab_label else {}
-        for idx, col_name in enumerate(raw_headers):
-            key = col_name if col_name != "" else f"Column_{idx + 1}"
+        for idx, key in enumerate(disambiguated):
             record[key] = row[idx] if idx < len(row) else ""
         records.append(record)
 
@@ -623,6 +747,11 @@ class SheetService:
     def get_cached_workbooks(self) -> list[dict[str, Any]]:
         """Returns a thread-safe deep copy of cached workbooks, refreshing live sheets when TTL expires."""
         return copy.deepcopy(self._get_cache_snapshot())
+
+    def get_cached_workbook_count(self) -> int:
+        """Returns the cached workbook count in O(1) without deep-copying rows (safe for /api/health)."""
+        with self._lock:
+            return len(self._cached_workbooks)
 
     def sync_now(self) -> list[dict[str, Any]]:
         """Forces an immediate cache refresh via the registered callback."""
@@ -1095,6 +1224,18 @@ class SheetService:
             (
                 "If identical matching rows exist for the same person/entity, state the answer "
                 "once cleanly without repeating row numbers."
+            ),
+            (
+                "CROSS-WORKSHEET RELATIONAL REASONING: Across TRCLU sheets, treat `Registry No.` / "
+                "`REGISTRY NUMBER` (`YYYY-NNN`) as the lifetime 1-to-1 person key (one individual keeps "
+                "the same Registry No. across DDE -> MedDetox -> Res/OPD -> ACP/ABI) and `Client Casefile No.` / "
+                "`CCF` as the per-program-enrollment key (`01-` = OPD, `02-` = ACP, `03-...M/F` = Residential "
+                "Male/Female Dorm, `04-` = MedDetox, `05-` = ABI/ABIP, unprefixed `YYYY-MM-NNN` = DDE) linking "
+                "`PWUDs Dashboard` (#1) to `CCF Monitoring` (#12: `CCF Submission to HIMS` -> `OPD/ACP/Res_RFM` -> "
+                "`Cabinet Locator`). Reconcile split 4-column names (`Final/Last Name`, `First Name`, `Middle Name`, "
+                "`Extension`) with combined `Last, First Middle Ext` names, trace `Primary TRD` step-downs in "
+                "`Report(ACP)` and `If PWUD` cross-referrals in `Form 2 - Yakap`, and ignore `(Helper_2)` formula "
+                "echo columns when summing numeric OPCR services."
             ),
             (
                 "For questions about individual patient/client records or sheet counts, answer strictly "
