@@ -30,6 +30,7 @@ from app.dashboard_presets import (
     entity_label,
     fill_generic_charts,
 )
+from app.spell_normalizer import normalize_domain_spelling
 from app.sheet_analytics import (
     PreparedWorkbook,
     TimeFilter,
@@ -115,7 +116,7 @@ _DB_TREND_TITLES: dict[int, str] = {
 
 def is_dashboard_request(query: str) -> bool:
     """Returns True when the user explicitly requests a multi-graph dashboard (guarding TRC DB titles & policy Qs)."""
-    normalized = _WHITESPACE_RE.sub(" ", (query or "").strip())
+    normalized = _WHITESPACE_RE.sub(" ", normalize_domain_spelling(query or ""))
     if not normalized:
         return False
     if _KNOWLEDGE_ABOUT_DASHBOARD_RE.search(normalized) and not _DASHBOARD_ACTION_VERB_RE.search(
@@ -127,13 +128,13 @@ def is_dashboard_request(query: str) -> bool:
 
 def is_custom_dashboard_request(query: str) -> bool:
     """Returns True when a dashboard prompt asks for custom ML/forecast/risk/anomaly/correlation panels."""
-    normalized = _WHITESPACE_RE.sub(" ", (query or "").strip())
+    normalized = _WHITESPACE_RE.sub(" ", normalize_domain_spelling(query or ""))
     return bool(is_dashboard_request(normalized) and _CUSTOM_DASHBOARD_CUES_RE.search(normalized))
 
 
 def _extract_single_sex(text: str) -> str | None:
     """Extracts an unambiguous non-negated sex filter ('Male' | 'Female') from a single prompt string."""
-    stripped = _INLINE_MENTION_RE.sub(" ", text or "")
+    stripped = _INLINE_MENTION_RE.sub(" ", normalize_domain_spelling(text or ""))
     stripped = _NEGATED_SEX_RE.sub(" ", stripped)
     matches = {
         "Male" if m.lower() in {"male", "males", "men"} else "Female"

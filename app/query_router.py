@@ -11,6 +11,7 @@ from typing import Any
 
 from app.ml_types import sanitize_cell_label
 from app.semantic_rag import phonetic_name_skeleton, tokenize_with_concepts
+from app.spell_normalizer import normalize_domain_spelling
 
 _TOKEN_RE = re.compile(r"[a-z0-9]{2,}")
 _IDENT_TOKEN_RE = re.compile(r"[a-z0-9_]{3,}")
@@ -165,7 +166,7 @@ _BILINGUAL_PHRASE_MAP: tuple[tuple[re.Pattern[str], str], ...] = (
 
 def normalize_bilingual_query(query: str) -> str:
     """Translates common Tagalog, Taglish, and Ilocano analytics terms into English while keeping @Mentions intact."""
-    text = (query or "").strip()
+    text = normalize_domain_spelling(query or "")
     if not text:
         return ""
     placeholders: dict[str, str] = {}

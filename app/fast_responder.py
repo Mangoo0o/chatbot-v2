@@ -16,6 +16,7 @@ import json
 from app.dashboard_builder import build_deterministic_dashboard_response
 from app.knowledge_service import knowledge_service
 from app.query_router import normalize_bilingual_query
+from app.spell_normalizer import fuzzy_token_matches_any, normalize_domain_spelling
 from app.semantic_rag import char_trigram_similarity
 from app.sheet_analytics import (
     PreparedWorkbook,
@@ -223,12 +224,16 @@ def _scope_matches_workbook_cleanly(scope_phrase: str, wb: dict[str, Any]) -> bo
     ]
     if not scope_tokens:
         return True
-    wb_tokens = set(
-        _normalize_alnum(
-            f"{wb.get('workbookTitle', '')} {wb.get('mentionKey', '')}"
-        ).split()
+    wb_tokens = tuple(
+        set(
+            _normalize_alnum(
+                f"{wb.get('workbookTitle', '')} {wb.get('mentionKey', '')}"
+            ).split()
+        )
     )
-    return bool(wb_tokens) and all(tok in wb_tokens for tok in scope_tokens)
+    return bool(wb_tokens) and all(
+        fuzzy_token_matches_any(tok, wb_tokens) for tok in scope_tokens
+    )
 
 
 def _resolve_single_target_workbook(
@@ -695,11 +700,12 @@ def try_direct_fast_answer(
         return None
 
     # 0. Standard multi-chart dashboard synthesis (supports Turn 1 + multi-turn filter follow-ups; custom ML dashboards fall through to Gemini)
-    if svc.is_dashboard_request(cleaned):
+    spelled = normalize_domain_spelling(cleaned)
+    if svc.is_dashboard_request(spelled):
         return _try_deterministic_dashboard_answer(
             svc=svc,
             role=role,
-            prompt=cleaned,
+            prompt=spelled,
             context_tabs=context_tabs,
             recent_history=recent_history,
             prior_workbook_scopes=prior_workbook_scopes,

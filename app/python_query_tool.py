@@ -25,6 +25,7 @@ from app.sheet_analytics import (
     resolve_split_name_columns,
 )
 from app.sheets_service import SheetService
+from app.spell_normalizer import damerau_levenshtein
 
 _AUTHORIZED_RESIDENTIAL_BEDS = 106
 _NUM_PARSE_RE = re.compile(r"-?\d+(?:,\d{3})*(?:\.\d+)?")
@@ -70,7 +71,25 @@ def _resolve_column_name(headers: Sequence[str], requested: str) -> str | None:
         if hits > best_hits:
             best_hits = hits
             best_h = h
-    return best_h if best_hits > 0 else None
+    if best_hits > 0:
+        return best_h
+    # Fuzzy column name fallback (e.g., 'Provice' -> 'Province', 'Phse' -> 'Phase')
+    if len(target) >= 4:
+        budget = 1 if len(target) <= 6 else 2
+        best_fuzzy: str | None = None
+        best_dist = budget + 1
+        for h in headers:
+            h_low = h.strip().lower()
+            h_words = [w for w in re.split(r"[^a-z0-9]+", h_low) if len(w) >= 4]
+            candidates = [h_low, *h_words]
+            for cand in candidates:
+                d = damerau_levenshtein(target, cand, max_dist=budget)
+                if d < best_dist:
+                    best_dist = d
+                    best_fuzzy = h
+        if best_fuzzy is not None:
+            return best_fuzzy
+    return None
 
 
 def _row_matches_filter(row: dict[str, Any], col: str, expected: str, *, is_sex_col: bool) -> bool:
@@ -84,7 +103,13 @@ def _row_matches_filter(row: dict[str, Any], col: str, expected: str, *, is_sex_
         if norm_exp in {"male", "female"}:
             return norm_row == norm_exp
     val_low = raw_val.lower()
-    return val_low == exp_clean or exp_clean in val_low
+    if val_low == exp_clean or exp_clean in val_low:
+        return True
+    if len(exp_clean) >= 5 and len(val_low) >= 5:
+        budget = 1 if len(exp_clean) <= 7 else 2
+        if damerau_levenshtein(exp_clean, val_low, max_dist=budget) <= budget:
+            return True
+    return False
 
 
 def _summarize_rows(

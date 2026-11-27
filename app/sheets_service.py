@@ -36,6 +36,7 @@ from app.hamaka_knowledge import (
 from app.knowledge_service import knowledge_service
 from app.ml_feedback_service import ml_feedback_service
 from app.reference_docs_service import reference_docs_service
+from app.spell_normalizer import fuzzy_token_matches_any, normalize_domain_spelling
 from app.query_router import (
     SheetQueryIntent,
     WorkbookSearchIndex,
@@ -1592,8 +1593,8 @@ class SheetService:
 
     @staticmethod
     def is_chart_request(query: str) -> bool:
-        """Detects when the user asks for a chart, graph, plot, or visual dashboard."""
-        normalized = _WHITESPACE_RE.sub(" ", (query or "").strip())
+        """Detects when the user asks for a chart, graph, plot, or visual dashboard (typo-tolerant)."""
+        normalized = _WHITESPACE_RE.sub(" ", normalize_domain_spelling(query or ""))
         return bool(_CHART_INTENT_RE.search(normalized) or _is_dashboard_request(normalized))
 
     @classmethod
@@ -1604,7 +1605,7 @@ class SheetService:
     @staticmethod
     def is_cross_sheet_request(query: str) -> bool:
         """Detects when the user explicitly asks to compare or aggregate across all connected sheets."""
-        return bool(_CROSS_SHEET_INTENT_RE.search(query or ""))
+        return bool(_CROSS_SHEET_INTENT_RE.search(normalize_domain_spelling(query or "")))
 
     @staticmethod
     def has_same_period_cue(query: str) -> bool:
@@ -1972,11 +1973,12 @@ class SheetService:
         text: str,
         workbooks: list[dict[str, Any]],
     ) -> list[dict[str, Any]]:
-        """Matches workbooks whose title or mentionKey (with spaces) appears in text."""
-        lowered = (text or "").lower()
+        """Matches workbooks whose title or mentionKey appears in text (exact first, then typo-tolerant fallback)."""
+        spelled = normalize_domain_spelling(text or "")
+        lowered = spelled.lower()
         if not lowered:
             return []
-        return [
+        exact = [
             wb
             for wb in workbooks
             if (
@@ -1988,6 +1990,28 @@ class SheetService:
                 and wb.get("mentionKey", "").lower().replace("_", " ") in lowered
             )
         ]
+        if exact:
+            return exact
+
+        q_tokens = [t for t in re.split(r"[^a-z0-9]+", lowered) if len(t) >= 2]
+        if not q_tokens:
+            return []
+        fuzzy_hits: list[dict[str, Any]] = []
+        for wb in workbooks:
+            title_raw = str(wb.get("workbookTitle", "") or "").lower()
+            title_tokens = [
+                t for t in re.split(r"[^a-z0-9]+", title_raw)
+                if t and t not in {"the", "of", "and", "for", "v2"}
+            ]
+            if not title_tokens:
+                continue
+            # Require every distinctive token in the workbook title to match a query token (exact or edit-distance <= 2)
+            distinctive = [t for t in title_tokens if len(t) >= 4]
+            if not distinctive:
+                continue
+            if all(fuzzy_token_matches_any(tok, q_tokens) for tok in title_tokens):
+                fuzzy_hits.append(wb)
+        return fuzzy_hits
 
     @classmethod
     def _match_workbooks_by_content(
