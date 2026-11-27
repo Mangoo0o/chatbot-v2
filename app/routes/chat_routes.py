@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 import re
@@ -282,6 +282,16 @@ def delete_thread(
     return DeleteThreadResponse(ok=True)
 
 
+def _next_monotonic_utc(prev_dt: datetime | None) -> datetime:
+    """Ensures strictly monotonic timestamps even when 0-token fast-path replies finish inside the same OS clock tick."""
+    now = datetime.now(timezone.utc)
+    if prev_dt is None:
+        return now
+    aware_prev = prev_dt if prev_dt.tzinfo is not None else prev_dt.replace(tzinfo=timezone.utc)
+    floor_dt = aware_prev + timedelta(milliseconds=1)
+    return now if now >= floor_dt else floor_dt
+
+
 def _persist_assistant_turn(
     db_bind: Any,
     conv_id: str,
@@ -290,6 +300,7 @@ def _persist_assistant_turn(
     full_text: str,
     new_interaction_id: str | None,
     trace: TurnRetrievalTrace,
+    user_created_at: datetime | None = None,
 ) -> str | None:
     """Persists the completed assistant reply and retrieval trace safely."""
     if not full_text.strip():
@@ -303,8 +314,9 @@ def _persist_assistant_turn(
             )
             if not target_conv:
                 return None
+            assistant_ts = _next_monotonic_utc(user_created_at)
             target_conv.previous_interaction_id = new_interaction_id
-            target_conv.updated_at = datetime.now(timezone.utc)
+            target_conv.updated_at = assistant_ts
             assistant_msg = Message(
                 id=assistant_msg_id,
                 conversation_id=conv_id,
@@ -312,6 +324,7 @@ def _persist_assistant_turn(
                 text=full_text,
                 role_at_turn=effective_role,
                 trace_metadata_json=trace.to_json(),
+                created_at=assistant_ts,
             )
             write_db.add(assistant_msg)
             write_db.commit()
@@ -627,6 +640,9 @@ def stream_chat(
         if explicit_wb
         else "{}"
     )
+    user_created_at = _next_monotonic_utc(
+        prior_msgs[-1].created_at if prior_msgs else None
+    )
     db.add(
         Message(
             conversation_id=conv_id,
@@ -634,6 +650,7 @@ def stream_chat(
             text=stored_user_text,
             role_at_turn=effective_role,
             trace_metadata_json=user_trace_json,
+            created_at=user_created_at,
         )
     )
     db.commit()
@@ -690,6 +707,7 @@ def stream_chat(
             text,
             int_id,
             trace_holder[0],
+            user_created_at=user_created_at,
         ),
     )
 

@@ -40,6 +40,7 @@ _NON_ANALYTICS_STOP_MARKERS = (
     "[ABOUT HAMAKA & DOH-TRCLU",
     "[ML FEEDBACK QUALITY GUARDRAILS",
     "[INTERACTIVE CHART RENDERING PROTOCOL",
+    "[INTERACTIVE MULTI-CHART DASHBOARD PROTOCOL",
 )
 _SMALL_STRUCTURAL_CONSTANTS: frozenset[float] = frozenset(float(i) for i in range(11))
 
@@ -111,15 +112,26 @@ def _parse_numeric_token(raw: str) -> tuple[float | None, str]:
     return val, unit
 
 
+def _find_next_visual_fence(low: str, pos: int) -> int:
+    """Finds the earliest ```chart or ```dashboard fence at or after pos."""
+    chart_idx = low.find("```chart", pos)
+    dash_idx = low.find("```dashboard", pos)
+    if chart_idx == -1:
+        return dash_idx
+    if dash_idx == -1:
+        return chart_idx
+    return min(chart_idx, dash_idx)
+
+
 def _split_prose_and_chart_blocks(answer_text: str) -> tuple[str, list[str]]:
-    """Linear-time O(N) extraction of fenced ```chart blocks (no catastrophic regex backtracking)."""
+    """Linear-time O(N) extraction of fenced ```chart and ```dashboard blocks (no regex backtracking)."""
     prose_parts: list[str] = []
-    chart_blocks: list[str] = []
+    visual_blocks: list[str] = []
     pos = 0
     low = answer_text.lower()
     n = len(answer_text)
     while pos < n:
-        start = low.find("```chart", pos)
+        start = _find_next_visual_fence(low, pos)
         if start == -1:
             prose_parts.append(answer_text[pos:])
             break
@@ -129,15 +141,46 @@ def _split_prose_and_chart_blocks(answer_text: str) -> tuple[str, list[str]]:
             break
         end = answer_text.find("```", body_start + 1)
         if end == -1:
-            chart_blocks.append(answer_text[body_start + 1 :])
+            visual_blocks.append(answer_text[body_start + 1 :])
             break
-        chart_blocks.append(answer_text[body_start + 1 : end])
+        visual_blocks.append(answer_text[body_start + 1 : end])
         pos = end + 3
-    return " ".join(prose_parts), chart_blocks
+    return " ".join(prose_parts), visual_blocks
+
+
+def _extract_single_visual_claims(
+    payload: dict[str, Any],
+    claims: list[tuple[str, float, str]],
+) -> None:
+    """Extracts numeric claims from one chart or dashboard object's 'kpis' and 'data' arrays."""
+    raw_fmt = str(payload.get("valueFormat", "")).lower()
+    data_unit = (
+        "currency"
+        if raw_fmt in {"currency", "peso", "php"}
+        else "percent"
+        if raw_fmt == "percent"
+        else "number"
+    )
+    x_key = str(payload.get("xKey", "label"))
+    for kpi in payload.get("kpis") or ():
+        if isinstance(kpi, dict) and kpi.get("value") is not None:
+            val_str = sanitize_cell_label(kpi["value"], 32)
+            for m in _NUM_TOKEN_RE.finditer(val_str):
+                val, unit = _parse_numeric_token(m.group(0))
+                if val is not None:
+                    claims.append((sanitize_cell_label(m.group(0), 24), val, unit))
+    for point in payload.get("data") or ():
+        if not isinstance(point, dict):
+            continue
+        for k, v in point.items():
+            if k in {"label", x_key} or isinstance(v, bool):
+                continue
+            if isinstance(v, (int, float)) and math.isfinite(float(v)):
+                claims.append((f"{v}", float(v), data_unit))
 
 
 def _extract_chart_claims(chart_blocks: list[str]) -> list[tuple[str, float, str]]:
-    """Extracts numeric claims from parsed ```chart JSON 'data' and 'kpis' arrays."""
+    """Extracts numeric claims from parsed ```chart and ```dashboard JSON payloads."""
     claims: list[tuple[str, float, str]] = []
     for raw_block in chart_blocks:
         try:
@@ -146,23 +189,12 @@ def _extract_chart_claims(chart_blocks: list[str]) -> list[tuple[str, float, str
             continue
         if not isinstance(payload, dict):
             continue
-        is_currency = str(payload.get("valueFormat", "")).lower() == "currency"
-        for kpi in payload.get("kpis") or ():
-            if isinstance(kpi, dict) and kpi.get("value") is not None:
-                val_str = sanitize_cell_label(kpi["value"], 32)
-                for m in _NUM_TOKEN_RE.finditer(val_str):
-                    val, unit = _parse_numeric_token(m.group(0))
-                    if val is not None:
-                        claims.append((sanitize_cell_label(m.group(0), 24), val, unit))
-        for point in payload.get("data") or ():
-            if not isinstance(point, dict):
-                continue
-            for k, v in point.items():
-                if k == "label" or isinstance(v, bool):
-                    continue
-                if isinstance(v, (int, float)) and math.isfinite(float(v)):
-                    unit = "currency" if is_currency else "number"
-                    claims.append((f"{v}", float(v), unit))
+        _extract_single_visual_claims(payload, claims)
+        sub_charts = payload.get("charts")
+        if isinstance(sub_charts, list):
+            for sub in sub_charts:
+                if isinstance(sub, dict):
+                    _extract_single_visual_claims(sub, claims)
     return claims
 
 

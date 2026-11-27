@@ -1,4 +1,4 @@
-import {useState} from 'react';
+import {useEffect, useState} from 'react';
 import {
   ResponsiveContainer,
   BarChart,
@@ -42,6 +42,7 @@ export interface ChartSpec {
   title: string;
   subtitle?: string;
   chartType: ChartKind;
+  span?: 'full' | 'half';
   xKey: string;
   series: ChartSeriesSpec[];
   kpis?: ChartKpiSpec[];
@@ -50,10 +51,39 @@ export interface ChartSpec {
   data: Array<Record<string, string | number>>;
 }
 
+export interface DashboardSlicerOption {
+  id: string;
+  label: string;
+}
+
+export interface DashboardSlicerSpec {
+  group: string;
+  label: string;
+  options: DashboardSlicerOption[];
+}
+
+export interface DashboardSliceSpec {
+  subtitle?: string;
+  kpis: ChartKpiSpec[];
+  charts: ChartSpec[];
+}
+
+export interface DashboardSpec {
+  title: string;
+  subtitle?: string;
+  badge?: string;
+  kpis: ChartKpiSpec[];
+  charts: ChartSpec[];
+  slicers?: DashboardSlicerSpec[];
+  slices?: Record<string, DashboardSliceSpec>;
+}
+
 export type AssistantContentSegment =
   | {type: 'markdown'; content: string}
   | {type: 'chart'; spec: ChartSpec}
-  | {type: 'chart-loading'};
+  | {type: 'chart-loading'}
+  | {type: 'dashboard'; spec: DashboardSpec}
+  | {type: 'dashboard-loading'};
 
 const DATA_SERIES_COLORS = [
   'var(--color-data-categorical-blue)',
@@ -113,7 +143,27 @@ function formatChartValue(
   });
 }
 
-function normalizeChartSpec(raw: unknown): ChartSpec | null {
+const DANGEROUS_OBJECT_KEYS = new Set([
+  '__proto__',
+  'constructor',
+  'prototype',
+]);
+const MAX_PARSED_VISUAL_BLOCKS = 12;
+const MAX_VISUAL_JSON_CHARS = 131_072;
+
+function isSafeKey(key: string): boolean {
+  return key.length > 0 && key.length <= 64 && !DANGEROUS_OBJECT_KEYS.has(key);
+}
+
+function clampText(raw: unknown, maxLen: number): string {
+  if (typeof raw !== 'string') {
+    return '';
+  }
+  const trimmed = raw.trim();
+  return trimmed.length > maxLen ? trimmed.slice(0, maxLen) : trimmed;
+}
+
+export function normalizeChartSpec(raw: unknown): ChartSpec | null {
   if (!raw || typeof raw !== 'object') {
     return null;
   }
@@ -125,17 +175,25 @@ function normalizeChartSpec(raw: unknown): ChartSpec | null {
 
   const data: Array<Record<string, string | number>> = [];
   for (const item of rawData.slice(0, 24)) {
-    if (!item || typeof item !== 'object') continue;
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
     const row: Record<string, string | number> = {};
-    for (const [k, v] of Object.entries(item as Record<string, unknown>)) {
+    for (const [k, v] of Object.entries(item as Record<string, unknown>).slice(
+      0,
+      16,
+    )) {
+      if (!isSafeKey(k)) continue;
       if (typeof v === 'number' && Number.isFinite(v)) {
         row[k] = v;
       } else if (typeof v === 'string') {
-        const numeric = Number(v.replace(/[₱,\s%]/g, '').trim());
+        const clamped = v.length > 120 ? v.slice(0, 120) : v;
+        const numeric = Number(clamped.replace(/[₱,\s%]/g, '').trim());
         row[k] =
-          v.trim() !== '' && Number.isFinite(numeric) && k !== 'label' && k !== 'name'
+          clamped.trim() !== '' &&
+          Number.isFinite(numeric) &&
+          k !== 'label' &&
+          k !== 'name'
             ? numeric
-            : v;
+            : clamped;
       }
     }
     if (Object.keys(row).length > 0) {
@@ -147,60 +205,48 @@ function normalizeChartSpec(raw: unknown): ChartSpec | null {
   }
 
   const firstRow = data[0];
+  const rawXKey = typeof obj.xKey === 'string' ? obj.xKey : '';
   const xKey =
-    typeof obj.xKey === 'string' && obj.xKey in firstRow
-      ? obj.xKey
+    isSafeKey(rawXKey) && Object.hasOwn(firstRow, rawXKey)
+      ? rawXKey
       : Object.keys(firstRow).find(k => typeof firstRow[k] === 'string') ??
         Object.keys(firstRow)[0];
 
   const rawSeries = Array.isArray(obj.series) ? obj.series : [];
   let series: ChartSeriesSpec[] = rawSeries
+    .slice(0, 12)
     .filter(
       (s): s is {key: string; label?: string} =>
-        Boolean(s) && typeof s === 'object' && typeof (s as {key?: unknown}).key === 'string',
+        Boolean(s) &&
+        typeof s === 'object' &&
+        typeof (s as {key?: unknown}).key === 'string' &&
+        isSafeKey((s as {key: string}).key),
     )
     .map(s => ({
       key: s.key,
-      label: typeof s.label === 'string' && s.label.trim() ? s.label : s.key,
+      label: clampText(s.label, 64) || s.key,
     }));
 
   if (series.length === 0) {
     series = Object.keys(firstRow)
       .filter(k => k !== xKey && typeof firstRow[k] === 'number')
+      .slice(0, 12)
       .map(k => ({key: k, label: k}));
   }
   if (series.length === 0) {
     return null;
   }
 
-  const rawType = typeof obj.chartType === 'string' ? obj.chartType.toLowerCase() : 'bar';
+  const rawType =
+    typeof obj.chartType === 'string' ? obj.chartType.toLowerCase() : 'bar';
   const chartType: ChartKind =
     rawType === 'line' || rawType === 'area' || rawType === 'pie'
       ? rawType
       : 'bar';
 
-  const kpis: ChartKpiSpec[] = Array.isArray(obj.kpis)
-    ? obj.kpis
-        .filter(
-          (k): k is {label: string; value: string | number} =>
-            Boolean(k) &&
-            typeof k === 'object' &&
-            typeof (k as {label?: unknown}).label === 'string' &&
-            (typeof (k as {value?: unknown}).value === 'string' ||
-              typeof (k as {value?: unknown}).value === 'number'),
-        )
-        .slice(0, 4)
-        .map(k => ({label: k.label, value: String(k.value)}))
-    : [];
-
-  const titleStr =
-    typeof obj.title === 'string' && obj.title.trim()
-      ? obj.title.trim()
-      : 'Clinical Data Chart';
-  const subtitleStr =
-    typeof obj.subtitle === 'string' && obj.subtitle.trim()
-      ? obj.subtitle.trim()
-      : undefined;
+  const kpis = normalizeKpiList(obj.kpis);
+  const titleStr = clampText(obj.title, 120) || 'Clinical Data Chart';
+  const subtitleStr = clampText(obj.subtitle, 180) || undefined;
 
   const hintHaystack = [
     titleStr,
@@ -224,15 +270,17 @@ function normalizeChartSpec(raw: unknown): ChartSpec | null {
               ? 'percent'
               : 'number';
 
-  const currencySymbol =
-    typeof obj.currencySymbol === 'string' && obj.currencySymbol.trim()
-      ? obj.currencySymbol.trim()
-      : '₱';
+  const currencySymbol = clampText(obj.currencySymbol, 6) || '₱';
+
+  const rawSpan = typeof obj.span === 'string' ? obj.span.toLowerCase() : '';
+  const span: 'full' | 'half' | undefined =
+    rawSpan === 'full' || rawSpan === 'half' ? rawSpan : undefined;
 
   return {
     title: titleStr,
     subtitle: subtitleStr,
     chartType,
+    span,
     xKey,
     series,
     kpis: kpis.length > 0 ? kpis : undefined,
@@ -242,13 +290,140 @@ function normalizeChartSpec(raw: unknown): ChartSpec | null {
   };
 }
 
+function normalizeKpiList(rawKpis: unknown): ChartKpiSpec[] {
+  if (!Array.isArray(rawKpis)) {
+    return [];
+  }
+  return rawKpis
+    .filter(
+      (k): k is {label: string; value: string | number} =>
+        Boolean(k) &&
+        typeof k === 'object' &&
+        typeof (k as {label?: unknown}).label === 'string' &&
+        (typeof (k as {value?: unknown}).value === 'string' ||
+          typeof (k as {value?: unknown}).value === 'number'),
+    )
+    .slice(0, 4)
+    .map(k => ({
+      label: clampText(k.label, 80),
+      value: String(k.value).trim().slice(0, 80),
+    }))
+    .filter(k => k.label.length > 0 && k.value.length > 0);
+}
+
+function normalizeChartArray(rawCharts: unknown): ChartSpec[] {
+  if (!Array.isArray(rawCharts)) {
+    return [];
+  }
+  const normalized: ChartSpec[] = [];
+  for (const item of rawCharts.slice(0, 6)) {
+    const spec = normalizeChartSpec(item);
+    if (spec) {
+      normalized.push(spec);
+    }
+  }
+  if (normalized.length === 1) {
+    normalized[0] = {...normalized[0], span: 'full'};
+  } else if (
+    normalized.length === 3 &&
+    normalized.every(c => c.span !== 'full')
+  ) {
+    normalized[0] = {...normalized[0], span: 'full'};
+  }
+  return normalized;
+}
+
+export function normalizeDashboardSpec(raw: unknown): DashboardSpec | null {
+  if (!raw || typeof raw !== 'object') {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+  const charts = normalizeChartArray(obj.charts);
+  if (charts.length === 0) {
+    return null;
+  }
+
+  const title = clampText(obj.title, 120) || 'Executive Dashboard';
+  const subtitle = clampText(obj.subtitle, 180) || undefined;
+  const badge = clampText(obj.badge, 64) || undefined;
+  const kpis = normalizeKpiList(obj.kpis);
+
+  const slicers: DashboardSlicerSpec[] = [];
+  if (Array.isArray(obj.slicers)) {
+    for (const rawSlicer of obj.slicers.slice(0, 3)) {
+      if (!rawSlicer || typeof rawSlicer !== 'object') continue;
+      const sObj = rawSlicer as Record<string, unknown>;
+      const group = clampText(sObj.group, 40);
+      if (!isSafeKey(group)) continue;
+      const label = clampText(sObj.label, 48) || group;
+      const rawOpts = Array.isArray(sObj.options) ? sObj.options : [];
+      const options: DashboardSlicerOption[] = rawOpts
+        .filter(
+          (opt): opt is {id: string; label: string} =>
+            Boolean(opt) &&
+            typeof opt === 'object' &&
+            typeof (opt as {id?: unknown}).id === 'string' &&
+            typeof (opt as {label?: unknown}).label === 'string',
+        )
+        .slice(0, 8)
+        .map(opt => ({
+          id: clampText(opt.id, 64),
+          label: clampText(opt.label, 48),
+        }))
+        .filter(opt => isSafeKey(opt.id) && opt.label.length > 0);
+      if (options.length >= 2) {
+        slicers.push({group, label, options});
+      }
+    }
+  }
+
+  const slices: Record<string, DashboardSliceSpec> = {};
+  if (obj.slices && typeof obj.slices === 'object' && !Array.isArray(obj.slices)) {
+    for (const [sliceKey, rawSlice] of Object.entries(
+      obj.slices as Record<string, unknown>,
+    ).slice(0, 24)) {
+      if (
+        !sliceKey ||
+        sliceKey.length > 96 ||
+        DANGEROUS_OBJECT_KEYS.has(sliceKey) ||
+        !rawSlice ||
+        typeof rawSlice !== 'object'
+      ) {
+        continue;
+      }
+      const slObj = rawSlice as Record<string, unknown>;
+      const sliceCharts = normalizeChartArray(slObj.charts);
+      if (sliceCharts.length === 0) continue;
+      slices[sliceKey] = {
+        subtitle: clampText(slObj.subtitle, 180) || undefined,
+        kpis: normalizeKpiList(slObj.kpis),
+        charts: sliceCharts,
+      };
+    }
+  }
+
+  return {
+    title,
+    subtitle,
+    badge,
+    kpis,
+    charts,
+    slicers:
+      slicers.length > 0 && Object.keys(slices).length > 0
+        ? slicers
+        : undefined,
+    slices: Object.keys(slices).length > 0 ? slices : undefined,
+  };
+}
+
 export function parseAssistantSegments(
   rawText: string,
   isStreaming: boolean,
 ): AssistantContentSegment[] {
   const segments: AssistantContentSegment[] = [];
-  const fencedRegex = /```chart\s*\n([\s\S]*?)```/gi;
+  const fencedRegex = /```(dashboard|chart)[ \t]*\r?\n([\s\S]*?)```/gi;
   let lastIndex = 0;
+  let visualBlockCount = 0;
   let match: RegExpExecArray | null;
 
   while ((match = fencedRegex.exec(rawText)) !== null) {
@@ -256,14 +431,34 @@ export function parseAssistantSegments(
     if (before) {
       segments.push({type: 'markdown', content: before});
     }
-    const jsonBlock = match[1].trim();
+    const fenceKind = match[1].toLowerCase();
+    const jsonBlock = match[2].trim();
+    if (
+      visualBlockCount >= MAX_PARSED_VISUAL_BLOCKS ||
+      jsonBlock.length > MAX_VISUAL_JSON_CHARS
+    ) {
+      segments.push({type: 'markdown', content: match[0]});
+      lastIndex = match.index + match[0].length;
+      continue;
+    }
     try {
       const parsed = JSON.parse(jsonBlock) as unknown;
-      const spec = normalizeChartSpec(parsed);
-      if (spec) {
-        segments.push({type: 'chart', spec});
+      if (fenceKind === 'dashboard') {
+        const dashSpec = normalizeDashboardSpec(parsed);
+        if (dashSpec) {
+          visualBlockCount += 1;
+          segments.push({type: 'dashboard', spec: dashSpec});
+        } else {
+          segments.push({type: 'markdown', content: match[0]});
+        }
       } else {
-        segments.push({type: 'markdown', content: match[0]});
+        const chartSpec = normalizeChartSpec(parsed);
+        if (chartSpec) {
+          visualBlockCount += 1;
+          segments.push({type: 'chart', spec: chartSpec});
+        } else {
+          segments.push({type: 'markdown', content: match[0]});
+        }
       }
     } catch {
       segments.push({type: 'markdown', content: match[0]});
@@ -272,13 +467,18 @@ export function parseAssistantSegments(
   }
 
   const tail = rawText.slice(lastIndex);
-  const partialChartIdx = tail.search(/```chart(?:\s|$)/i);
-  if (partialChartIdx !== -1 && isStreaming) {
-    const beforePartial = tail.slice(0, partialChartIdx).trim();
+  const partialMatch = /```(dashboard|chart)(?:[ \t\r\n]|$)/i.exec(tail);
+  if (partialMatch && isStreaming) {
+    const beforePartial = tail.slice(0, partialMatch.index).trim();
     if (beforePartial) {
       segments.push({type: 'markdown', content: beforePartial});
     }
-    segments.push({type: 'chart-loading'});
+    segments.push({
+      type:
+        partialMatch[1].toLowerCase() === 'dashboard'
+          ? 'dashboard-loading'
+          : 'chart-loading',
+    });
     return segments;
   }
 
@@ -292,10 +492,23 @@ export function parseAssistantSegments(
 
 export interface ChatChartCardProps {
   spec: ChartSpec;
+  compact?: boolean;
+  showKpis?: boolean;
+  headingLevel?: 2 | 3;
 }
 
-export function ChatChartCard({spec}: ChatChartCardProps) {
+export function ChatChartCard({
+  spec,
+  compact = false,
+  showKpis = true,
+  headingLevel = 2,
+}: ChatChartCardProps) {
   const [activeType, setActiveType] = useState<ChartKind>(spec.chartType);
+
+  useEffect(() => {
+    setActiveType(spec.chartType);
+  }, [spec.chartType]);
+
   const primarySeries = spec.series[0];
   const valueFormat = spec.valueFormat ?? 'number';
   const currencySymbol = spec.currencySymbol ?? '₱';
@@ -315,7 +528,7 @@ export function ChatChartCard({spec}: ChatChartCardProps) {
 
   const tooltipContentStyle = {
     backgroundColor: 'var(--color-background-popover)',
-    border: '1px solid var(--color-border)',
+    border: 'var(--border-width) solid var(--color-border)',
     borderRadius: 'var(--radius-inner)',
     color: 'var(--color-text-primary)',
     fontSize: 'var(--text-supporting-size)',
@@ -332,7 +545,7 @@ export function ChatChartCard({spec}: ChatChartCardProps) {
           width="100%">
           <StackItem size="fill">
             <VStack gap={0.5}>
-              <Heading level={3}>{spec.title}</Heading>
+              <Heading level={headingLevel}>{spec.title}</Heading>
               {spec.subtitle ? (
                 <Text type="supporting" color="secondary">
                   {spec.subtitle}
@@ -342,7 +555,7 @@ export function ChatChartCard({spec}: ChatChartCardProps) {
           </StackItem>
 
           <ToggleButtonGroup
-            label="Chart visualization type"
+            label={`Chart visualization type for ${spec.title}`}
             type="single"
             size="sm"
             value={activeType}
@@ -371,10 +584,10 @@ export function ChatChartCard({spec}: ChatChartCardProps) {
           </ToggleButtonGroup>
         </HStack>
 
-        {spec.kpis && spec.kpis.length > 0 ? (
+        {showKpis && spec.kpis && spec.kpis.length > 0 ? (
           <HStack gap={4} wrap="wrap" width="100%">
-            {spec.kpis.map(kpi => (
-              <StackItem key={kpi.label} size="fill">
+            {spec.kpis.map((kpi, idx) => (
+              <StackItem key={`${kpi.label}-${idx}`} size="fill">
                 <VStack gap={0.5}>
                   <Text type="supporting" color="secondary">
                     {kpi.label}
@@ -390,7 +603,11 @@ export function ChatChartCard({spec}: ChatChartCardProps) {
 
         <Divider />
 
-        <Stack width="100%" height={280}>
+        <Stack
+          width="100%"
+          height={compact ? 220 : 280}
+          role="img"
+          aria-label={`${spec.title} (${activeType} chart with ${spec.data.length} data points)`}>
           <ResponsiveContainer width="100%" height="100%">
             {activeType === 'bar' ? (
               <BarChart
@@ -421,7 +638,7 @@ export function ChatChartCard({spec}: ChatChartCardProps) {
                 {spec.series.length > 1 ? <Legend /> : null}
                 {spec.series.map((seriesItem, idx) => (
                   <Bar
-                    key={seriesItem.key}
+                    key={`${seriesItem.key}-${idx}`}
                     dataKey={seriesItem.key}
                     name={seriesItem.label}
                     fill={DATA_SERIES_COLORS[idx % DATA_SERIES_COLORS.length]}
@@ -458,7 +675,7 @@ export function ChatChartCard({spec}: ChatChartCardProps) {
                 {spec.series.length > 1 ? <Legend /> : null}
                 {spec.series.map((seriesItem, idx) => (
                   <Line
-                    key={seriesItem.key}
+                    key={`${seriesItem.key}-${idx}`}
                     type="monotone"
                     dataKey={seriesItem.key}
                     name={seriesItem.label}
@@ -498,7 +715,7 @@ export function ChatChartCard({spec}: ChatChartCardProps) {
                 {spec.series.length > 1 ? <Legend /> : null}
                 {spec.series.map((seriesItem, idx) => (
                   <Area
-                    key={seriesItem.key}
+                    key={`${seriesItem.key}-${idx}`}
                     type="monotone"
                     dataKey={seriesItem.key}
                     name={seriesItem.label}
@@ -527,7 +744,7 @@ export function ChatChartCard({spec}: ChatChartCardProps) {
                   paddingAngle={2}>
                   {spec.data.map((entry, idx) => (
                     <Cell
-                      key={`slice-${String(entry[spec.xKey] ?? idx)}`}
+                      key={`slice-${String(entry[spec.xKey] ?? idx)}-${idx}`}
                       fill={DATA_SERIES_COLORS[idx % DATA_SERIES_COLORS.length]}
                     />
                   ))}

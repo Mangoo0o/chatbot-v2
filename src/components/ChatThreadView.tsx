@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import {memo, useMemo, type ReactNode} from 'react';
 import {
   LayoutContent,
   VStack,
@@ -52,6 +52,10 @@ import {
   ChartLoadingCard,
   parseAssistantSegments,
 } from './ChatChartCard';
+import {
+  ChatDashboardCard,
+  DashboardLoadingCard,
+} from './ChatDashboardCard';
 
 function getSuggestionIcon(
   iconName: 'triage' | 'dosing' | 'sheet' | 'protocol' | 'shield',
@@ -81,6 +85,48 @@ const DISLIKE_REASON_OPTIONS: ReadonlyArray<{
   {tag: 'incomplete', label: 'Incomplete'},
   {tag: 'too_verbose', label: 'Too Verbose'},
 ];
+
+const AssistantMessageContent = memo(function AssistantMessageContent({
+  turnKey,
+  text,
+  isTurnStreaming,
+}: {
+  turnKey: string;
+  text: string;
+  isTurnStreaming: boolean;
+}) {
+  const segments = useMemo(
+    () => parseAssistantSegments(text, isTurnStreaming),
+    [text, isTurnStreaming],
+  );
+  return (
+    <VStack gap={3} width="100%">
+      {segments.map((segment, segIdx) =>
+        segment.type === 'dashboard' ? (
+          <ChatDashboardCard
+            key={`${turnKey}-dashboard-${segIdx}`}
+            spec={segment.spec}
+          />
+        ) : segment.type === 'dashboard-loading' ? (
+          <DashboardLoadingCard
+            key={`${turnKey}-dashboard-loading-${segIdx}`}
+          />
+        ) : segment.type === 'chart' ? (
+          <ChatChartCard
+            key={`${turnKey}-chart-${segIdx}`}
+            spec={segment.spec}
+          />
+        ) : segment.type === 'chart-loading' ? (
+          <ChartLoadingCard key={`${turnKey}-chart-loading-${segIdx}`} />
+        ) : (
+          <Markdown key={`${turnKey}-md-${segIdx}`} headingLevelStart={2}>
+            {segment.content}
+          </Markdown>
+        ),
+      )}
+    </VStack>
+  );
+});
 
 export interface ChatThreadViewProps {
   role: UserRole;
@@ -245,30 +291,13 @@ export function ChatThreadView({
                     />
                   }>
                   {turn.sender === 'assistant' ? (
-                    <VStack gap={3} width="100%">
-                      {parseAssistantSegments(
-                        turn.text,
-                        isStreaming && turnIdx === allTurns.length - 1,
-                      ).map(
-                        (segment, segIdx) =>
-                          segment.type === 'chart' ? (
-                            <ChatChartCard
-                              key={`${turn.id}-chart-${segIdx}`}
-                              spec={segment.spec}
-                            />
-                          ) : segment.type === 'chart-loading' ? (
-                            <ChartLoadingCard
-                              key={`${turn.id}-chart-loading-${segIdx}`}
-                            />
-                          ) : (
-                            <Markdown
-                              key={`${turn.id}-md-${segIdx}`}
-                              headingLevelStart={2}>
-                              {segment.content}
-                            </Markdown>
-                          ),
-                      )}
-                    </VStack>
+                    <AssistantMessageContent
+                      turnKey={turn.clientKey ?? turn.id}
+                      text={turn.text}
+                      isTurnStreaming={
+                        isStreaming && turnIdx === allTurns.length - 1
+                      }
+                    />
                   ) : (
                     <Text>{turn.text}</Text>
                   )}

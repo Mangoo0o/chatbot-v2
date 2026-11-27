@@ -1,0 +1,564 @@
+"""Deterministic Python multi-chart executive dashboard builder (RBAC-safe, DB-aware, with client-side slicers)."""
+
+from __future__ import annotations
+
+from collections import Counter
+from collections.abc import Sequence
+import json
+import re
+from typing import Any
+
+from app.dashboard_presets import (
+    PresetResult,
+    assign_grid_spans,
+    build_base_kpis,
+    build_konsulta_preset,
+    build_pharmacy_preset,
+    build_residential_preset,
+    build_social_class_preset,
+    build_subcart_preset,
+    entity_label,
+    fill_generic_charts,
+)
+from app.sheet_analytics import (
+    PreparedWorkbook,
+    TimeFilter,
+    WorkbookSchema,
+    _collect_scope_clients,
+    _filter_rows_by_time,
+    _normalize_sex,
+    extract_query_time_filter,
+    match_institutional_database,
+    parse_year_month,
+    resolve_split_name_columns,
+    sanitize_prompt_label,
+)
+
+# Strictly guards official TRC institutional database names ("PWUDs Dashboard", "Pharmacy Dashboard", "PHU Activities")
+_DASHBOARD_REQUEST_RE = re.compile(
+    r"(?:"
+    r"(?<!pwuds[\s-])(?<!pwud[\s-])(?<!pharmacy[\s-])(?<!phu[\s-])(?<!activities[\s-])\bdashboards?\b"
+    r"|\bmulti[\s-]*(?:chart|graph|panel)s?\b"
+    r"|\b(?:multiple|several)\s+(?:charts?|graphs?|plots?)\b"
+    r"|\bexecutive\s+(?:visual\s+)?overview\s+(?:charts?|graphs?|view)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+# Rejects pure policy/access/definition questions about a dashboard database unless paired with a creation verb
+_KNOWLEDGE_ABOUT_DASHBOARD_RE = re.compile(
+    r"^\s*(?:who\s+(?:has\s+access|encodes?|manages?|maintains?|updates?)|"
+    r"what\s+(?:is|are)\s+(?:a|the)\b|explain\s+the\b|how\s+(?:do|does)\s+the\b)",
+    re.IGNORECASE,
+)
+_DASHBOARD_ACTION_VERB_RE = re.compile(
+    r"\b(?:make|build|create|generate|show|give|turn|visualize|plot|draw|render|display)\b",
+    re.IGNORECASE,
+)
+
+# Triggers Gemini LLM custom-panel generation instead of the standard deterministic preset
+_CUSTOM_DASHBOARD_CUES_RE = re.compile(
+    r"(?:"
+    r"\bcustom\b[^.!?\n]{0,30}\bdashboards?\b"
+    r"|\bwith\s+only\b"
+    r"|\bonly\s+(?:a\s+)?(?:forecast\w*|risk|anomal\w*|correlat\w*)"
+    r"|\b(?:dropout\s+risk|disengagement\s+risk|at[\s-]*risk|survival|kaplan)\b"
+    r"|\b(?:anomal\w*|outliers?|kmg\s+audit)\b"
+    r"|\b(?:correlat\w*|co[\s-]*occur(?:rence)?|cramer'?s?)\b"
+    r"|\b(?:forecast\w*|predict\w*|projections?)\b"
+    r"|\b(?:reconcil\w*|continuum|funnel|caseload\s+equity|gini)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_WHITESPACE_RE = re.compile(r"\s+")
+_INLINE_MENTION_RE = re.compile(r"(?<![\w.])@[a-zA-Z0-9_-]+")
+_NEGATED_SEX_RE = re.compile(
+    r"\b(?:non[\s-]*|not\s+|excluding\s+|without\s+|except\s+)(?:males?|females?|men|women)\b",
+    re.IGNORECASE,
+)
+_SEX_FILTER_RE = re.compile(r"\b(males?|females?|men|women)\b", re.IGNORECASE)
+_MAX_DASHBOARD_JSON_BYTES = 96_000
+
+
+def is_dashboard_request(query: str) -> bool:
+    """Returns True when the user explicitly requests a multi-graph dashboard (guarding TRC DB titles & policy Qs)."""
+    normalized = _WHITESPACE_RE.sub(" ", (query or "").strip())
+    if not normalized:
+        return False
+    if _KNOWLEDGE_ABOUT_DASHBOARD_RE.search(normalized) and not _DASHBOARD_ACTION_VERB_RE.search(
+        normalized
+    ):
+        return False
+    return bool(_DASHBOARD_REQUEST_RE.search(normalized))
+
+
+def is_custom_dashboard_request(query: str) -> bool:
+    """Returns True when a dashboard prompt asks for custom ML/forecast/risk/anomaly/correlation panels."""
+    normalized = _WHITESPACE_RE.sub(" ", (query or "").strip())
+    return bool(is_dashboard_request(normalized) and _CUSTOM_DASHBOARD_CUES_RE.search(normalized))
+
+
+def _extract_single_sex(text: str) -> str | None:
+    """Extracts an unambiguous non-negated sex filter ('Male' | 'Female') from a single prompt string."""
+    stripped = _INLINE_MENTION_RE.sub(" ", text or "")
+    stripped = _NEGATED_SEX_RE.sub(" ", stripped)
+    matches = {
+        "Male" if m.lower() in {"male", "males", "men"} else "Female"
+        for m in _SEX_FILTER_RE.findall(stripped)
+    }
+    return next(iter(matches)) if len(matches) == 1 else None
+
+
+def extract_explicit_sex_filter(
+    query: str,
+    fallback_queries: Sequence[str] = (),
+) -> str | None:
+    """Resolves explicit single-sex filter from current query, falling back newest-first across follow-up turns."""
+    primary = _extract_single_sex(query)
+    if primary is not None:
+        return primary
+    for prev in reversed(fallback_queries):
+        inherited = _extract_single_sex(prev)
+        if inherited is not None:
+            return inherited
+    return None
+
+
+def _format_dashboard_title(wb_title: str) -> str:
+    if wb_title.lower().endswith("dashboard"):
+        return wb_title
+    return f"{wb_title} Dashboard"
+
+
+def _format_kpi_value(val: int | float, value_format: str) -> str:
+    if value_format == "currency":
+        return f"₱{float(val):,.2f}"
+    if value_format == "percent":
+        return f"{float(val):.1f}%"
+    return f"{val:,}"
+
+
+def _build_single_workbook_view(
+    wb: dict[str, Any],
+    rows: list[dict[str, str]],
+    schema: WorkbookSchema,
+    db_number: int | None,
+    scope_label: str,
+) -> dict[str, Any]:
+    """Builds {subtitle, kpis, charts} for one RBAC-filtered workbook row subset."""
+    wb_title = sanitize_prompt_label(wb.get("workbookTitle", "Workbook"), 64) or "Workbook"
+    if not rows:
+        return {
+            "subtitle": f"{wb_title} · {scope_label} (0 active records)",
+            "kpis": [{"label": "Active Records", "value": "0"}],
+            "charts": [],
+        }
+
+    if db_number == 6:
+        preset = build_residential_preset(rows, schema)
+    elif db_number == 2:
+        preset = build_subcart_preset(rows, schema)
+    elif db_number == 4:
+        preset = build_konsulta_preset(rows, schema)
+    elif db_number == 10:
+        preset = build_social_class_preset(rows, schema)
+    elif db_number == 13:
+        preset = build_pharmacy_preset(rows, schema)
+    else:
+        preset = PresetResult(kpis=build_base_kpis(rows, schema, db_number), charts=[])
+
+    final_charts = fill_generic_charts(rows, schema, preset)
+    kpis = list(preset.kpis)
+    if len(kpis) < 4:
+        top_chart = next(
+            (c for c in final_charts if c.get("chartType") in {"bar", "pie"} and c.get("data")),
+            None,
+        )
+        if top_chart is not None:
+            top_pt = top_chart["data"][0]
+            top_lbl = str(top_pt.get("label", ""))[:18]
+            kpi_lbl = f"Top: {top_lbl}"
+            val_raw = top_pt.get("value")
+            if (
+                top_lbl
+                and isinstance(val_raw, (int, float))
+                and all(k["label"] != kpi_lbl for k in kpis)
+            ):
+                kpis.append(
+                    {
+                        "label": kpi_lbl,
+                        "value": _format_kpi_value(
+                            val_raw, str(top_chart.get("valueFormat", "number"))
+                        ),
+                    }
+                )
+    return {
+        "subtitle": f"{wb_title} · {scope_label} ({len(rows):,} active records)",
+        "kpis": kpis[:4],
+        "charts": final_charts,
+    }
+
+
+def _extract_distinct_years(rows: list[dict[str, str]], schema: WorkbookSchema) -> list[str]:
+    primary_date = schema.primary_date
+    if not primary_date:
+        return []
+    years = {
+        yr
+        for r in rows
+        for yr, _mo in (parse_year_month(str(r.get(primary_date, ""))),)
+        if yr
+    }
+    return sorted(years)[-4:]
+
+
+def _build_single_workbook_slicers(
+    wb: dict[str, Any],
+    rows: list[dict[str, str]],
+    schema: WorkbookSchema,
+    db_number: int | None,
+    scope_label: str,
+    *,
+    explicit_sex: str | None,
+    time_filter: TimeFilter,
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Pre-computes client-side Sex, Year, and Combined Sex|Year slices (<= 14 total slices)."""
+    slicers: list[dict[str, Any]] = []
+    slices: dict[str, dict[str, Any]] = {}
+    sex_col = schema.sex_col
+    sex_values: list[str] = []
+
+    if sex_col and not explicit_sex and rows:
+        sex_counts = Counter(_normalize_sex(str(r.get(sex_col, ""))) for r in rows)
+        sex_values = [s for s in ("Male", "Female") if sex_counts.get(s, 0) > 0]
+        if len(sex_values) >= 2:
+            slicers.append(
+                {
+                    "group": "sex",
+                    "label": "Sex",
+                    "options": [
+                        {"id": "all", "label": "All"},
+                        *[{"id": s, "label": s} for s in sex_values],
+                    ],
+                }
+            )
+            for s_val in sex_values:
+                sub_rows = [
+                    r for r in rows if _normalize_sex(str(r.get(sex_col, ""))) == s_val
+                ]
+                slices[f"sex={s_val}"] = _build_single_workbook_view(
+                    wb, sub_rows, schema, db_number, f"{scope_label} · {s_val}"
+                )
+
+    year_values: list[str] = []
+    if not time_filter.year and rows:
+        year_values = _extract_distinct_years(rows, schema)
+        if len(year_values) >= 2:
+            slicers.append(
+                {
+                    "group": "year",
+                    "label": "Year",
+                    "options": [
+                        {"id": "all", "label": "All Years"},
+                        *[{"id": yr, "label": yr} for yr in year_values],
+                    ],
+                }
+            )
+            for yr in year_values:
+                yr_rows, _ = _filter_rows_by_time(rows, schema.date_cols, TimeFilter(year=yr))
+                if yr_rows:
+                    slices[f"year={yr}"] = _build_single_workbook_view(
+                        wb, yr_rows, schema, db_number, f"Year {yr}"
+                    )
+
+    if sex_col and sex_values and year_values and len(year_values) <= 4:
+        for s_val in sex_values:
+            for yr in year_values:
+                comb_rows, _ = _filter_rows_by_time(rows, schema.date_cols, TimeFilter(year=yr))
+                comb_rows = [
+                    r for r in comb_rows if _normalize_sex(str(r.get(sex_col, ""))) == s_val
+                ]
+                if comb_rows:
+                    slices[f"sex={s_val}|year={yr}"] = _build_single_workbook_view(
+                        wb, comb_rows, schema, db_number, f"{s_val} · Year {yr}"
+                    )
+    return slicers, slices
+
+
+def _build_single_workbook_dashboard_payload(
+    wb: dict[str, Any],
+    prep: PreparedWorkbook,
+    query: str,
+    time_filter: TimeFilter,
+    fallback_queries: Sequence[str],
+) -> tuple[dict[str, Any], str]:
+    """Builds a full single-workbook dashboard JSON payload with client-side Sex & Year slicers."""
+    schema = prep.schema
+    rows = list(prep.active_rows)
+    wb_title = sanitize_prompt_label(wb.get("workbookTitle", "Workbook"), 64) or "Workbook"
+    db_spec = match_institutional_database(
+        workbook_title=wb_title,
+        mention_key=str(wb.get("mentionKey", "")),
+        headers=schema.headers,
+        tab_names=wb.get("tabNames") or (),
+    )
+    db_number = db_spec.db_number if db_spec is not None else None
+
+    scope_parts: list[str] = []
+    if time_filter.is_active:
+        if schema.date_cols:
+            rows, tf_label = _filter_rows_by_time(rows, schema.date_cols, time_filter)
+            scope_parts.append(tf_label)
+        else:
+            scope_parts.append("All Active Records (no date column)")
+    else:
+        scope_parts.append("All Active Records")
+
+    explicit_sex = extract_explicit_sex_filter(query, fallback_queries)
+    sex_col = schema.sex_col
+    if explicit_sex:
+        if sex_col:
+            rows = [r for r in rows if _normalize_sex(str(r.get(sex_col, ""))) == explicit_sex]
+            scope_parts.append(explicit_sex)
+        else:
+            scope_parts.append("no sex column")
+
+    scope_label = " · ".join(scope_parts)
+    base_view = _build_single_workbook_view(wb, rows, schema, db_number, scope_label)
+    slicers, slices = _build_single_workbook_slicers(
+        wb,
+        rows,
+        schema,
+        db_number,
+        scope_label,
+        explicit_sex=explicit_sex,
+        time_filter=time_filter,
+    )
+
+    badge = (
+        f"DB #{db_spec.db_number} · {db_spec.canonical_name}"
+        if db_spec is not None
+        else f"@{sanitize_prompt_label(wb.get('mentionKey', 'Sheet'), 36)}"
+    )
+    payload: dict[str, Any] = {
+        "title": _format_dashboard_title(wb_title),
+        "subtitle": base_view["subtitle"],
+        "badge": badge,
+        "kpis": base_view["kpis"],
+        "charts": base_view["charts"],
+    }
+    if slicers and slices:
+        payload["slicers"] = slicers
+        payload["slices"] = slices
+
+    chart_count = len(base_view["charts"])
+    noun = entity_label(db_number, plural=(len(rows) != 1)).lower()
+    takeaway = (
+        f"The {_format_dashboard_title(wb_title)} summarizes {len(rows):,} active {noun} across "
+        f"{chart_count} interactive chart{'s' if chart_count != 1 else ''} ({scope_label})."
+    )
+    return payload, takeaway
+
+
+def _build_multi_workbook_dashboard_payload(
+    workbooks: Sequence[dict[str, Any]],
+    prepared: Sequence[PreparedWorkbook],
+    query: str,
+    time_filter: TimeFilter,
+    fallback_queries: Sequence[str],
+) -> tuple[dict[str, Any], str]:
+    """Builds a Cross-Workbook Executive Dashboard with a per-database drill-down slicer."""
+    explicit_sex = extract_explicit_sex_filter(query, fallback_queries)
+    scope_desc = time_filter.format_label() if time_filter.is_active else "All Active Records"
+    if explicit_sex:
+        scope_desc = f"{scope_desc} · {explicit_sex}"
+
+    wb_row_points: list[dict[str, Any]] = []
+    wb_uniq_points: list[dict[str, Any]] = []
+    combined_sex: Counter[str] = Counter()
+    combined_ym: Counter[str] = Counter()
+    total_rows = 0
+    total_uniq = 0
+
+    slicer_options: list[dict[str, str]] = [{"id": "all", "label": "All Sheets"}]
+    slices: dict[str, dict[str, Any]] = {}
+
+    for wb, prep in zip(workbooks, prepared):
+        schema = prep.schema
+        rows = list(prep.active_rows)
+        if time_filter.is_active and schema.date_cols:
+            rows, _ = _filter_rows_by_time(rows, schema.date_cols, time_filter)
+        sex_col = schema.sex_col
+        if explicit_sex and sex_col:
+            rows = [r for r in rows if _normalize_sex(str(r.get(sex_col, ""))) == explicit_sex]
+
+        title = sanitize_prompt_label(wb.get("workbookTitle", "Sheet"), 32) or "Sheet"
+        m_key = sanitize_prompt_label(wb.get("mentionKey", title), 32) or title
+        cnt = len(rows)
+        total_rows += cnt
+        wb_row_points.append({"label": title[:24], "value": cnt})
+
+        has_names = bool(
+            schema.primary_name or resolve_split_name_columns(schema.headers) is not None
+        )
+        uniq = (
+            len(_collect_scope_clients(rows, schema.primary_name, schema.headers))
+            if (has_names and rows)
+            else cnt
+        )
+        total_uniq += uniq
+        wb_uniq_points.append({"label": title[:24], "value": uniq})
+
+        if sex_col:
+            for r in rows:
+                s = _normalize_sex(str(r.get(sex_col, "")))
+                if s in {"Male", "Female"}:
+                    combined_sex[s] += 1
+        primary_date = schema.primary_date
+        if primary_date:
+            for r in rows:
+                yr, mo = parse_year_month(str(r.get(primary_date, "")))
+                if yr and mo:
+                    combined_ym[f"{yr}-{mo:02d}"] += 1
+
+        if len(slicer_options) <= 6 and rows:
+            db_spec = match_institutional_database(
+                workbook_title=title,
+                mention_key=m_key,
+                headers=schema.headers,
+                tab_names=wb.get("tabNames") or (),
+            )
+            slicer_options.append({"id": m_key, "label": title[:22]})
+            slices[f"sheet={m_key}"] = _build_single_workbook_view(
+                wb, rows, schema, db_spec.db_number if db_spec else None, scope_desc
+            )
+
+    if total_rows == 0:
+        return (
+            {
+                "title": "DOH-TRCLU Executive Dashboard",
+                "subtitle": f"{len(workbooks)} Connected Sheets · {scope_desc} (0 active rows)",
+                "badge": "Multi-Sheet Overview",
+                "kpis": [{"label": "Total Active Rows", "value": "0"}],
+                "charts": [],
+            },
+            f"No active rows matched {scope_desc} across the connected sheets.",
+        )
+
+    wb_row_points.sort(key=lambda item: (-int(item["value"]), str(item["label"])))
+    wb_uniq_points.sort(key=lambda item: (-int(item["value"]), str(item["label"])))
+    largest_lbl = wb_row_points[0]["label"] if wb_row_points else "—"
+
+    charts: list[dict[str, Any]] = [
+        {
+            "title": "Active Records by Database",
+            "subtitle": f"{len(workbooks)} permitted sheet(s)",
+            "chartType": "bar",
+            "valueFormat": "number",
+            "xKey": "label",
+            "series": [{"key": "value", "label": "Records"}],
+            "data": wb_row_points[:10],
+        },
+        {
+            "title": "Unique Patients / Clients by Sheet",
+            "subtitle": "Deduplicated per database",
+            "chartType": "bar",
+            "valueFormat": "number",
+            "xKey": "label",
+            "series": [{"key": "value", "label": "Unique"}],
+            "data": wb_uniq_points[:10],
+        },
+    ]
+    if len(combined_sex) >= 2:
+        charts.append(
+            {
+                "title": "Combined Sex Distribution",
+                "subtitle": "Across sheets with sex column",
+                "chartType": "pie",
+                "valueFormat": "number",
+                "xKey": "label",
+                "series": [{"key": "value", "label": "Count"}],
+                "data": [{"label": k, "value": v} for k, v in combined_sex.most_common()],
+            }
+        )
+    if len(combined_ym) >= 2:
+        ym_sorted = sorted(combined_ym.items())[-12:]
+        charts.append(
+            {
+                "title": "Combined Monthly Census Trend",
+                "subtitle": f"{len(ym_sorted)} active months",
+                "chartType": "area",
+                "valueFormat": "number",
+                "xKey": "label",
+                "series": [{"key": "value", "label": "Records"}],
+                "data": [{"label": k, "value": v} for k, v in ym_sorted],
+            }
+        )
+
+    payload: dict[str, Any] = {
+        "title": "DOH-TRCLU Executive Dashboard",
+        "subtitle": f"{len(workbooks)} Connected Sheets · {scope_desc} ({total_rows:,} total active rows)",
+        "badge": "Multi-Sheet Overview",
+        "kpis": [
+            {"label": "Connected Sheets", "value": f"{len(workbooks):,}"},
+            {"label": "Total Active Rows", "value": f"{total_rows:,}"},
+            {"label": "Total Unique Entries", "value": f"{total_uniq:,}"},
+            {"label": "Largest Database", "value": str(largest_lbl)[:20]},
+        ],
+        "charts": assign_grid_spans(charts),
+    }
+    if len(slicer_options) >= 3 and slices:
+        payload["slicers"] = [
+            {"group": "sheet", "label": "Database", "options": slicer_options}
+        ]
+        payload["slices"] = slices
+
+    takeaway = (
+        f"The DOH-TRCLU executive dashboard consolidates {total_rows:,} active rows across "
+        f"{len(workbooks)} connected sheets ({scope_desc}), led by {largest_lbl}."
+    )
+    return payload, takeaway
+
+
+def _serialize_dashboard_json(payload: dict[str, Any]) -> str:
+    """Serializes dashboard payload safely (no NaN/Infinity, fence-escaped, bounded size)."""
+    encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    if len(encoded.encode("utf-8")) > _MAX_DASHBOARD_JSON_BYTES and "slices" in payload:
+        slim = {k: v for k, v in payload.items() if k not in {"slicers", "slices"}}
+        encoded = json.dumps(slim, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    return encoded.replace("```", "` ` `")
+
+
+def build_deterministic_dashboard_response(
+    workbooks: Sequence[dict[str, Any]],
+    prepared: Sequence[PreparedWorkbook],
+    *,
+    query: str,
+    fallback_queries: Sequence[str] = (),
+) -> str:
+    """Synthesizes an RBAC-safe fenced ```dashboard JSON block + 1-sentence takeaway from pre-filtered workbooks."""
+    if not workbooks or not prepared:
+        return (
+            "No accessible Google Sheets are connected for your current role to build a dashboard."
+        )
+    time_filter = extract_query_time_filter(query, fallback_queries=fallback_queries)
+    if len(workbooks) == 1:
+        payload, takeaway = _build_single_workbook_dashboard_payload(
+            workbooks[0], prepared[0], query, time_filter, fallback_queries
+        )
+    else:
+        payload, takeaway = _build_multi_workbook_dashboard_payload(
+            workbooks, prepared, query, time_filter, fallback_queries
+        )
+
+    if not payload.get("charts"):
+        wb_title = sanitize_prompt_label(workbooks[0].get("workbookTitle", "Workbook"), 64) or "Workbook"
+        scope_hint = f" ({time_filter.format_label()})" if time_filter.is_active else ""
+        return (
+            f"No active data rows matched the requested filters{scope_hint} to build a dashboard"
+            + (f" for **{wb_title}**." if len(workbooks) == 1 else ".")
+        )
+
+    dashboard_json = _serialize_dashboard_json(payload)
+    return f"```dashboard\n{dashboard_json}\n```\n{takeaway}"

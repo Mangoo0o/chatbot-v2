@@ -16,6 +16,7 @@ from google import genai
 from google.genai import types
 
 from app.config import settings
+from app.dashboard_builder import build_deterministic_dashboard_response
 from app.fast_responder import (
     CachedAnswerEntry,
     ResponseCacheKey,
@@ -34,6 +35,7 @@ from app.sheet_analytics import (
     is_non_empty_entry,
     is_summary_total_row,
     is_unencoded_template_row,
+    prepare_workbooks,
 )
 from app.sheets_service import sheet_service
 
@@ -367,6 +369,43 @@ def _build_local_sheet_answer(
             "Open **Connect Google Sheets** to paste a shared Google Sheet link (`https://docs.google.com/spreadsheets/d/...`)."
         )
 
+    if sheet_service.is_dashboard_request(prompt or ""):
+        all_safe_wbs, all_prepared, all_indexes = sheet_service._get_role_bundle(role=role)
+        if not all_safe_wbs:
+            return (
+                "No accessible Google Sheets are connected for your current role. "
+                "Open **Connect Google Sheets** to paste a shared Google Sheet link (`https://docs.google.com/spreadsheets/d/...`)."
+            )
+        (
+            scoped_wbs,
+            scoped_prepared,
+            _scoped_indexes,
+            _req_targets,
+            dash_followup,
+            _pure_kb,
+            _sheet_rel,
+            switched_wb,
+        ) = sheet_service._resolve_turn_scope(
+            safe_workbooks=all_safe_wbs,
+            query=prompt or "",
+            context_tabs=context_tabs,
+            prior_user_turns=prior_user_turns,
+            prior_assistant_snippet=assistant_snippet,
+            prior_workbook_scopes=prior_workbook_scopes,
+            prepared_workbooks=all_prepared,
+            search_indexes=all_indexes,
+        )
+        allow_hist = bool(
+            dash_followup
+            and (not switched_wb or sheet_service.has_same_period_cue(prompt or ""))
+        )
+        return build_deterministic_dashboard_response(
+            scoped_wbs,
+            scoped_prepared,
+            query=prompt or "",
+            fallback_queries=tuple(prior_user_turns[-4:]) if allow_hist else (),
+        )
+
     if sheet_service.is_chart_request(prompt or ""):
         return _build_local_chart_answer(workbooks, prompt or "", history_text)
 
@@ -637,7 +676,9 @@ def _resolve_max_output_tokens(
     effective_model: str = "",
     effective_thinking: str = "",
 ) -> int:
-    """Caps concise Flash-Lite turns at 512 tokens while giving reasoning/medium/high/expanded turns 2048 tokens."""
+    """Caps concise Flash-Lite turns at 512 tokens; gives reasoning/charts 2048 and multi-chart dashboards 3072."""
+    if sheet_service.is_dashboard_request(ctx.prompt):
+        return 3072
     norm_thinking = (effective_thinking or "").strip().lower()
     if (
         ctx.verify_mode
@@ -1054,7 +1095,7 @@ def _finalize_sse_done_event(
         "[DETERMINISTIC PYTHON FULL-SHEET ANALYTICS" in system_instruction
         or "[QUERY-FILTERED PYTHON ANALYTICS" in system_instruction
     )
-    if fast_path_source == "python_exact_count":
+    if fast_path_source in {"python_exact_count", "python_dashboard"}:
         done_payload["numeric_grounding"] = NumericVerificationResult(
             verified=True,
             total_claims=1,
@@ -1119,6 +1160,7 @@ def generate_chat_sse_stream(
             role=resolved.role,
             context_tabs=resolved.context_tabs,
             recent_history=resolved.recent_history,
+            prior_workbook_scopes=resolved.prior_workbook_scopes,
             verify_mode=resolved.verify_mode,
             implicit_feedback_flagged=resolved.implicit_feedback_flagged,
         )
@@ -1246,7 +1288,7 @@ def generate_chat_sse_stream(
                 )
                 fallback_text = (
                     local_ans
-                    if is_chart and "```chart" in local_ans
+                    if is_chart and ("```chart" in local_ans or "```dashboard" in local_ans)
                     else (_sanitized_api_notice(exc) + local_ans)
                 )
                 accumulated_text.append(fallback_text)

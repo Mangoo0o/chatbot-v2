@@ -11,6 +11,7 @@ import threading
 import time
 from typing import Any
 
+from app.dashboard_builder import build_deterministic_dashboard_response
 from app.knowledge_service import knowledge_service
 from app.sheet_analytics import (
     PreparedWorkbook,
@@ -397,6 +398,74 @@ def _try_exact_single_workbook_count(
     )
 
 
+def _try_deterministic_dashboard_answer(
+    *,
+    svc: SheetService,
+    role: str,
+    prompt: str,
+    context_tabs: Sequence[str],
+    recent_history: tuple[tuple[str, str], ...],
+    prior_workbook_scopes: Sequence[str],
+) -> DirectFastAnswer | None:
+    """Synthesizes a 0-token multi-chart ```dashboard JSON response for standard dashboard requests."""
+    if not svc.is_dashboard_request(prompt) or svc.is_custom_dashboard_request(prompt):
+        return None
+    all_safe_wbs, all_prepared, all_indexes = svc._get_role_bundle(role=role)
+    if not all_safe_wbs:
+        return None
+
+    prior_user_turns = [
+        text for sender, text in recent_history if sender == "user" and text.strip()
+    ]
+    prior_assistant_snippet = svc.extract_prior_assistant_snippet(recent_history)
+    (
+        scoped_wbs,
+        scoped_prepared,
+        _scoped_indexes,
+        _requested_targets,
+        is_followup,
+        is_pure_knowledge,
+        _sheet_related,
+        switched_workbook,
+    ) = svc._resolve_turn_scope(
+        safe_workbooks=all_safe_wbs,
+        query=prompt,
+        context_tabs=context_tabs,
+        prior_user_turns=prior_user_turns,
+        prior_assistant_snippet=prior_assistant_snippet,
+        prior_workbook_scopes=prior_workbook_scopes,
+        prepared_workbooks=all_prepared,
+        search_indexes=all_indexes,
+    )
+    if is_pure_knowledge or not scoped_wbs or not scoped_prepared:
+        return None
+
+    allow_history = bool(
+        is_followup and (not switched_workbook or svc.has_same_period_cue(prompt))
+    )
+    effective_time_turns: tuple[str, ...] = (
+        tuple(prior_user_turns[-4:]) if allow_history else ()
+    )
+    dashboard_text = build_deterministic_dashboard_response(
+        scoped_wbs,
+        scoped_prepared,
+        query=prompt,
+        fallback_queries=effective_time_turns,
+    )
+    active_keys = tuple(
+        sorted(
+            str(wb.get("mentionKey", "")).lower()
+            for wb in scoped_wbs
+            if wb.get("mentionKey")
+        )
+    )
+    return DirectFastAnswer(
+        text=dashboard_text,
+        source="python_dashboard",
+        active_workbook_keys=active_keys,
+    )
+
+
 def try_direct_fast_answer(
     *,
     svc: SheetService,
@@ -404,16 +473,28 @@ def try_direct_fast_answer(
     role: str,
     context_tabs: Sequence[str] = (),
     recent_history: tuple[tuple[str, str], ...] = (),
+    prior_workbook_scopes: Sequence[str] = (),
     verify_mode: bool = False,
     implicit_feedback_flagged: bool = False,
 ) -> DirectFastAnswer | None:
     """Attempts a conservative, 100%-exact, RBAC-safe Python answer (0 Gemini tokens); returns None to fall through."""
     cleaned = (prompt or "").strip()
+    if not cleaned or verify_mode or implicit_feedback_flagged:
+        return None
+
+    # 0. Standard multi-chart dashboard synthesis (supports Turn 1 + multi-turn filter follow-ups; custom ML dashboards fall through to Gemini)
+    if svc.is_dashboard_request(cleaned):
+        return _try_deterministic_dashboard_answer(
+            svc=svc,
+            role=role,
+            prompt=cleaned,
+            context_tabs=context_tabs,
+            recent_history=recent_history,
+            prior_workbook_scopes=prior_workbook_scopes,
+        )
+
     if (
-        not cleaned
-        or verify_mode
-        or implicit_feedback_flagged
-        or recent_history
+        recent_history
         or svc.wants_expanded_format(cleaned)
         or svc.is_chart_request(cleaned)
     ):

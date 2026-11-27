@@ -22,6 +22,10 @@ from urllib.parse import quote
 import httpx
 
 from app.config import settings
+from app.dashboard_builder import (
+    is_custom_dashboard_request as _is_custom_dashboard_request,
+    is_dashboard_request as _is_dashboard_request,
+)
 from app.hamaka_knowledge import (
     HAMAKA_IDENTITY_LINE,
     build_hamaka_knowledge_context,
@@ -163,8 +167,7 @@ _SHEET_INTENT_RE = re.compile(
 
 _CHART_INTENT_RE = re.compile(
     r"(?:"
-    r"(?<!pwuds[\s-])(?<!pwud[\s-])(?<!pharmacy[\s-])\bdashboard\b"
-    r"|\b(?:"
+    r"\b(?:"
     + "|".join(
         re.escape(kw)
         for kw in (
@@ -1570,10 +1573,20 @@ class SheetService:
         return [(idx + 1, row) for _score, _pk, idx, row in scored[:max_rows]]
 
     @staticmethod
+    def is_dashboard_request(query: str) -> bool:
+        """Detects when the user asks for a multi-chart dashboard (guarding TRC DB titles)."""
+        return _is_dashboard_request(query)
+
+    @staticmethod
+    def is_custom_dashboard_request(query: str) -> bool:
+        """Detects when a dashboard request asks for custom ML/forecast/risk/anomaly panels."""
+        return _is_custom_dashboard_request(query)
+
+    @staticmethod
     def is_chart_request(query: str) -> bool:
         """Detects when the user asks for a chart, graph, plot, or visual dashboard."""
         normalized = _WHITESPACE_RE.sub(" ", (query or "").strip())
-        return bool(_CHART_INTENT_RE.search(normalized))
+        return bool(_CHART_INTENT_RE.search(normalized) or _is_dashboard_request(normalized))
 
     @classmethod
     def _is_chart_request(cls, query: str) -> bool:
@@ -1585,13 +1598,19 @@ class SheetService:
         """Detects when the user explicitly asks to compare or aggregate across all connected sheets."""
         return bool(_CROSS_SHEET_INTENT_RE.search(query or ""))
 
+    @staticmethod
+    def has_same_period_cue(query: str) -> bool:
+        """Returns True when the user explicitly asks to retain the prior turn's date/period across a switch."""
+        return bool(_SAME_PERIOD_RE.search(query or ""))
+
     @classmethod
     def wants_expanded_format(cls, query: str) -> bool:
-        """Returns True only when the user explicitly requests a list, table, chart, steps, or detailed breakdown."""
+        """Returns True only when the user explicitly requests a list, table, chart, dashboard, steps, or breakdown."""
         normalized = _WHITESPACE_RE.sub(" ", (query or "").strip())
         return bool(
             _EXPANDED_FORMAT_INTENT_RE.search(normalized)
             or _CHART_INTENT_RE.search(normalized)
+            or _is_dashboard_request(normalized)
         )
 
     @classmethod
@@ -1858,7 +1877,7 @@ class SheetService:
 
     @staticmethod
     def _build_chart_protocol_lines() -> list[str]:
-        """Returns the compact mandatory interactive chart JSON protocol block for chart/dashboard queries."""
+        """Returns the compact mandatory interactive chart JSON protocol block for single-chart queries."""
         return [
             "",
             "[INTERACTIVE CHART RENDERING PROTOCOL]:",
@@ -1868,6 +1887,23 @@ class SheetService:
                 "Keys: title, subtitle, chartType ('bar'|'line'|'area'|'pie'), valueFormat ('number'|'currency'), "
                 "xKey ('label'), series ([{\"key\":\"value\",\"label\":\"Count\"}]), kpis (<=4, formatted e.g. \"1,194\" or \"₱17,500.00\"), "
                 "data (<=12 rows of {\"label\":...,\"value\":<plain number>})."
+            ),
+        ]
+
+    @staticmethod
+    def _build_dashboard_protocol_lines() -> list[str]:
+        """Returns the mandatory multi-chart ```dashboard JSON protocol block for custom dashboard queries."""
+        return [
+            "",
+            "[INTERACTIVE MULTI-CHART DASHBOARD PROTOCOL]:",
+            (
+                "Output ONE valid fenced ```dashboard JSON block (no comments/trailing commas) with 2 to 4 complementary "
+                "charts using ONLY exact numbers from the Python analytics above, followed by ONE concise takeaway sentence. "
+                "Top-level keys: title, subtitle, badge, kpis (array of <=4 objects {\"label\":\"...\",\"value\":\"1,194\"|\"₱17,500.00\"|\"84.2%\"}), "
+                "charts (array of 2-4 chart objects, each with title, subtitle, chartType ('bar'|'line'|'area'|'pie'), "
+                "span ('full' for a hero trend when 3 charts else 'half'), valueFormat ('number'|'currency'|'percent'), "
+                "xKey ('label'), series ([{\"key\":\"value\",\"label\":\"Count\"}]), data (<=12 rows of {\"label\":...,\"value\":<plain number>})). "
+                "Do NOT invent any number or metric absent from the verified analytics above."
             ),
         ]
 
@@ -2370,6 +2406,7 @@ class SheetService:
         has_entity_hit = any(
             wb_idx.has_distinctive_entity_hit(q_terms) for wb_idx in search_indexes
         )
+        is_dashboard = self.is_dashboard_request(query)
         is_chart = self.is_chart_request(query)
         intent_fallback = " ".join(
             part for part in (effective_fallback, entity_fallback) if part
@@ -2440,7 +2477,11 @@ class SheetService:
                     prepared=prepared_workbooks,
                 )
             )
-            lines.extend(self._build_chart_protocol_lines())
+            lines.extend(
+                self._build_dashboard_protocol_lines()
+                if is_dashboard
+                else self._build_chart_protocol_lines()
+            )
 
         # Attach HAMAKA/policy reference manuals ONLY when a sheet query explicitly asks a policy/fee/terminology question
         matched_corpus_ids: tuple[str, ...] = ()
