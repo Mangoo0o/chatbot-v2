@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useId, useState } from 'react';
 import {
   ResponsiveContainer,
   BarChart,
@@ -22,10 +22,18 @@ import { VStack, HStack, Stack, StackItem } from '@astryxdesign/core/Layout';
 import { Heading, Text } from '@astryxdesign/core/Text';
 import { Divider } from '@astryxdesign/core/Divider';
 import { StatusDot } from '@astryxdesign/core/StatusDot';
+import { Button } from '@astryxdesign/core/Button';
+import { Icon } from '@astryxdesign/core/Icon';
 import {
   ToggleButton,
   ToggleButtonGroup,
 } from '@astryxdesign/core/ToggleButton';
+import { DocumentArrowDownIcon } from '@heroicons/react/24/outline';
+import { useAnnounce } from '@astryxdesign/core/hooks';
+import {
+  downloadDashboardPdf,
+  safeAttrSelectorValue,
+} from '../utils/dashboardExport';
 
 export type ChartKind = 'bar' | 'line' | 'area' | 'pie';
 
@@ -308,7 +316,7 @@ export function normalizeChartSpec(raw: unknown): ChartSpec | null {
     if (Number.isFinite(rawRefVal)) {
       const refLabel =
         clampText(refObj.label, 48) || `Benchmark: ${rawRefVal}`;
-      referenceLine = {value: rawRefVal, label: refLabel};
+      referenceLine = { value: rawRefVal, label: refLabel };
     }
   }
 
@@ -542,10 +550,35 @@ export function ChatChartCard({
   headingLevel = 2,
 }: ChatChartCardProps) {
   const [activeType, setActiveType] = useState<ChartKind>(spec.chartType);
+  const [isExportingPdf, setIsExportingPdf] = useState<boolean>(false);
+  const singleExportId = useId();
+  const announce = useAnnounce({hasReplace: true});
 
   useEffect(() => {
     setActiveType(spec.chartType);
   }, [spec.chartType]);
+
+  const handleDownloadSinglePdf = async () => {
+    if (isExportingPdf) return;
+    setIsExportingPdf(true);
+    try {
+      const containerEl = document.querySelector(
+        `[data-single-chart-export-id="${safeAttrSelectorValue(singleExportId)}"]`,
+      );
+      await downloadDashboardPdf({
+        title: spec.title,
+        subtitle: spec.subtitle,
+        kpis: spec.kpis ?? [],
+        charts: [{...spec, chartType: activeType, span: 'full'}],
+        containerEl,
+      });
+      announce(`${spec.title} PDF downloaded`, 'polite');
+    } catch {
+      announce(`Unable to generate PDF for ${spec.title}`, 'assertive');
+    } finally {
+      setIsExportingPdf(false);
+    }
+  };
 
   const primarySeries = spec.series[0];
   const valueFormat = spec.valueFormat ?? 'number';
@@ -591,7 +624,10 @@ export function ChatChartCard({
 
   return (
     <Card variant="muted" padding={4} width="100%">
-      <VStack gap={3} width="100%">
+      <VStack
+        gap={3}
+        width="100%"
+        data-single-chart-export-id={showKpis ? singleExportId : undefined}>
         <HStack
           gap={2}
           vAlign="center"
@@ -609,34 +645,48 @@ export function ChatChartCard({
             </VStack>
           </StackItem>
 
-          <ToggleButtonGroup
-            label={`Chart visualization type for ${spec.title}`}
-            type="single"
-            size="sm"
-            value={activeType}
-            onChange={nextVal => {
-              if (
-                nextVal === 'bar' ||
-                nextVal === 'line' ||
-                nextVal === 'area' ||
-                nextVal === 'pie'
-              ) {
-                setActiveType(nextVal);
-              }
-            }}>
-            <ToggleButton value="bar" label="Bar">
-              Bar
-            </ToggleButton>
-            <ToggleButton value="line" label="Line">
-              Line
-            </ToggleButton>
-            <ToggleButton value="area" label="Area">
-              Area
-            </ToggleButton>
-            <ToggleButton value="pie" label="Pie">
-              Pie
-            </ToggleButton>
-          </ToggleButtonGroup>
+          <HStack gap={1.5} vAlign="center" wrap="wrap">
+            {showKpis ? (
+              <Button
+                label={isExportingPdf ? 'Saving PDF…' : 'Download PDF'}
+                variant="ghost"
+                size="sm"
+                isDisabled={isExportingPdf}
+                icon={<Icon icon={DocumentArrowDownIcon} size="sm" />}
+                onClick={() => {
+                  void handleDownloadSinglePdf();
+                }}
+              />
+            ) : null}
+            <ToggleButtonGroup
+              label={`Chart visualization type for ${spec.title}`}
+              type="single"
+              size="sm"
+              value={activeType}
+              onChange={nextVal => {
+                if (
+                  nextVal === 'bar' ||
+                  nextVal === 'line' ||
+                  nextVal === 'area' ||
+                  nextVal === 'pie'
+                ) {
+                  setActiveType(nextVal);
+                }
+              }}>
+              <ToggleButton value="bar" label="Bar">
+                Bar
+              </ToggleButton>
+              <ToggleButton value="line" label="Line">
+                Line
+              </ToggleButton>
+              <ToggleButton value="area" label="Area">
+                Area
+              </ToggleButton>
+              <ToggleButton value="pie" label="Pie">
+                Pie
+              </ToggleButton>
+            </ToggleButtonGroup>
+          </HStack>
         </HStack>
 
         {showKpis && spec.kpis && spec.kpis.length > 0 ? (
@@ -662,13 +712,14 @@ export function ChatChartCard({
           width="100%"
           height={chartHeight}
           role="region"
-          aria-label={chartAriaLabel}>
+          aria-label={chartAriaLabel}
+          data-chart-export-panel="true">
           <ResponsiveContainer width="100%" height="100%">
             {activeType === 'bar' && isVerticalBar ? (
               <BarChart
                 data={spec.data}
                 layout="vertical"
-                margin={{top: 12, right: 24, left: 8, bottom: 8}}>
+                margin={{ top: 12, right: 24, left: 8, bottom: 8 }}>
                 <CartesianGrid
                   strokeDasharray="3 3"
                   stroke="var(--color-border)"
@@ -677,7 +728,7 @@ export function ChatChartCard({
                 <XAxis
                   type="number"
                   tickFormatter={formatAxisTick}
-                  tick={{fill: 'var(--color-text-secondary)', fontSize: 12}}
+                  tick={{ fill: 'var(--color-text-secondary)', fontSize: 12 }}
                   axisLine={false}
                   tickLine={false}
                 />
@@ -687,8 +738,8 @@ export function ChatChartCard({
                   width={136}
                   interval={0}
                   tickFormatter={formatCategoryTick}
-                  tick={{fill: 'var(--color-text-secondary)', fontSize: 11}}
-                  axisLine={{stroke: 'var(--color-border)'}}
+                  tick={{ fill: 'var(--color-text-secondary)', fontSize: 11 }}
+                  axisLine={{ stroke: 'var(--color-border)' }}
                   tickLine={false}
                 />
                 <Tooltip

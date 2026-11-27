@@ -1,4 +1,4 @@
-import {useEffect, useMemo, useState} from 'react';
+import {useEffect, useId, useMemo, useState} from 'react';
 import {useAnnounce} from '@astryxdesign/core/hooks';
 import {Card} from '@astryxdesign/core/Card';
 import {Grid, GridSpan} from '@astryxdesign/core/Grid';
@@ -24,7 +24,7 @@ import {
   ArrowDownTrayIcon,
   ArrowPathIcon,
   ArrowsPointingOutIcon,
-  PrinterIcon,
+  DocumentArrowDownIcon,
 } from '@heroicons/react/24/outline';
 import {
   ChatChartCard,
@@ -34,7 +34,8 @@ import {
 } from './ChatChartCard';
 import {
   downloadDashboardCsv,
-  printDashboardReport,
+  downloadDashboardPdf,
+  safeAttrSelectorValue,
 } from '../utils/dashboardExport';
 
 function getDefaultSlicerOption(slicer: DashboardSlicerSpec): string {
@@ -89,8 +90,12 @@ export interface ChatDashboardCardProps {
 
 export function ChatDashboardCard({spec}: ChatDashboardCardProps) {
   const [isExpanded, setIsExpanded] = useState<boolean>(false);
+  const [isExportingPdf, setIsExportingPdf] = useState<boolean>(false);
   const [selections, setSelections] = useState<Record<string, string>>({});
   const announce = useAnnounce({hasReplace: true});
+  const baseId = useId();
+  const inlineExportId = `${baseId}-inline`;
+  const expandedExportId = `${baseId}-expanded`;
 
   const specSignature = `${spec.title}|${spec.badge ?? ''}|${spec.subtitle ?? ''}|${spec.charts.length}|${(spec.slicers ?? []).map(s => s.group).join(',')}`;
 
@@ -117,8 +122,33 @@ export function ChatDashboardCard({spec}: ChatDashboardCardProps) {
   }, [spec.slicers, selections]);
   const activeSubtitle = activeView.subtitle ?? spec.subtitle;
 
-  const renderDashboardBody = (expanded: boolean) => (
-    <VStack gap={3} width="100%">
+  const handleDownloadPdf = async (exportContainerId: string) => {
+    if (isExportingPdf) return;
+    setIsExportingPdf(true);
+    try {
+      const selector = `[data-dashboard-export-id="${safeAttrSelectorValue(exportContainerId)}"]`;
+      const containerEl = document.querySelector(selector);
+      await downloadDashboardPdf({
+        title: spec.title,
+        subtitle: activeSubtitle,
+        badge: spec.badge,
+        kpis: activeView.kpis,
+        charts: activeView.charts,
+        containerEl,
+      });
+      announce(`${spec.title} PDF downloaded`, 'polite');
+    } catch {
+      announce(`Unable to generate PDF for ${spec.title}`, 'assertive');
+    } finally {
+      setIsExportingPdf(false);
+    }
+  };
+
+  const renderDashboardBody = (expanded: boolean, exportContainerId: string) => (
+    <VStack
+      gap={3}
+      width="100%"
+      data-dashboard-export-id={exportContainerId}>
       {spec.slicers && spec.slicers.length > 0 ? (
         <HStack gap={2} vAlign="center" wrap="wrap" width="100%">
           {spec.slicers.map((slicer, slicerIdx) => {
@@ -279,19 +309,14 @@ export function ChatDashboardCard({spec}: ChatDashboardCardProps) {
                 }
               />
               <Button
-                label="Print"
+                label={isExportingPdf ? 'Saving PDF…' : 'Download PDF'}
                 variant="ghost"
                 size="sm"
-                icon={<Icon icon={PrinterIcon} size="sm" />}
-                onClick={() =>
-                  printDashboardReport(
-                    spec.title,
-                    activeSubtitle,
-                    spec.badge,
-                    activeView.kpis,
-                    activeView.charts,
-                  )
-                }
+                isDisabled={isExportingPdf}
+                icon={<Icon icon={DocumentArrowDownIcon} size="sm" />}
+                onClick={() => {
+                  void handleDownloadPdf(inlineExportId);
+                }}
               />
               <Button
                 label="Expand"
@@ -303,7 +328,7 @@ export function ChatDashboardCard({spec}: ChatDashboardCardProps) {
             </HStack>
           </HStack>
 
-          {renderDashboardBody(false)}
+          {renderDashboardBody(false, inlineExportId)}
         </VStack>
       </Card>
 
@@ -345,22 +370,17 @@ export function ChatDashboardCard({spec}: ChatDashboardCardProps) {
                       }
                     />
                     <Button
-                      label="Print / Save PDF"
+                      label={isExportingPdf ? 'Saving PDF…' : 'Download PDF'}
                       variant="secondary"
                       size="sm"
-                      icon={<Icon icon={PrinterIcon} size="sm" />}
-                      onClick={() =>
-                        printDashboardReport(
-                          spec.title,
-                          activeSubtitle,
-                          spec.badge,
-                          activeView.kpis,
-                          activeView.charts,
-                        )
-                      }
+                      isDisabled={isExportingPdf}
+                      icon={<Icon icon={DocumentArrowDownIcon} size="sm" />}
+                      onClick={() => {
+                        void handleDownloadPdf(expandedExportId);
+                      }}
                     />
                   </HStack>
-                  {renderDashboardBody(true)}
+                  {renderDashboardBody(true, expandedExportId)}
                 </VStack>
               </LayoutContent>
             ) : null
