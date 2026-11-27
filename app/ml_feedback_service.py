@@ -689,10 +689,34 @@ class MLFeedbackService:
             entries = self._entries
 
         top_triggers = [
-            {"feature": k.removeprefix("bi:").replace("_", " "), "weight": round(v, 3)}
+            {
+                "raw_key": k,
+                "feature": k.removeprefix("bi:").replace("_", " "),
+                "weight": round(v, 3),
+            }
             for k, v in sorted(weights_copy.items(), key=lambda kv: -kv[1])
             if v > 0.05 and not k.startswith(("meta:", "lead:"))
-        ][:8]
+        ][:12]
+
+        # Group open negative feedback into actionable recurring pain points by (workbook, reason)
+        clusters: dict[tuple[str, str], list[FeedbackEntrySnapshot]] = {}
+        for item in entries:
+            if item.rating == "down" and item.review_status == "open":
+                c_key = (item.workbook_scope or "", item.reason_tag or "implicit_dissatisfaction")
+                clusters.setdefault(c_key, []).append(item)
+        recurring_issues = [
+            {
+                "key": f"{wb or 'global'}::{reason}",
+                "workbook_scope": wb,
+                "reason_tag": reason,
+                "count": len(group),
+                "sample_question": group[0].question_text[:140],
+                "feedback_ids": [g.id for g in group[:25]],
+            }
+            for (wb, reason), group in sorted(
+                clusters.items(), key=lambda kv: (-len(kv[1]), kv[0][0], kv[0][1])
+            )[:6]
+        ]
 
         corpus_ids = {cid for e in entries for cid in e.matched_corpus_ids if cid}
         bandit_ranks = [
@@ -720,7 +744,142 @@ class MLFeedbackService:
             "top_learned_triggers": top_triggers,
             "corpus_bandit_weights": bandit_ranks[:8],
             "trigger_calibration": calibration.to_dict(),
+            "recurring_issues": recurring_issues,
         }
+
+    def test_trigger_phrase(
+        self,
+        followup_message: str,
+        previous_question: str = "Sample prior question",
+    ) -> dict[str, Any]:
+        """Dry-runs a phrase against the trigger detector and returns matched feature contributions."""
+        with self._lock:
+            bias = self._bias
+            learned_snapshot = dict(self._learned_weights)
+        feats = extract_trigger_features(
+            followup_message, previous_question, learned_weights=learned_snapshot
+        )
+        result = self.classify_followup(
+            followup_message,
+            previous_question=previous_question,
+            previous_answer="Sample prior answer",
+        )
+        contributions = []
+        for feat_key, feat_val in feats.items():
+            w = _BASE_TRIGGER_WEIGHTS.get(feat_key, 0.0) + learned_snapshot.get(feat_key, 0.0)
+            if abs(w * feat_val) >= 0.05 and not feat_key.startswith("meta:"):
+                contributions.append(
+                    {
+                        "raw_key": feat_key,
+                        "feature": feat_key.removeprefix("bi:").removeprefix("lead:").replace("_", " "),
+                        "weight": round(w * feat_val, 3),
+                    }
+                )
+        contributions.sort(key=lambda c: -abs(float(c["weight"])))
+        return {
+            "triggered": result.triggered,
+            "probability": result.probability,
+            "confidence": result.confidence,
+            "trigger_phrase": result.trigger_phrase,
+            "bias": round(bias, 3),
+            "matched_features": contributions[:8],
+        }
+
+    def manage_custom_trigger_phrase(
+        self,
+        phrase: str,
+        *,
+        action: str = "add",
+        db: Session | None = None,
+    ) -> list[str]:
+        """Adds or suppresses an Admin-curated complaint phrase (English/Tagalog/Ilocano) in SGD weights."""
+        tokens = [t for t in _TOKEN_RE.findall((phrase or "").lower()) if t not in _FEATURE_STOPWORDS]
+        if not tokens:
+            return []
+        feature_keys: list[str] = []
+        if len(tokens) == 1:
+            feature_keys.append(tokens[0])
+        else:
+            for idx in range(min(4, len(tokens) - 1)):
+                feature_keys.append(f"bi:{tokens[idx]}_{tokens[idx + 1]}")
+            if len(tokens) == 2 and tokens[0] not in _BASE_TRIGGER_WEIGHTS:
+                feature_keys.append(tokens[0])
+
+        target_weight = 1.65 if action == "add" else -1.55
+        with self._sync_lock:
+            with self._lock:
+                weights_cur = dict(self._learned_weights)
+                adagrad_cur = dict(self._adagrad_sq)
+                bias_cur = self._bias
+                samples_cur = self._sample_count
+
+            for fk in feature_keys:
+                base_w = _BASE_TRIGGER_WEIGHTS.get(fk, 0.0)
+                desired_delta = max(-4.0, min(4.0, target_weight - base_w))
+                weights_cur[fk] = round(desired_delta, 4)
+
+            pruned_weights = _prune_sgd_vocabulary(weights_cur)
+            pruned_adagrad = {k: adagrad_cur[k] for k in pruned_weights if k in adagrad_cur}
+            next_samples = samples_cur + 1
+            if db is not None:
+                _persist_sgd_state(
+                    db,
+                    json.dumps(pruned_weights, ensure_ascii=False),
+                    json.dumps(pruned_adagrad, ensure_ascii=False),
+                    bias_cur,
+                    next_samples,
+                )
+            with self._lock:
+                self._learned_weights = pruned_weights
+                self._adagrad_sq = pruned_adagrad
+                self._sample_count = next_samples
+                self._sgd_hydrated = True
+        return feature_keys
+
+    def remove_learned_trigger_feature(
+        self,
+        feature_key: str,
+        *,
+        db: Session | None = None,
+    ) -> bool:
+        """Removes a single learned feature weight so it returns to its baseline prior."""
+        clean_key = (feature_key or "").strip()
+        if not clean_key:
+            return False
+        with self._sync_lock:
+            with self._lock:
+                weights_cur = dict(self._learned_weights)
+                adagrad_cur = dict(self._adagrad_sq)
+                bias_cur = self._bias
+                samples_cur = self._sample_count
+
+            removed = clean_key in weights_cur
+            weights_cur.pop(clean_key, None)
+            adagrad_cur.pop(clean_key, None)
+            if removed and db is not None:
+                _persist_sgd_state(
+                    db,
+                    json.dumps(weights_cur, ensure_ascii=False),
+                    json.dumps(adagrad_cur, ensure_ascii=False),
+                    bias_cur,
+                    samples_cur,
+                )
+            with self._lock:
+                self._learned_weights = weights_cur
+                self._adagrad_sq = adagrad_cur
+        return removed
+
+    def reset_learned_sgd_model(self, *, db: Session | None = None) -> None:
+        """Resets learned Online SGD weights & bias cleanly back to calibrated bilingual priors."""
+        with self._sync_lock:
+            if db is not None:
+                _persist_sgd_state(db, "{}", "{}", DEFAULT_SGD_BIAS, 0)
+            with self._lock:
+                self._learned_weights = {}
+                self._adagrad_sq = {}
+                self._bias = DEFAULT_SGD_BIAS
+                self._sample_count = 0
+                self._sgd_hydrated = True
 
     def build_dynamic_feedback_learning_lines(
         self,

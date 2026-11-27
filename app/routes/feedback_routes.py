@@ -6,12 +6,12 @@ import json
 import re
 import threading
 import time
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 from sqlalchemy import case, func
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, selectinload
 
 from app.auth import get_current_user, get_effective_role, require_admin
@@ -113,6 +113,7 @@ class AdminReviewFeedbackRequest(BaseModel):
 
 
 class LearnedTriggerWeightOut(BaseModel):
+    raw_key: str = ""
     feature: str
     weight: float
 
@@ -120,6 +121,15 @@ class LearnedTriggerWeightOut(BaseModel):
 class BanditSectionWeightOut(BaseModel):
     section_id: str
     multiplier: float
+
+
+class RecurringIssueOut(BaseModel):
+    key: str
+    workbook_scope: str
+    reason_tag: str
+    count: int
+    sample_question: str
+    feedback_ids: list[str]
 
 
 class TriggerCalibrationOut(BaseModel):
@@ -141,6 +151,56 @@ class AdminFeedbackSummaryOut(BaseModel):
     top_learned_triggers: list[LearnedTriggerWeightOut]
     corpus_bandit_weights: list[BanditSectionWeightOut]
     trigger_calibration: TriggerCalibrationOut | None = None
+    recurring_issues: list[RecurringIssueOut] = Field(default_factory=list)
+
+
+class BulkReviewFeedbackRequest(BaseModel):
+    feedback_ids: list[Annotated[str, Field(min_length=1, max_length=64)]] = Field(
+        ..., min_length=1, max_length=50
+    )
+    review_status: Literal["open", "resolved", "dismissed"]
+
+
+class BulkReviewFeedbackResponse(BaseModel):
+    ok: bool
+    updated_count: int
+
+
+class CustomTriggerPhraseRequest(BaseModel):
+    phrase: str = Field(..., min_length=2, max_length=120)
+    action: Literal["add", "suppress"] = "add"
+
+
+class CustomTriggerPhraseResponse(BaseModel):
+    ok: bool
+    feature_keys: list[str]
+
+
+class RemoveTriggerFeatureRequest(BaseModel):
+    feature_key: str = Field(..., min_length=1, max_length=120)
+
+
+class RemoveTriggerFeatureResponse(BaseModel):
+    ok: bool
+    removed: bool
+
+
+class TestTriggerPhraseRequest(BaseModel):
+    followup_message: str = Field(..., min_length=1, max_length=400)
+    previous_question: str = Field(default="How many active patients?", max_length=400)
+
+
+class TestTriggerPhraseResponse(BaseModel):
+    triggered: bool
+    probability: float
+    confidence: int
+    trigger_phrase: str
+    bias: float
+    matched_features: list[LearnedTriggerWeightOut]
+
+
+class ResetModelResponse(BaseModel):
+    ok: bool
 
 
 class AdminFeedbackItemOut(BaseModel):
@@ -499,3 +559,130 @@ def update_admin_feedback_review_status(
         ok=True,
         item=AdminFeedbackItemOut(**FeedbackEntrySnapshot.from_orm(row).to_dict()),
     )
+
+
+@router.post(
+    "/api/admin/feedback/bulk-review", response_model=BulkReviewFeedbackResponse
+)
+def bulk_update_admin_feedback_review_status(
+    payload: BulkReviewFeedbackRequest,
+    db: Session = Depends(get_db),
+    _admin: User = Depends(require_admin),
+) -> BulkReviewFeedbackResponse:
+    """Resolves, dismisses, or reopens multiple feedback items in one Admin action."""
+    unique_ids = list(dict.fromkeys(fid.strip() for fid in payload.feedback_ids if fid.strip()))
+    if not unique_ids:
+        return BulkReviewFeedbackResponse(ok=True, updated_count=0)
+
+    rows = (
+        db.query(MessageFeedback)
+        .filter(MessageFeedback.id.in_(unique_ids))
+        .all()
+    )
+    sgd_candidates: list[MessageFeedback] = []
+    for row in rows:
+        should_train = (
+            row.signal_source == "implicit_trigger"
+            and bool(row.comment)
+            and payload.review_status in {"resolved", "dismissed"}
+            and row.sgd_trained_state != payload.review_status
+        )
+        row.review_status = payload.review_status
+        if should_train:
+            sgd_candidates.append(row)
+
+    try:
+        db.commit()
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Database error while updating feedback review status.",
+        ) from exc
+
+    for row in sgd_candidates:
+        raw_text = re.sub(r"^Trigger\s*\([^)]*\):\s*", "", row.comment)
+        sgd_label = 1.0 if payload.review_status == "resolved" else 0.0
+        try:
+            ml_feedback_service.train_trigger_sgd_step(
+                raw_text,
+                label=sgd_label,
+                previous_question=row.question_text,
+                db=db,
+            )
+            # Mark trained only after SGD persistence succeeds so failures stay retryable
+            row.sgd_trained_state = payload.review_status
+            db.commit()
+        except SQLAlchemyError:
+            db.rollback()
+            break
+
+    ml_feedback_service.sync_from_db(db)
+    return BulkReviewFeedbackResponse(ok=True, updated_count=len(rows))
+
+
+@router.post(
+    "/api/admin/feedback/triggers", response_model=CustomTriggerPhraseResponse
+)
+def add_or_suppress_custom_trigger(
+    payload: CustomTriggerPhraseRequest,
+    db: Session = Depends(get_db),
+    _admin: User = Depends(require_admin),
+) -> CustomTriggerPhraseResponse:
+    """Adds or suppresses an Admin-defined complaint trigger phrase (English/Tagalog/Ilocano)."""
+    ml_feedback_service.sync_from_db(db)
+    keys = ml_feedback_service.manage_custom_trigger_phrase(
+        payload.phrase, action=payload.action, db=db
+    )
+    if not keys:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Please enter a meaningful phrase (at least one keyword).",
+        )
+    return CustomTriggerPhraseResponse(ok=True, feature_keys=keys)
+
+
+@router.post(
+    "/api/admin/feedback/triggers/remove", response_model=RemoveTriggerFeatureResponse
+)
+def remove_custom_trigger_feature(
+    payload: RemoveTriggerFeatureRequest,
+    db: Session = Depends(get_db),
+    _admin: User = Depends(require_admin),
+) -> RemoveTriggerFeatureResponse:
+    """Removes a single learned trigger weight back to its default prior."""
+    ml_feedback_service.sync_from_db(db)
+    removed = ml_feedback_service.remove_learned_trigger_feature(
+        payload.feature_key, db=db
+    )
+    return RemoveTriggerFeatureResponse(ok=True, removed=removed)
+
+
+@router.post(
+    "/api/admin/feedback/test-trigger", response_model=TestTriggerPhraseResponse
+)
+def test_admin_trigger_phrase(
+    payload: TestTriggerPhraseRequest,
+    db: Session = Depends(get_db),
+    _admin: User = Depends(require_admin),
+) -> TestTriggerPhraseResponse:
+    """Dry-runs a follow-up phrase against the dissatisfaction detector (0 API tokens)."""
+    if not ml_feedback_service.is_hydrated():
+        ml_feedback_service.sync_from_db(db)
+    res = ml_feedback_service.test_trigger_phrase(
+        payload.followup_message,
+        previous_question=payload.previous_question,
+    )
+    return TestTriggerPhraseResponse(**res)
+
+
+@router.post(
+    "/api/admin/feedback/reset-model", response_model=ResetModelResponse
+)
+def reset_admin_ml_model(
+    db: Session = Depends(get_db),
+    _admin: User = Depends(require_admin),
+) -> ResetModelResponse:
+    """Resets learned Online SGD trigger weights back to calibrated defaults."""
+    ml_feedback_service.reset_learned_sgd_model(db=db)
+    return ResetModelResponse(ok=True)

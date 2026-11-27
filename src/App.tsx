@@ -1403,10 +1403,24 @@ export default function App() {
           workbooks={workbooks}
           onSaved={(
             _savedEntry,
-            {reAnswerQuestion, workbookScope, sourceFeedbackId},
+            {reAnswerQuestion, workbookScope, sourceFeedbackId, resolveFeedbackIds},
           ) => {
             const finalizeSave = async () => {
-              if (sourceFeedbackId) {
+              if (resolveFeedbackIds && resolveFeedbackIds.length > 1) {
+                try {
+                  await fetch('/api/admin/feedback/bulk-review', {
+                    method: 'POST',
+                    credentials: 'include',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({
+                      feedback_ids: resolveFeedbackIds,
+                      review_status: 'resolved',
+                    }),
+                  });
+                } catch {
+                  // Ignore transient bulk resolution error
+                }
+              } else if (sourceFeedbackId) {
                 try {
                   await fetch(
                     `/api/admin/feedback/${encodeURIComponent(sourceFeedbackId)}`,

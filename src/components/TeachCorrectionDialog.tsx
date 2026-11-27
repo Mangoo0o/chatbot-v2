@@ -16,14 +16,21 @@ import {Banner} from '@astryxdesign/core/Banner';
 import {Card} from '@astryxdesign/core/Card';
 import {Divider} from '@astryxdesign/core/Divider';
 import {Button} from '@astryxdesign/core/Button';
+import {Icon} from '@astryxdesign/core/Icon';
 import {
   ToggleButton,
   ToggleButtonGroup,
 } from '@astryxdesign/core/ToggleButton';
 import {useAnnounce} from '@astryxdesign/core/hooks';
+import {
+  ChevronDownIcon,
+  ChevronUpIcon,
+  SparklesIcon,
+} from '@heroicons/react/24/outline';
 import type {
   GoogleSheetWorkbookConfig,
   KnowledgeConflictCandidate,
+  SmartRuleDraftResponse,
   UserRole,
   VerifiedKnowledgeEntry,
 } from '../data/clinicalData';
@@ -32,6 +39,7 @@ export interface TeachCorrectionDraft {
   draftKey?: string;
   existingId?: string;
   sourceFeedbackId?: string;
+  resolveFeedbackIds?: string[];
   title?: string;
   entryType?: 'fact' | 'rule';
   questionPattern: string;
@@ -56,6 +64,7 @@ export interface TeachCorrectionDialogProps {
       reAnswerQuestion?: string;
       workbookScope?: string;
       sourceFeedbackId?: string;
+      resolveFeedbackIds?: string[];
     },
   ) => void;
 }
@@ -77,6 +86,67 @@ function toDateInputValue(iso: string | null | undefined): string {
   }
   return iso.slice(0, 10);
 }
+
+function computeFutureDateIso(daysAhead: number): string {
+  const target = new Date();
+  target.setDate(target.getDate() + daysAhead);
+  return target.toISOString().slice(0, 10);
+}
+
+interface RuleStarterTemplate {
+  id: string;
+  label: string;
+  title: string;
+  entryType: 'fact' | 'rule';
+  questionPattern: string;
+  verifiedAnswer: string;
+  isPinned: boolean;
+  daysUntilExpiry?: number;
+}
+
+const RULE_STARTER_TEMPLATES: readonly RuleStarterTemplate[] = [
+  {
+    id: 'terminology',
+    label: 'Terminology Rule',
+    title: 'Patients vs. Clients Terminology',
+    entryType: 'rule',
+    questionPattern: 'patients, clients, residential, meddetox, outpatient',
+    verifiedAnswer:
+      'Always refer to Residential and Medical Detoxification (MedDetox) enrollees as Patients, and refer to all other TRC service enrollees (OPD, DDE, ACP, ABIP, KONSULTA, DFW, Patient Navigation) as Clients.',
+    isPinned: true,
+  },
+  {
+    id: 'sheet_calc',
+    label: 'Sheet Calculation',
+    title: 'Exclude Blank / Template Rows from Sheet Counts',
+    entryType: 'rule',
+    questionPattern: 'count, total, active, census, rows, tally',
+    verifiedAnswer:
+      'When counting records in this workbook, exclude blank rows, placeholder 1899-12-30 dates, and summary footer rows. Count only encoded individual records.',
+    isPinned: false,
+  },
+  {
+    id: 'fee_policy',
+    label: 'Fee / Policy Fact',
+    title: 'Official TRC Fee / Program Policy',
+    entryType: 'fact',
+    questionPattern: 'fee, cost, rate, schedule, requirement, policy',
+    verifiedAnswer:
+      'State the exact official DOH-TRCLU fee, schedule, or admission requirement here.',
+    isPinned: false,
+  },
+  {
+    id: 'temp_advisory',
+    label: '30-Day Advisory',
+    title: 'Temporary Operational Advisory',
+    entryType: 'fact',
+    questionPattern: 'advisory, notice, memo, schedule, temporary, holiday',
+    verifiedAnswer:
+      'Enter the temporary schedule change or facility notice here. This rule will automatically expire after 30 days.',
+    isPinned: false,
+    daysUntilExpiry: 30,
+  },
+];
 
 interface TeachCorrectionFormProps {
   draft: TeachCorrectionDraft;
@@ -147,14 +217,28 @@ function TeachCorrectionForm({
   const [expiresAt, setExpiresAt] = useState<string>(() =>
     toDateInputValue(draft.expiresAt),
   );
+  const [showAdvanced, setShowAdvanced] = useState<boolean>(() =>
+    Boolean(
+      draft.existingId ||
+        draft.isPinned ||
+        draft.expiresAt ||
+        draft.isActive === false,
+    ),
+  );
+  const [resolveAllRelated, setResolveAllRelated] = useState<boolean>(true);
+  const [quickNote, setQuickNote] = useState<string>('');
+  const [isAutoDrafting, setIsAutoDrafting] = useState<boolean>(false);
+  const [draftRationale, setDraftRationale] = useState<string | null>(null);
   const [isSaving, setIsSaving] = useState<boolean>(false);
   const [conflicts, setConflicts] = useState<KnowledgeConflictCandidate[]>([]);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const saveAbortRef = useRef<AbortController | null>(null);
+  const draftAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     return () => {
       saveAbortRef.current?.abort();
+      draftAbortRef.current?.abort();
       onBusyChange(false);
     };
   }, [onBusyChange]);
@@ -193,7 +277,10 @@ function TeachCorrectionForm({
           const data = (await res.json()) as {
             similar_entries?: KnowledgeConflictCandidate[];
           };
-          if (!controller.signal.aborted && Array.isArray(data.similar_entries)) {
+          if (
+            !controller.signal.aborted &&
+            Array.isArray(data.similar_entries)
+          ) {
             setConflicts(data.similar_entries);
           }
         })
@@ -252,6 +339,94 @@ function TeachCorrectionForm({
     [],
   );
 
+  const handleApplyTemplate = (tpl: RuleStarterTemplate) => {
+    setTitle(tpl.title);
+    setEntryType(tpl.entryType);
+    setQuestionPattern(tpl.questionPattern);
+    setVerifiedAnswer(tpl.verifiedAnswer);
+    setIsPinned(tpl.isPinned);
+    if (tpl.daysUntilExpiry) {
+      setExpiresAt(computeFutureDateIso(tpl.daysUntilExpiry));
+      setShowAdvanced(true);
+    } else {
+      setExpiresAt('');
+    }
+    setDraftRationale(`Applied "${tpl.label}" starter template. Customize the text below before saving.`);
+    announce(`Applied ${tpl.label} template`);
+  };
+
+  const handleSmartAutoFill = async () => {
+    const cleanNote = quickNote.trim();
+    if (cleanNote.length < 2 || isAutoDrafting) {
+      return;
+    }
+    draftAbortRef.current?.abort();
+    const controller = new AbortController();
+    draftAbortRef.current = controller;
+    setIsAutoDrafting(true);
+    setErrorMsg(null);
+    try {
+      const res = await fetch('/api/admin/knowledge/draft', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {'Content-Type': 'application/json'},
+        signal: controller.signal,
+        body: JSON.stringify({
+          note: cleanNote,
+          question: questionPattern.trim(),
+          wrong_answer: wrongAnswer.trim(),
+          workbook_scope: workbookScope,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as Partial<
+        SmartRuleDraftResponse
+      > & {detail?: string};
+      if (controller.signal.aborted) {
+        return;
+      }
+      if (!res.ok || !data.title || !data.verified_answer) {
+        const msg =
+          data.detail ?? `Could not auto-fill rule (HTTP ${res.status}).`;
+        setErrorMsg(msg);
+        announce(msg);
+        return;
+      }
+      setTitle(data.title);
+      if (data.entry_type === 'fact' || data.entry_type === 'rule') {
+        setEntryType(data.entry_type);
+      }
+      if (typeof data.question_pattern === 'string') {
+        setQuestionPattern(data.question_pattern);
+      }
+      setVerifiedAnswer(data.verified_answer);
+      if (typeof data.workbook_scope === 'string') {
+        setWorkbookScope(data.workbook_scope);
+      }
+      if (
+        data.access_scope === 'user' ||
+        data.access_scope === 'staff' ||
+        data.access_scope === 'admin'
+      ) {
+        setAccessScope(data.access_scope);
+      }
+      if (typeof data.is_pinned === 'boolean') {
+        setIsPinned(data.is_pinned);
+      }
+      setDraftRationale(data.rationale ?? 'Auto-filled rule fields from your plain-English note.');
+      announce('Auto-filled rule fields from note');
+    } catch (err) {
+      if (!(err instanceof DOMException && err.name === 'AbortError')) {
+        const msg = 'Network error while auto-filling rule.';
+        setErrorMsg(msg);
+        announce(msg);
+      }
+    } finally {
+      if (!controller.signal.aborted) {
+        setIsAutoDrafting(false);
+      }
+    }
+  };
+
   const handleLoadConflictForUpdate = (candidate: KnowledgeConflictCandidate) => {
     setEditingId(candidate.id);
     setTitle(candidate.title);
@@ -265,6 +440,7 @@ function TeachCorrectionForm({
       setVerifiedAnswer(candidate.verified_answer);
     }
     setConflicts([]);
+    setShowAdvanced(true);
     announce(`Loaded existing rule ${candidate.title} for update`);
   };
 
@@ -328,6 +504,12 @@ function TeachCorrectionForm({
       }
       announce(`Saved verified rule ${data.entry.title}`);
       onClose();
+      const idsToResolve =
+        resolveAllRelated &&
+        Array.isArray(draft.resolveFeedbackIds) &&
+        draft.resolveFeedbackIds.length > 0
+          ? draft.resolveFeedbackIds
+          : undefined;
       onSaved(data.entry, {
         reAnswerQuestion:
           reAnswerAfterSave && questionPattern.trim()
@@ -335,6 +517,7 @@ function TeachCorrectionForm({
             : undefined,
         workbookScope,
         sourceFeedbackId: draft.sourceFeedbackId,
+        resolveFeedbackIds: idsToResolve,
       });
     } catch (err) {
       if (!(err instanceof DOMException && err.name === 'AbortError')) {
@@ -355,16 +538,18 @@ function TeachCorrectionForm({
     void handleSave(Boolean(draft.allowReAnswer));
   };
 
+  const relatedCount = draft.resolveFeedbackIds?.length ?? 0;
+
   return (
     <Layout
       header={
         <DialogHeader
           title={
             editingId
-              ? 'Update Admin-Verified Knowledge'
-              : 'Correct & Teach HAMAKA'
+              ? 'Update Admin-Verified Rule'
+              : 'Teach HAMAKA a Rule or Fact'
           }
-          subtitle="Admin-only persistent memory · Immediately applied across future chats"
+          subtitle="Saved immediately · Applied across future chats within its role & sheet scope"
           onOpenChange={open => {
             if (!open && !isSaving) {
               onClose();
@@ -380,9 +565,65 @@ function TeachCorrectionForm({
                 <Banner status="error" title={errorMsg} collapsible={false} />
               ) : null}
 
+              {!editingId ? (
+                <Card variant="muted" padding={3}>
+                  <VStack gap={2} width="100%">
+                    <HStack gap={1.5} vAlign="center">
+                      <Icon icon={SparklesIcon} size="sm" color="accent" />
+                      <Text type="label" weight="semibold">
+                        Quick Start — Auto-Fill or Pick a Template (0 API Tokens)
+                      </Text>
+                    </HStack>
+                    <HStack gap={2} vAlign="end" wrap="wrap" width="100%">
+                      <StackItem size="fill">
+                        <TextInput
+                          label="Describe what HAMAKA should always remember"
+                          value={quickNote}
+                          onChange={setQuickNote}
+                          placeholder='e.g., "In @Form_4_Residential always exclude 1899-12-30 placeholder rows from patient count"'
+                          width="100%"
+                        />
+                      </StackItem>
+                      <Button
+                        label="Auto-Fill"
+                        variant="secondary"
+                        size="md"
+                        icon={<Icon icon={SparklesIcon} size="sm" />}
+                        isLoading={isAutoDrafting}
+                        isDisabled={quickNote.trim().length < 2}
+                        onClick={() => {
+                          void handleSmartAutoFill();
+                        }}
+                      />
+                    </HStack>
+                    <HStack gap={1.5} wrap="wrap" width="100%">
+                      {RULE_STARTER_TEMPLATES.map(tpl => (
+                        <Button
+                          key={tpl.id}
+                          label={tpl.label}
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => handleApplyTemplate(tpl)}
+                        />
+                      ))}
+                    </HStack>
+                  </VStack>
+                </Card>
+              ) : null}
+
+              {draftRationale ? (
+                <Banner
+                  status="info"
+                  title={draftRationale}
+                  isDismissable
+                  collapsible={false}
+                  onDismiss={() => setDraftRationale(null)}
+                />
+              ) : null}
+
               <VStack gap={1.5} width="100%">
                 <Text type="label" weight="semibold">
-                  Knowledge Type
+                  What are you teaching HAMAKA?
                 </Text>
                 <ToggleButtonGroup
                   label="Knowledge entry type"
@@ -394,8 +635,8 @@ function TeachCorrectionForm({
                       setEntryType(next);
                     }
                   }}>
-                  <ToggleButton value="fact" label="Fact / Verified Answer">
-                    Fact / Verified Answer
+                  <ToggleButton value="fact" label="Official Fact / Answer">
+                    Official Fact / Answer
                   </ToggleButton>
                   <ToggleButton
                     value="rule"
@@ -444,15 +685,6 @@ function TeachCorrectionForm({
                 width="100%"
               />
 
-              <TextInput
-                label="Question Pattern / Trigger Keywords"
-                description="Original question or keywords that should activate this verified rule"
-                value={questionPattern}
-                onChange={setQuestionPattern}
-                placeholder="e.g., Formal Rehab fee, difference between Clients and Patients"
-                width="100%"
-              />
-
               {wrongAnswer ? (
                 <Card variant="muted" padding={3}>
                   <VStack gap={1} width="100%">
@@ -471,13 +703,13 @@ function TeachCorrectionForm({
               <TextArea
                 label={
                   entryType === 'rule'
-                    ? 'Verified Interpretation Rule'
-                    : 'Verified Answer / Official Fact'
+                    ? 'What should HAMAKA always do?'
+                    : 'Verified Official Answer'
                 }
                 description={
                   entryType === 'rule'
-                    ? 'State the exact rule HAMAKA must always follow when interpreting sheets or policies.'
-                    : 'State the authoritative answer HAMAKA should use.'
+                    ? 'Write a clear rule HAMAKA must follow when reading sheets or answering questions.'
+                    : 'Write the exact authoritative answer HAMAKA should give.'
                 }
                 value={verifiedAnswer}
                 onChange={setVerifiedAnswer}
@@ -493,7 +725,7 @@ function TeachCorrectionForm({
               <HStack gap={3} wrap="wrap" width="100%">
                 <StackItem size="fill">
                   <Selector
-                    label="Workbook Scope"
+                    label="Applies To (Sheet Scope)"
                     options={workbookOptions}
                     value={workbookScope}
                     onChange={nextVal => {
@@ -513,7 +745,7 @@ function TeachCorrectionForm({
                 </StackItem>
                 <StackItem size="fill">
                   <Selector
-                    label="RBAC Visibility Scope"
+                    label="Who Can See This Rule?"
                     options={scopeOptions}
                     value={accessScope}
                     onChange={nextVal => {
@@ -530,41 +762,101 @@ function TeachCorrectionForm({
                 </StackItem>
               </HStack>
 
-              <HStack gap={4} vAlign="center" wrap="wrap" width="100%">
-                <StackItem size="fill">
-                  <VStack gap={2} width="100%">
-                    <Switch
-                      label="Pin Rule (Always Apply)"
-                      description="Embeds directly in the cached static prefix for every permitted chat."
-                      value={isPinned}
-                      onChange={setIsPinned}
-                    />
-                    {editingId ? (
-                      <Switch
-                        label="Rule Active"
-                        description="Pause without deleting to temporarily stop HAMAKA from using this rule."
-                        value={isActive}
-                        onChange={setIsActive}
-                      />
-                    ) : null}
-                  </VStack>
-                </StackItem>
-                <StackItem size="static">
-                  <TextInput
-                    label="Auto-Expire Date (Optional)"
-                    description="YYYY-MM-DD for temporary advisories"
-                    value={expiresAt}
-                    onChange={setExpiresAt}
-                    placeholder="2026-12-31"
-                    isOptional
-                    width={190}
+              {relatedCount > 1 ? (
+                <Card variant="muted" padding={3}>
+                  <Switch
+                    label={`Also mark all ${relatedCount} matching open feedback reports as resolved`}
+                    description="Closes every open report in this recurring cluster once this rule is saved."
+                    value={resolveAllRelated}
+                    onChange={setResolveAllRelated}
                   />
-                </StackItem>
+                </Card>
+              ) : null}
+
+              <HStack hAlign="between" vAlign="center" width="100%">
+                <Button
+                  label={
+                    showAdvanced
+                      ? 'Hide Advanced Options'
+                      : 'Advanced Options (Trigger Keywords, Pin, Expiry)'
+                  }
+                  variant="ghost"
+                  size="sm"
+                  icon={
+                    <Icon
+                      icon={showAdvanced ? ChevronUpIcon : ChevronDownIcon}
+                      size="sm"
+                    />
+                  }
+                  onClick={() => setShowAdvanced(prev => !prev)}
+                />
+                {!showAdvanced && (isPinned || expiresAt) ? (
+                  <Text type="supporting" color="secondary">
+                    {[
+                      isPinned ? 'Pinned' : '',
+                      expiresAt ? `Expires ${expiresAt}` : '',
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </Text>
+                ) : null}
               </HStack>
+
+              {showAdvanced ? (
+                <Card variant="muted" padding={3}>
+                  <VStack gap={3} width="100%">
+                    <TextInput
+                      label="Question Pattern / Trigger Keywords"
+                      description="Keywords or sample questions that help HAMAKA find this rule automatically"
+                      value={questionPattern}
+                      onChange={setQuestionPattern}
+                      placeholder="e.g., Formal Rehab fee, difference between Clients and Patients"
+                      width="100%"
+                    />
+
+                    <HStack gap={4} vAlign="center" wrap="wrap" width="100%">
+                      <StackItem size="fill">
+                        <VStack gap={2} width="100%">
+                          <Switch
+                            label="Pin Rule (Always On — max 10 active)"
+                            description="Always included in every permitted chat without waiting for a keyword match."
+                            value={isPinned}
+                            onChange={setIsPinned}
+                          />
+                          {editingId ? (
+                            <Switch
+                              label="Rule Active"
+                              description="Pause without deleting to temporarily stop HAMAKA from using this rule."
+                              value={isActive}
+                              onChange={setIsActive}
+                            />
+                          ) : null}
+                        </VStack>
+                      </StackItem>
+                      <StackItem size="static">
+                        <TextInput
+                          label="Auto-Expire Date (Optional)"
+                          description="YYYY-MM-DD for temporary advisories"
+                          value={expiresAt}
+                          onChange={setExpiresAt}
+                          placeholder="2026-12-31"
+                          isOptional
+                          width={190}
+                        />
+                      </StackItem>
+                    </HStack>
+                  </VStack>
+                </Card>
+              ) : null}
 
               <Divider />
 
-              <HStack gap={2} hAlign="end" vAlign="center" wrap="wrap" width="100%">
+              <HStack
+                gap={2}
+                hAlign="end"
+                vAlign="center"
+                wrap="wrap"
+                width="100%">
                 <Button
                   label="Cancel"
                   variant="ghost"
@@ -621,7 +913,7 @@ export function TeachCorrectionDialog({
           onOpenChange(open);
         }
       }}
-      width={620}
+      width={660}
       purpose="form">
       {draft != null ? (
         <TeachCorrectionForm

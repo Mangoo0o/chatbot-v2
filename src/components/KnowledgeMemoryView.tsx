@@ -23,18 +23,24 @@ import {Icon} from '@astryxdesign/core/Icon';
 import {Divider} from '@astryxdesign/core/Divider';
 import {useAnnounce} from '@astryxdesign/core/hooks';
 import {
+  ArrowDownTrayIcon,
   ArrowPathIcon,
+  ArrowUpTrayIcon,
+  BookmarkIcon as BookmarkOutlineIcon,
+  DocumentDuplicateIcon,
   MagnifyingGlassIcon,
   PencilSquareIcon,
   PlusIcon,
   TrashIcon,
 } from '@heroicons/react/24/outline';
+import {BookmarkIcon as BookmarkSolidIcon} from '@heroicons/react/24/solid';
 import type {
   GoogleSheetWorkbookConfig,
   VerifiedKnowledgeEntry,
 } from '../data/clinicalData';
 import {ConfirmDialog} from './ConfirmDialog';
 import {FeedbackLearningPanel} from './FeedbackLearningPanel';
+import {KnowledgeImportDialog} from './KnowledgeImportDialog';
 import {KnowledgeTestSimulator} from './KnowledgeTestSimulator';
 import type {TeachCorrectionDraft} from './TeachCorrectionDialog';
 
@@ -45,6 +51,35 @@ export interface KnowledgeMemoryViewProps {
   onKnowledgeCountChange?: (count: number) => void;
 }
 
+interface KnowledgeSummary {
+  total: number;
+  active: number;
+  pinned: number;
+  max_pinned: number;
+  expired: number;
+  unused: number;
+  total_hits: number;
+}
+
+const DEFAULT_SUMMARY: KnowledgeSummary = {
+  total: 0,
+  active: 0,
+  pinned: 0,
+  max_pinned: 10,
+  expired: 0,
+  unused: 0,
+  total_hits: 0,
+};
+
+type RuleFilterMode =
+  | 'all'
+  | 'fact'
+  | 'rule'
+  | 'pinned'
+  | 'expired'
+  | 'unused'
+  | 'paused';
+
 export function KnowledgeMemoryView({
   workbooks,
   refreshToken,
@@ -53,12 +88,7 @@ export function KnowledgeMemoryView({
 }: KnowledgeMemoryViewProps) {
   const announce = useAnnounce();
   const [entries, setEntries] = useState<VerifiedKnowledgeEntry[]>([]);
-  const [summary, setSummary] = useState<{
-    total: number;
-    active: number;
-    pinned: number;
-    total_hits: number;
-  }>({total: 0, active: 0, pinned: 0, total_hits: 0});
+  const [summary, setSummary] = useState<KnowledgeSummary>(DEFAULT_SUMMARY);
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(
     () => new Set<string>(),
@@ -68,14 +98,13 @@ export function KnowledgeMemoryView({
   );
   const [openTriageCount, setOpenTriageCount] = useState<number>(0);
   const [searchText, setSearchText] = useState<string>('');
-  const [filterMode, setFilterMode] = useState<
-    'all' | 'fact' | 'rule' | 'pinned' | 'paused'
-  >('all');
+  const [filterMode, setFilterMode] = useState<RuleFilterMode>('all');
   const [statusBanner, setStatusBanner] = useState<
     {type: 'success' | 'warning' | 'error'; message: string} | undefined
   >(undefined);
   const [entryPendingDelete, setEntryPendingDelete] =
     useState<VerifiedKnowledgeEntry | null>(null);
+  const [isImportOpen, setIsImportOpen] = useState<boolean>(false);
 
   const onKnowledgeCountChangeRef = useRef(onKnowledgeCountChange);
   useEffect(() => {
@@ -120,12 +149,7 @@ export function KnowledgeMemoryView({
         }
         const data = (await res.json()) as {
           entries?: VerifiedKnowledgeEntry[];
-          summary?: {
-            total: number;
-            active: number;
-            pinned: number;
-            total_hits: number;
-          };
+          summary?: Partial<KnowledgeSummary>;
         };
         if (signal?.aborted) {
           return;
@@ -135,8 +159,12 @@ export function KnowledgeMemoryView({
           setEntries(data.entries);
         }
         if (data.summary) {
-          setSummary(data.summary);
-          onKnowledgeCountChangeRef.current?.(data.summary.active);
+          const merged: KnowledgeSummary = {
+            ...DEFAULT_SUMMARY,
+            ...data.summary,
+          };
+          setSummary(merged);
+          onKnowledgeCountChangeRef.current?.(merged.active);
         }
       } catch (err) {
         if (!(err instanceof DOMException && err.name === 'AbortError')) {
@@ -312,14 +340,93 @@ export function KnowledgeMemoryView({
     [announce, markBusy, reloadEntries],
   );
 
+  const handleExportJson = useCallback(() => {
+    const payload = {
+      exported_at: new Date().toISOString(),
+      entries: entries.map(item => ({
+        title: item.title,
+        entry_type: item.entry_type,
+        question_pattern: item.question_pattern,
+        wrong_answer: item.wrong_answer,
+        verified_answer: item.verified_answer,
+        workbook_scope: item.workbook_scope,
+        access_scope: item.access_scope,
+        is_pinned: item.is_pinned,
+        is_active: item.is_active,
+        expires_at: item.expires_at,
+      })),
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], {
+      type: 'application/json',
+    });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `hamaka-verified-rules-${new Date().toISOString().slice(0, 10)}.json`;
+    link.click();
+    URL.revokeObjectURL(url);
+    const msg = `Exported ${entries.length} rule(s) to JSON backup.`;
+    setStatusBanner({type: 'success', message: msg});
+    announce(msg);
+  }, [announce, entries]);
+
+  const openEditEntry = useCallback(
+    (row: VerifiedKnowledgeEntry) => {
+      onRequestOpenTeach({
+        draftKey: `edit-${row.id}-${Date.now()}`,
+        existingId: row.id,
+        title: row.title,
+        entryType: row.entry_type,
+        questionPattern: row.question_pattern,
+        wrongAnswer: row.wrong_answer,
+        verifiedAnswer: row.verified_answer,
+        workbookScope: row.workbook_scope,
+        accessScope: row.access_scope,
+        isPinned: row.is_pinned,
+        isActive: row.is_active,
+        expiresAt: row.expires_at ?? '',
+        allowReAnswer: false,
+      });
+    },
+    [onRequestOpenTeach],
+  );
+
+  const openDuplicateEntry = useCallback(
+    (row: VerifiedKnowledgeEntry) => {
+      onRequestOpenTeach({
+        draftKey: `dup-${row.id}-${Date.now()}`,
+        title: `${row.title} (Copy)`,
+        entryType: row.entry_type,
+        questionPattern: row.question_pattern,
+        wrongAnswer: '',
+        verifiedAnswer: row.verified_answer,
+        workbookScope: row.workbook_scope,
+        accessScope: row.access_scope,
+        isPinned: false,
+        isActive: true,
+        expiresAt: row.expires_at ?? '',
+        allowReAnswer: false,
+      });
+    },
+    [onRequestOpenTeach],
+  );
+
   const filteredEntries = useMemo(() => {
     const q = searchText.trim().toLowerCase();
     return entries.filter(item => {
       if (filterMode === 'fact' && item.entry_type !== 'fact') return false;
       if (filterMode === 'rule' && item.entry_type !== 'rule') return false;
       if (filterMode === 'pinned' && !item.is_pinned) return false;
-      if (filterMode === 'paused' && item.is_active && !item.is_expired)
+      if (filterMode === 'expired' && !item.is_expired) return false;
+      if (
+        filterMode === 'unused' &&
+        (!item.is_active || item.is_expired || item.usage_count > 0)
+      ) {
         return false;
+      }
+      if (filterMode === 'paused' && item.is_active && !item.is_expired) {
+        return false;
+      }
       if (!q) return true;
       const hay = `${item.title} ${item.question_pattern} ${item.verified_answer} ${item.workbook_scope}`.toLowerCase();
       return hay.includes(q);
@@ -331,7 +438,7 @@ export function KnowledgeMemoryView({
       {
         key: 'title',
         header: 'Verified Rule / Answer',
-        width: proportional(1.9),
+        width: proportional(1.85),
         renderCell: row => (
           <VStack gap={0.5}>
             <HStack gap={1.5} vAlign="center" wrap="wrap">
@@ -361,8 +468,8 @@ export function KnowledgeMemoryView({
       },
       {
         key: 'scope',
-        header: 'Scope & RBAC',
-        width: proportional(0.95),
+        header: 'Scope & Visibility',
+        width: proportional(0.9),
         renderCell: row => (
           <VStack gap={0.5}>
             <Text type="supporting" weight="semibold">
@@ -386,7 +493,7 @@ export function KnowledgeMemoryView({
       {
         key: 'usage',
         header: 'Usage',
-        width: proportional(0.6),
+        width: proportional(0.55),
         renderCell: row => (
           <VStack gap={0.5}>
             <Text type="supporting" weight="semibold" hasTabularNumbers>
@@ -401,7 +508,7 @@ export function KnowledgeMemoryView({
       {
         key: 'active',
         header: 'Active',
-        width: proportional(0.55),
+        width: proportional(0.45),
         renderCell: row => (
           <Switch
             label={`Toggle ${row.title} active`}
@@ -418,9 +525,26 @@ export function KnowledgeMemoryView({
       {
         key: 'actions',
         header: 'Actions',
-        width: proportional(0.6),
+        width: proportional(0.9),
         renderCell: row => (
           <HStack gap={1} vAlign="center">
+            <IconButton
+              label={row.is_pinned ? `Unpin ${row.title}` : `Pin ${row.title}`}
+              tooltip={row.is_pinned ? 'Unpin rule' : 'Pin rule (always on)'}
+              variant="ghost"
+              size="sm"
+              icon={
+                <Icon
+                  icon={row.is_pinned ? BookmarkSolidIcon : BookmarkOutlineIcon}
+                  size="sm"
+                  color={row.is_pinned ? 'accent' : undefined}
+                />
+              }
+              isDisabled={busyIds.has(row.id)}
+              onClick={() => {
+                void handleToggleField(row, 'is_pinned', !row.is_pinned);
+              }}
+            />
             <IconButton
               label={`Edit ${row.title}`}
               tooltip="Edit rule"
@@ -428,23 +552,16 @@ export function KnowledgeMemoryView({
               size="sm"
               icon={<Icon icon={PencilSquareIcon} size="sm" />}
               isDisabled={busyIds.has(row.id)}
-              onClick={() =>
-                onRequestOpenTeach({
-                  draftKey: `edit-${row.id}-${Date.now()}`,
-                  existingId: row.id,
-                  title: row.title,
-                  entryType: row.entry_type,
-                  questionPattern: row.question_pattern,
-                  wrongAnswer: row.wrong_answer,
-                  verifiedAnswer: row.verified_answer,
-                  workbookScope: row.workbook_scope,
-                  accessScope: row.access_scope,
-                  isPinned: row.is_pinned,
-                  isActive: row.is_active,
-                  expiresAt: row.expires_at ?? '',
-                  allowReAnswer: false,
-                })
-              }
+              onClick={() => openEditEntry(row)}
+            />
+            <IconButton
+              label={`Duplicate ${row.title}`}
+              tooltip="Duplicate rule"
+              variant="ghost"
+              size="sm"
+              icon={<Icon icon={DocumentDuplicateIcon} size="sm" />}
+              isDisabled={busyIds.has(row.id)}
+              onClick={() => openDuplicateEntry(row)}
             />
             <IconButton
               label={`Delete ${row.title}`}
@@ -459,17 +576,23 @@ export function KnowledgeMemoryView({
         ),
       },
     ],
-    [busyIds, handleToggleField, onRequestOpenTeach],
+    [busyIds, handleToggleField, openDuplicateEntry, openEditEntry],
   );
 
   const isDeletingTarget =
     entryPendingDelete != null && busyIds.has(entryPendingDelete.id);
+  const atPinCapacity = summary.pinned >= (summary.max_pinned || 10);
 
   return (
     <LayoutContent padding={6}>
       <Center width="100%">
         <VStack gap={5} width="100%" maxWidth={1080}>
-          <HStack gap={3} hAlign="between" vAlign="center" wrap="wrap" width="100%">
+          <HStack
+            gap={3}
+            hAlign="between"
+            vAlign="center"
+            wrap="wrap"
+            width="100%">
             <ToggleButtonGroup
               label="HAMAKA memory section"
               type="single"
@@ -488,8 +611,8 @@ export function KnowledgeMemoryView({
                 value="feedback"
                 label={
                   openTriageCount > 0
-                    ? `ML Feedback & Queue (${openTriageCount})`
-                    : 'ML Feedback & Queue'
+                    ? `Feedback & AI Learning (${openTriageCount})`
+                    : 'Feedback & AI Learning'
                 }
               />
             </ToggleButtonGroup>
@@ -504,14 +627,34 @@ export function KnowledgeMemoryView({
             />
           ) : (
             <>
-              <HStack gap={3} hAlign="between" vAlign="center" wrap="wrap" width="100%">
+              <HStack
+                gap={3}
+                hAlign="between"
+                vAlign="center"
+                wrap="wrap"
+                width="100%">
                 <VStack gap={0.5}>
                   <Heading level={2}>Learned Rules & Corrections</Heading>
                   <Text type="supporting" color="secondary">
-                    Admin-verified facts, corrections, and interpretation rules applied across chats without breaking prefix caching.
+                    Admin-verified facts, policies, and sheet rules applied across chats with strict role and sheet boundaries.
                   </Text>
                 </VStack>
-                <HStack gap={2} vAlign="center">
+                <HStack gap={2} vAlign="center" wrap="wrap">
+                  <Button
+                    label="Export JSON"
+                    variant="ghost"
+                    size="sm"
+                    icon={<Icon icon={ArrowDownTrayIcon} size="sm" />}
+                    isDisabled={entries.length === 0}
+                    onClick={handleExportJson}
+                  />
+                  <Button
+                    label="Import JSON"
+                    variant="ghost"
+                    size="sm"
+                    icon={<Icon icon={ArrowUpTrayIcon} size="sm" />}
+                    onClick={() => setIsImportOpen(true)}
+                  />
                   <Button
                     label="Refresh"
                     variant="ghost"
@@ -549,6 +692,15 @@ export function KnowledgeMemoryView({
                 />
               ) : null}
 
+              {atPinCapacity ? (
+                <Banner
+                  status="warning"
+                  title={`Pinned Rule Cap Reached (${summary.pinned} / ${summary.max_pinned})`}
+                  description="HAMAKA includes up to 10 pinned rules in every prompt. Unpin older or rarely used rules so new pinned rules are guaranteed to fire."
+                  collapsible={false}
+                />
+              ) : null}
+
               <HStack gap={3} wrap="wrap" width="100%">
                 <StackItem size="fill">
                   <Card variant="muted" padding={4}>
@@ -578,10 +730,10 @@ export function KnowledgeMemoryView({
                   <Card variant="muted" padding={4}>
                     <VStack gap={0.5}>
                       <Text type="supporting" color="secondary">
-                        Pinned (Always On)
+                        Pinned Capacity
                       </Text>
                       <Text type="large" weight="semibold" hasTabularNumbers>
-                        {String(summary.pinned)}
+                        {`${summary.pinned} / ${summary.max_pinned}`}
                       </Text>
                     </VStack>
                   </Card>
@@ -600,7 +752,12 @@ export function KnowledgeMemoryView({
                 </StackItem>
               </HStack>
 
-              <HStack gap={3} hAlign="between" vAlign="center" wrap="wrap" width="100%">
+              <HStack
+                gap={3}
+                hAlign="between"
+                vAlign="center"
+                wrap="wrap"
+                width="100%">
                 <StackItem size="fill">
                   <TextInput
                     label="Search rules"
@@ -624,6 +781,8 @@ export function KnowledgeMemoryView({
                       next === 'fact' ||
                       next === 'rule' ||
                       next === 'pinned' ||
+                      next === 'expired' ||
+                      next === 'unused' ||
                       next === 'paused'
                     ) {
                       setFilterMode(next);
@@ -633,6 +792,22 @@ export function KnowledgeMemoryView({
                   <ToggleButton value="fact" label="Facts" />
                   <ToggleButton value="rule" label="Rules" />
                   <ToggleButton value="pinned" label="Pinned" />
+                  <ToggleButton
+                    value="expired"
+                    label={
+                      summary.expired > 0
+                        ? `Expired (${summary.expired})`
+                        : 'Expired'
+                    }
+                  />
+                  <ToggleButton
+                    value="unused"
+                    label={
+                      summary.unused > 0
+                        ? `Unused (${summary.unused})`
+                        : 'Unused'
+                    }
+                  />
                   <ToggleButton value="paused" label="Paused" />
                 </ToggleButtonGroup>
               </HStack>
@@ -654,7 +829,20 @@ export function KnowledgeMemoryView({
 
               <Divider />
 
-              <KnowledgeTestSimulator workbooks={workbooks} />
+              <KnowledgeTestSimulator
+                workbooks={workbooks}
+                onEditEntry={openEditEntry}
+              />
+
+              <KnowledgeImportDialog
+                isOpen={isImportOpen}
+                onOpenChange={setIsImportOpen}
+                onImported={({importedCount, skippedCount}) => {
+                  const msg = `Imported ${importedCount} verified rule(s)${skippedCount > 0 ? ` (${skippedCount} duplicate(s) skipped)` : ''}.`;
+                  setStatusBanner({type: 'success', message: msg});
+                  reloadEntries();
+                }}
+              />
 
               <ConfirmDialog
                 isOpen={entryPendingDelete != null}

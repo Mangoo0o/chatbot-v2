@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import logging
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
@@ -14,8 +14,10 @@ from sqlalchemy.orm import Session
 from app.auth import require_admin
 from app.database import get_db
 from app.knowledge_service import (
+    MAX_PINNED_RULES_IN_PROMPT,
     KnowledgeConflictProbe,
     VerifiedKnowledgeItem,
+    build_smart_rule_draft,
     knowledge_service,
 )
 from app.models import User, VerifiedKnowledge
@@ -72,6 +74,25 @@ def _normalize_workbook_scope(raw: str) -> str:
     return sanitize_mention_key(trimmed) if trimmed else ""
 
 
+_ROLE_RANK = {"user": 0, "staff": 1, "admin": 2}
+
+
+def _clamp_access_to_workbook(access_scope: str, clean_wb: str) -> str:
+    """Never lets a workbook-scoped rule be visible to a wider audience than its sheet."""
+    if not clean_wb:
+        return access_scope
+    wb_low = clean_wb.lower()
+    for wb in sheet_service.get_cached_workbooks():
+        if str(wb.get("mentionKey", "")).strip().lower() == wb_low:
+            wb_access = str(wb.get("accessScope", "admin")).strip().lower()
+            if wb_access not in _ROLE_RANK:
+                wb_access = "admin"
+            if _ROLE_RANK.get(access_scope, 0) < _ROLE_RANK[wb_access]:
+                return wb_access
+            return access_scope
+    return access_scope
+
+
 class KnowledgeEntryCreate(BaseModel):
     """Payload for Admin creation of a verified answer or interpretation rule."""
 
@@ -117,7 +138,9 @@ class KnowledgeTestRequest(BaseModel):
 
     query: str = Field(..., min_length=1, max_length=2000)
     role: Literal["user", "staff", "admin"] = Field(default="user")
-    workbook_keys: list[str] = Field(default_factory=list)
+    workbook_keys: list[Annotated[str, Field(max_length=128)]] = Field(
+        default_factory=list, max_length=20
+    )
 
 
 class KnowledgeSimilarEntryOut(BaseModel):
@@ -192,11 +215,57 @@ class KnowledgeTestMatchOut(BaseModel):
     entry: KnowledgeEntryOut
 
 
+class KnowledgeTestDiagnosticOut(BaseModel):
+    """Plain-English explanation for why a candidate rule did not fire."""
+
+    score: float
+    reason_code: str
+    reason: str
+    entry: KnowledgeEntryOut
+
+
 class KnowledgeTestResponse(BaseModel):
-    """Dry-run simulation result showing pinned and query-matched rules."""
+    """Dry-run simulation result showing pinned, matched, and near-miss/blocked rules."""
 
     pinned: list[KnowledgeEntryOut]
     matched: list[KnowledgeTestMatchOut]
+    near_misses: list[KnowledgeTestDiagnosticOut] = Field(default_factory=list)
+
+
+class SmartRuleDraftRequest(BaseModel):
+    """Plain-English correction note to auto-draft into a structured VerifiedKnowledge entry."""
+
+    note: str = Field(..., min_length=2, max_length=2000)
+    question: str = Field(default="", max_length=2000)
+    wrong_answer: str = Field(default="", max_length=4000)
+    workbook_scope: str = Field(default="", max_length=128)
+
+
+class SmartRuleDraftResponse(BaseModel):
+    """Structured draft produced from an Admin's plain-English note."""
+
+    title: str
+    entry_type: Literal["fact", "rule"]
+    question_pattern: str
+    verified_answer: str
+    workbook_scope: str
+    access_scope: Literal["user", "staff", "admin"]
+    is_pinned: bool
+    rationale: str
+
+
+class KnowledgeBulkImportRequest(BaseModel):
+    """Payload for importing a JSON backup of Admin-verified rules."""
+
+    entries: list[KnowledgeEntryCreate] = Field(..., min_length=1, max_length=50)
+
+
+class KnowledgeBulkImportResponse(BaseModel):
+    """Result envelope after importing Admin-verified rules."""
+
+    imported_count: int
+    skipped_count: int
+    entries: list[KnowledgeEntryOut]
 
 
 def _ensure_hydrated(db: Session) -> list[VerifiedKnowledgeItem]:
@@ -283,6 +352,13 @@ def list_verified_knowledge(
             for i in all_items
             if i.is_pinned and i.is_active and not i.is_expired()
         ),
+        "max_pinned": MAX_PINNED_RULES_IN_PROMPT,
+        "expired": sum(1 for i in all_items if i.is_expired()),
+        "unused": sum(
+            1
+            for i in all_items
+            if i.is_active and not i.is_expired() and i.usage_count == 0
+        ),
         "total_hits": sum(i.usage_count for i in all_items),
     }
 
@@ -352,7 +428,7 @@ def create_verified_knowledge(
         wrong_answer=payload.wrong_answer.strip(),
         verified_answer=clean_answer,
         workbook_scope=clean_wb,
-        access_scope=payload.access_scope,
+        access_scope=_clamp_access_to_workbook(payload.access_scope, clean_wb),
         is_pinned=payload.is_pinned,
         is_active=payload.is_active,
         expires_at=parsed_expiry,
@@ -514,6 +590,13 @@ def test_knowledge_match(
         role=payload.role,
         active_workbook_keys=wb_keys,
     )
+    near_misses = knowledge_service.explain_query_diagnostics(
+        query=payload.query,
+        role=payload.role,
+        active_workbook_keys=wb_keys,
+        matched_ids={item.id for _, item in matched},
+        pinned_ids={item.id for item in pinned},
+    )
     return KnowledgeTestResponse(
         pinned=[KnowledgeEntryOut(**item.to_dict()) for item in pinned],
         matched=[
@@ -521,5 +604,107 @@ def test_knowledge_match(
                 score=score, entry=KnowledgeEntryOut(**item.to_dict())
             )
             for score, item in matched
+        ],
+        near_misses=[
+            KnowledgeTestDiagnosticOut(
+                score=diag["score"],
+                reason_code=diag["reason_code"],
+                reason=diag["reason"],
+                entry=KnowledgeEntryOut(**diag["entry"]),
+            )
+            for diag in near_misses
+        ],
+    )
+
+
+@router.post("/draft", response_model=SmartRuleDraftResponse)
+def draft_smart_rule(
+    payload: SmartRuleDraftRequest,
+    _admin: User = Depends(require_admin),
+) -> SmartRuleDraftResponse:
+    """Converts a plain-English Admin note into a ready-to-review rule draft (0 API tokens)."""
+    if len(payload.note.strip()) < 2:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Please describe the rule in at least a few words.",
+        )
+    draft = build_smart_rule_draft(
+        payload.note,
+        question=payload.question,
+        wrong_answer=payload.wrong_answer,
+        workbook_scope=payload.workbook_scope,
+        available_workbooks=sheet_service.get_cached_workbooks(),
+    )
+    return SmartRuleDraftResponse(**draft)
+
+
+@router.post(
+    "/import",
+    response_model=KnowledgeBulkImportResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def import_verified_knowledge(
+    payload: KnowledgeBulkImportRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_admin),
+) -> KnowledgeBulkImportResponse:
+    """Bulk-imports up to 50 verified rules from a JSON backup, skipping exact duplicates."""
+    existing = knowledge_service.sync_from_db(db)
+    existing_keys = {
+        (item.title.strip().lower(), item.workbook_scope.strip().lower())
+        for item in existing
+    }
+    created_rows: list[VerifiedKnowledge] = []
+    skipped = 0
+
+    for item in payload.entries:
+        clean_title = item.title.strip()
+        clean_answer = item.verified_answer.strip()
+        if len(clean_title) < 2 or len(clean_answer) < 2:
+            skipped += 1
+            continue
+        clean_wb = _normalize_workbook_scope(item.workbook_scope)
+        dedup_key = (clean_title.lower(), clean_wb.lower())
+        if dedup_key in existing_keys:
+            skipped += 1
+            continue
+        existing_keys.add(dedup_key)
+        row = VerifiedKnowledge(
+            title=clean_title,
+            entry_type=item.entry_type,
+            question_pattern=item.question_pattern.strip(),
+            wrong_answer=item.wrong_answer.strip(),
+            verified_answer=clean_answer,
+            workbook_scope=clean_wb,
+            access_scope=_clamp_access_to_workbook(item.access_scope, clean_wb),
+            is_pinned=item.is_pinned,
+            is_active=item.is_active,
+            expires_at=_parse_expires_at(item.expires_at),
+            created_by=current_user.email,
+            updated_by=current_user.email,
+        )
+        db.add(row)
+        created_rows.append(row)
+
+    if created_rows:
+        try:
+            db.commit()
+            for r in created_rows:
+                db.refresh(r)
+        except SQLAlchemyError as exc:
+            db.rollback()
+            logger.error("Failed importing VerifiedKnowledge entries: %s", exc)
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Database error while importing verified rules.",
+            ) from exc
+        knowledge_service.sync_from_db(db)
+
+    return KnowledgeBulkImportResponse(
+        imported_count=len(created_rows),
+        skipped_count=skipped,
+        entries=[
+            KnowledgeEntryOut(**VerifiedKnowledgeItem.from_orm(r).to_dict())
+            for r in created_rows
         ],
     )

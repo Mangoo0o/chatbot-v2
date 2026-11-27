@@ -110,6 +110,41 @@ export interface KnowledgeConflictCandidate {
   similarity: number;
 }
 
+export interface KnowledgeSummary {
+  total: number;
+  active: number;
+  pinned: number;
+  max_pinned?: number;
+  expired?: number;
+  unused?: number;
+  total_hits: number;
+}
+
+export interface KnowledgeTestDiagnostic {
+  score: number;
+  reason_code:
+    | 'paused'
+    | 'expired'
+    | 'rbac_blocked'
+    | 'workbook_scope'
+    | 'pin_limit'
+    | 'low_score'
+    | string;
+  reason: string;
+  entry: VerifiedKnowledgeEntry;
+}
+
+export interface SmartRuleDraftResponse {
+  title: string;
+  entry_type: 'fact' | 'rule';
+  question_pattern: string;
+  verified_answer: string;
+  workbook_scope: string;
+  access_scope: UserRole;
+  is_pinned: boolean;
+  rationale: string;
+}
+
 export type FeedbackReasonTag =
   | 'wrong_count'
   | 'wrong_sheet'
@@ -137,6 +172,24 @@ export interface FeedbackQueueItem extends Record<string, unknown> {
   updated_at: string | null;
 }
 
+export interface RecurringFeedbackCluster {
+  key: string;
+  workbook_scope: string;
+  reason_tag: string;
+  count: number;
+  sample_question: string;
+  feedback_ids: string[];
+}
+
+export interface FeedbackTriggerTestResult {
+  triggered: boolean;
+  probability: number;
+  confidence: number;
+  trigger_phrase: string;
+  bias: number;
+  matched_features: Array<{raw_key?: string; feature: string; weight: number}>;
+}
+
 export interface FeedbackModelSummary {
   total: number;
   total_likes: number;
@@ -145,8 +198,9 @@ export interface FeedbackModelSummary {
   open_triage_count: number;
   satisfaction_rate: number;
   sgd_training_samples: number;
-  top_learned_triggers: Array<{feature: string; weight: number}>;
+  top_learned_triggers: Array<{raw_key?: string; feature: string; weight: number}>;
   corpus_bandit_weights: Array<{section_id: string; multiplier: number}>;
+  recurring_issues?: RecurringFeedbackCluster[];
 }
 
 export interface ChatTurn {

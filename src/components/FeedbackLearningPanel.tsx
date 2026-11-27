@@ -5,6 +5,8 @@ import {Card} from '@astryxdesign/core/Card';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Token} from '@astryxdesign/core/Token';
 import {Table, proportional, type TableColumn} from '@astryxdesign/core/Table';
+import {TextInput} from '@astryxdesign/core/TextInput';
+import {Selector} from '@astryxdesign/core/Selector';
 import {
   ToggleButton,
   ToggleButtonGroup,
@@ -16,15 +18,22 @@ import {useAnnounce} from '@astryxdesign/core/hooks';
 import {
   AcademicCapIcon,
   ArrowPathIcon,
+  ArrowUturnLeftIcon,
   CheckIcon,
-  SparklesIcon,
+  EyeIcon,
+  FireIcon,
+  MagnifyingGlassIcon,
   XMarkIcon,
 } from '@heroicons/react/24/outline';
 import type {
   FeedbackModelSummary,
   FeedbackQueueItem,
   GoogleSheetWorkbookConfig,
+  RecurringFeedbackCluster,
 } from '../data/clinicalData';
+import {ConfirmDialog} from './ConfirmDialog';
+import {FeedbackMlControlsCard} from './FeedbackMlControlsCard';
+import {FeedbackReviewDialog} from './FeedbackReviewDialog';
 import type {TeachCorrectionDraft} from './TeachCorrectionDialog';
 
 export interface FeedbackLearningPanelProps {
@@ -44,6 +53,7 @@ const DEFAULT_SUMMARY: FeedbackModelSummary = {
   sgd_training_samples: 0,
   top_learned_triggers: [],
   corpus_bandit_weights: [],
+  recurring_issues: [],
 };
 
 function formatReasonLabel(reasonTag: string): string {
@@ -59,7 +69,9 @@ function formatReasonLabel(reasonTag: string): string {
     case 'too_verbose':
       return 'Too Verbose';
     case 'implicit_dissatisfaction':
-      return 'Trigger Phrase';
+      return 'Auto-Detected';
+    case 'general':
+      return 'General Issue';
     default:
       return '';
   }
@@ -89,9 +101,16 @@ export function FeedbackLearningPanel({
   const [filterMode, setFilterMode] = useState<
     'open' | 'implicit' | 'down' | 'up' | 'all'
   >('open');
+  const [searchText, setSearchText] = useState<string>('');
+  const [workbookFilter, setWorkbookFilter] = useState<string>('__all__');
   const [statusBanner, setStatusBanner] = useState<
     {type: 'success' | 'warning' | 'error'; message: string} | undefined
   >(undefined);
+  const [reviewingItem, setReviewingItem] = useState<FeedbackQueueItem | null>(
+    null,
+  );
+  const [isBulkDismissOpen, setIsBulkDismissOpen] = useState<boolean>(false);
+  const [isBulkUpdating, setIsBulkUpdating] = useState<boolean>(false);
 
   const fetchAbortRef = useRef<AbortController | null>(null);
   const actionAbortRef = useRef<AbortController | null>(null);
@@ -127,7 +146,7 @@ export function FeedbackLearningPanel({
             return;
           }
           const msg =
-            err.detail ?? `Failed to load ML feedback (HTTP ${res.status}).`;
+            err.detail ?? `Failed to load feedback queue (HTTP ${res.status}).`;
           setStatusBanner({type: 'error', message: msg});
           announce(msg);
           return;
@@ -144,12 +163,12 @@ export function FeedbackLearningPanel({
           setItems(data.items);
         }
         if (data.summary) {
-          setSummary(data.summary);
+          setSummary({...DEFAULT_SUMMARY, ...data.summary});
           onOpenTriageCountRef.current?.(data.summary.open_triage_count);
         }
       } catch (err) {
         if (!(err instanceof DOMException && err.name === 'AbortError')) {
-          const msg = 'Unable to reach server to load ML feedback telemetry.';
+          const msg = 'Unable to reach server to load feedback telemetry.';
           setStatusBanner({type: 'error', message: msg});
           announce(msg);
         }
@@ -180,8 +199,33 @@ export function FeedbackLearningPanel({
     };
   }, [fetchFeedback, refreshToken]);
 
+  const openTeachFromFeedback = useCallback(
+    (row: FeedbackQueueItem, extraResolveIds?: string[]) => {
+      const matchedWb = workbooks.find(
+        wb =>
+          wb.mentionKey.toLowerCase() ===
+          (row.workbook_scope || '').toLowerCase(),
+      );
+      onRequestOpenTeach({
+        draftKey: `fb-${row.id}-${Date.now()}`,
+        sourceFeedbackId: row.id,
+        resolveFeedbackIds: extraResolveIds,
+        questionPattern: row.question_text,
+        wrongAnswer: row.rating === 'down' ? row.answer_text : '',
+        verifiedAnswer: row.rating === 'up' ? row.answer_text : '',
+        workbookScope: matchedWb?.mentionKey ?? '',
+        accessScope: row.user_role,
+        allowReAnswer: false,
+      });
+    },
+    [onRequestOpenTeach, workbooks],
+  );
+
   const handleReviewStatus = useCallback(
-    async (target: FeedbackQueueItem, nextStatus: 'resolved' | 'dismissed') => {
+    async (
+      target: FeedbackQueueItem,
+      nextStatus: 'open' | 'resolved' | 'dismissed',
+    ) => {
       if (busyIdsRef.current.has(target.id)) {
         return;
       }
@@ -216,15 +260,16 @@ export function FeedbackLearningPanel({
           return;
         }
         const actionMsg =
-          nextStatus === 'dismissed'
-            ? target.signal_source === 'implicit_trigger'
-              ? 'Dismissed false alarm and trained Online SGD weights.'
-              : 'Dismissed feedback item from active triage.'
-            : target.signal_source === 'implicit_trigger'
-              ? 'Confirmed trigger cue and updated Online SGD & Bandit weights.'
-              : 'Confirmed feedback item and updated Bayesian Bandit weights.';
+          nextStatus === 'open'
+            ? 'Reopened feedback report for review.'
+            : nextStatus === 'dismissed'
+              ? target.signal_source === 'implicit_trigger'
+                ? 'Marked as false alarm — HAMAKA will be less likely to flag this phrase.'
+                : 'Dismissed feedback report from active queue.'
+              : 'Confirmed issue and updated HAMAKA priority weights.';
         setStatusBanner({type: 'success', message: actionMsg});
         announce(actionMsg);
+        setReviewingItem(prev => (prev?.id === target.id ? null : prev));
         reloadFeedback();
       } catch (err) {
         if (!(err instanceof DOMException && err.name === 'AbortError')) {
@@ -241,31 +286,142 @@ export function FeedbackLearningPanel({
     [announce, markBusy, reloadFeedback],
   );
 
-  const filteredItems = useMemo(
+  const workbookFilterOptions = useMemo(() => {
+    const seen = new Set<string>();
+    const opts = [
+      {value: '__all__', label: 'All Sheets'},
+      {value: '__global__', label: 'Global Chat Only'},
+    ];
+    for (const wb of workbooks) {
+      if (!seen.has(wb.mentionKey.toLowerCase())) {
+        seen.add(wb.mentionKey.toLowerCase());
+        opts.push({value: wb.mentionKey, label: `@${wb.mentionKey}`});
+      }
+    }
+    for (const item of items) {
+      const scope = (item.workbook_scope || '').trim();
+      if (scope && !seen.has(scope.toLowerCase())) {
+        seen.add(scope.toLowerCase());
+        opts.push({value: scope, label: `@${scope}`});
+      }
+    }
+    return opts;
+  }, [items, workbooks]);
+
+  const filteredItems = useMemo(() => {
+    const q = searchText.trim().toLowerCase();
+    return items.filter(item => {
+      if (filterMode === 'open') {
+        if (!(item.rating === 'down' && item.review_status === 'open')) {
+          return false;
+        }
+      } else if (filterMode === 'implicit') {
+        if (item.signal_source !== 'implicit_trigger') return false;
+      } else if (filterMode === 'down') {
+        if (item.rating !== 'down') return false;
+      } else if (filterMode === 'up') {
+        if (item.rating !== 'up') return false;
+      }
+
+      if (workbookFilter === '__global__') {
+        if (item.workbook_scope) return false;
+      } else if (workbookFilter !== '__all__') {
+        if (
+          (item.workbook_scope || '').toLowerCase() !==
+          workbookFilter.toLowerCase()
+        ) {
+          return false;
+        }
+      }
+
+      if (!q) return true;
+      const hay = `${item.question_text} ${item.answer_text} ${item.comment} ${item.workbook_scope} ${item.reason_tag}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }, [items, filterMode, searchText, workbookFilter]);
+
+  const visibleOpenIds = useMemo(
     () =>
-      items.filter(item => {
-        if (filterMode === 'open') {
-          return item.rating === 'down' && item.review_status === 'open';
-        }
-        if (filterMode === 'implicit') {
-          return item.signal_source === 'implicit_trigger';
-        }
-        if (filterMode === 'down') {
-          return item.rating === 'down';
-        }
-        if (filterMode === 'up') {
-          return item.rating === 'up';
-        }
-        return true;
-      }),
-    [items, filterMode],
+      filteredItems
+        .filter(item => item.rating === 'down' && item.review_status === 'open')
+        .map(item => item.id)
+        .slice(0, 50),
+    [filteredItems],
+  );
+
+  const handleBulkDismissVisible = async () => {
+    if (visibleOpenIds.length === 0 || isBulkUpdating) {
+      return;
+    }
+    setIsBulkUpdating(true);
+    setStatusBanner(undefined);
+    try {
+      const res = await fetch('/api/admin/feedback/bulk-review', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          feedback_ids: visibleOpenIds,
+          review_status: 'dismissed',
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        updated_count?: number;
+        detail?: string;
+      };
+      if (!res.ok) {
+        const msg =
+          data.detail ?? `Bulk dismiss failed (HTTP ${res.status}).`;
+        setStatusBanner({type: 'error', message: msg});
+        announce(msg);
+        return;
+      }
+      const count = data.updated_count ?? visibleOpenIds.length;
+      const msg = `Dismissed ${count} open report(s) and updated AI sensitivity.`;
+      setStatusBanner({type: 'success', message: msg});
+      announce(msg);
+      setIsBulkDismissOpen(false);
+      reloadFeedback();
+    } catch {
+      const msg = 'Network error while dismissing feedback reports.';
+      setStatusBanner({type: 'error', message: msg});
+      announce(msg);
+    } finally {
+      setIsBulkUpdating(false);
+    }
+  };
+
+  const handleFixRecurringCluster = useCallback(
+    (cluster: RecurringFeedbackCluster) => {
+      const matchedWb = workbooks.find(
+        wb =>
+          wb.mentionKey.toLowerCase() ===
+          (cluster.workbook_scope || '').toLowerCase(),
+      );
+      const representative = items.find(i =>
+        cluster.feedback_ids.includes(i.id),
+      );
+      onRequestOpenTeach({
+        draftKey: `cluster-${cluster.key}-${Date.now()}`,
+        sourceFeedbackId: cluster.feedback_ids[0],
+        resolveFeedbackIds: cluster.feedback_ids,
+        questionPattern:
+          representative?.question_text || cluster.sample_question,
+        wrongAnswer: representative?.answer_text || '',
+        verifiedAnswer: '',
+        workbookScope: matchedWb?.mentionKey ?? cluster.workbook_scope,
+        accessScope: representative?.user_role ?? 'user',
+        allowReAnswer: false,
+      });
+    },
+    [items, onRequestOpenTeach, workbooks],
   );
 
   const columns: TableColumn<FeedbackQueueItem>[] = useMemo(
     () => [
       {
         key: 'signal',
-        header: 'Signal & Conversation Turn',
+        header: 'Feedback & Conversation Turn',
         width: proportional(2.0),
         renderCell: row => {
           const reasonLabel = formatReasonLabel(row.reason_tag);
@@ -285,7 +441,7 @@ export function FeedbackLearningPanel({
                     row.rating === 'up'
                       ? 'Helpful'
                       : row.signal_source === 'implicit_trigger'
-                        ? `Auto-Trigger (${row.trigger_confidence}%)`
+                        ? `Auto-Detected (${row.trigger_confidence}%)`
                         : 'Disliked'
                   }
                 />
@@ -293,7 +449,7 @@ export function FeedbackLearningPanel({
                   <Token size="sm" color="gray" label={reasonLabel} />
                 ) : null}
                 {row.review_status === 'dismissed' ? (
-                  <Token size="sm" color="gray" label="Dismissed" />
+                  <Token size="sm" color="gray" label="False Alarm" />
                 ) : row.review_status === 'resolved' &&
                   row.rating === 'down' ? (
                   <Token size="sm" color="teal" label="Resolved" />
@@ -316,8 +472,8 @@ export function FeedbackLearningPanel({
       },
       {
         key: 'scope',
-        header: 'Role & Scope',
-        width: proportional(0.85),
+        header: 'Role & Sheet',
+        width: proportional(0.8),
         renderCell: row => (
           <VStack gap={0.5}>
             <Text type="supporting" weight="semibold">
@@ -336,42 +492,34 @@ export function FeedbackLearningPanel({
       },
       {
         key: 'actions',
-        header: 'Admin Triage',
-        width: proportional(0.9),
+        header: 'Admin Actions',
+        width: proportional(1.05),
         renderCell: row => {
-          const matchedWb = workbooks.find(
-            wb =>
-              wb.mentionKey.toLowerCase() ===
-              (row.workbook_scope || '').toLowerCase(),
-          );
           const qSummary = summarizeQuestionForA11y(row.question_text);
           const isRowBusy = busyIds.has(row.id);
           return (
-            <HStack gap={1} vAlign="center">
+            <HStack gap={1} vAlign="center" wrap="wrap">
               <IconButton
-                label={`Promote "${qSummary}" to verified rule`}
-                tooltip="Promote to Verified Rule"
+                label={`View full conversation for "${qSummary}"`}
+                tooltip="View full question & reply"
+                variant="ghost"
+                size="sm"
+                icon={<Icon icon={EyeIcon} size="sm" />}
+                onClick={() => setReviewingItem(row)}
+              />
+              <IconButton
+                label={`Teach fix for "${qSummary}"`}
+                tooltip="Teach Fix (Create Rule)"
                 variant="ghost"
                 size="sm"
                 icon={<Icon icon={AcademicCapIcon} size="sm" />}
                 isDisabled={isRowBusy}
-                onClick={() =>
-                  onRequestOpenTeach({
-                    draftKey: `fb-${row.id}-${Date.now()}`,
-                    sourceFeedbackId: row.id,
-                    questionPattern: row.question_text,
-                    wrongAnswer: row.rating === 'down' ? row.answer_text : '',
-                    verifiedAnswer: row.rating === 'up' ? row.answer_text : '',
-                    workbookScope: matchedWb?.mentionKey ?? '',
-                    accessScope: row.user_role,
-                    allowReAnswer: false,
-                  })
-                }
+                onClick={() => openTeachFromFeedback(row)}
               />
               {row.review_status !== 'resolved' ? (
                 <IconButton
-                  label={`Confirm feedback for "${qSummary}"`}
-                  tooltip="Confirm & mark resolved"
+                  label={`Confirm issue for "${qSummary}"`}
+                  tooltip="Confirm issue"
                   variant="ghost"
                   size="sm"
                   icon={<Icon icon={CheckIcon} size="sm" />}
@@ -383,8 +531,8 @@ export function FeedbackLearningPanel({
               ) : null}
               {row.rating === 'down' && row.review_status !== 'dismissed' ? (
                 <IconButton
-                  label={`Dismiss false alarm for "${qSummary}"`}
-                  tooltip="Dismiss false alarm"
+                  label={`Mark false alarm for "${qSummary}"`}
+                  tooltip="False alarm (ignore)"
                   variant="ghost"
                   size="sm"
                   icon={<Icon icon={XMarkIcon} size="sm" />}
@@ -394,25 +542,45 @@ export function FeedbackLearningPanel({
                   }}
                 />
               ) : null}
+              {row.review_status !== 'open' ? (
+                <IconButton
+                  label={`Reopen feedback for "${qSummary}"`}
+                  tooltip="Reopen / Undo"
+                  variant="ghost"
+                  size="sm"
+                  icon={<Icon icon={ArrowUturnLeftIcon} size="sm" />}
+                  isDisabled={isRowBusy}
+                  onClick={() => {
+                    void handleReviewStatus(row, 'open');
+                  }}
+                />
+              ) : null}
             </HStack>
           );
         },
       },
     ],
-    [busyIds, handleReviewStatus, onRequestOpenTeach, workbooks],
+    [busyIds, handleReviewStatus, openTeachFromFeedback],
   );
+
+  const recurringIssues = summary.recurring_issues ?? [];
 
   return (
     <VStack gap={5} width="100%">
-      <HStack gap={3} hAlign="between" vAlign="center" wrap="wrap" width="100%">
+      <HStack
+        gap={3}
+        hAlign="between"
+        vAlign="center"
+        wrap="wrap"
+        width="100%">
         <VStack gap={0.5}>
-          <Heading level={2}>Online ML Feedback & Triage Queue</Heading>
+          <Heading level={2}>Feedback & AI Learning Queue</Heading>
           <Text type="supporting" color="secondary">
-            Admin-gated Bayesian Bandit chunk reranking, bilingual trigger-word detection, and anti-poisoning triage.
+            Review user ratings and auto-detected complaints, turn recurring issues into Verified Rules, and tune AI sensitivity.
           </Text>
         </VStack>
         <Button
-          label="Refresh Telemetry"
+          label="Refresh"
           variant="ghost"
           size="sm"
           icon={<Icon icon={ArrowPathIcon} size="sm" />}
@@ -460,7 +628,7 @@ export function FeedbackLearningPanel({
           <Card variant="muted" padding={4}>
             <VStack gap={0.5}>
               <Text type="supporting" color="secondary">
-                Auto-Trigger Cues
+                Auto-Detected Complaints
               </Text>
               <Text type="large" weight="semibold" hasTabularNumbers>
                 {String(summary.implicit_triggers)}
@@ -472,7 +640,7 @@ export function FeedbackLearningPanel({
           <Card variant="muted" padding={4}>
             <VStack gap={0.5}>
               <Text type="supporting" color="secondary">
-                Open Triage Queue
+                Needs Admin Review
               </Text>
               <Text type="large" weight="semibold" hasTabularNumbers>
                 {String(summary.open_triage_count)}
@@ -482,89 +650,165 @@ export function FeedbackLearningPanel({
         </StackItem>
       </HStack>
 
-      <Card variant="muted" padding={4}>
-        <VStack gap={3} width="100%">
-          <HStack gap={2} vAlign="center" hAlign="between" wrap="wrap">
+      {recurringIssues.length > 0 ? (
+        <Card variant="muted" padding={4}>
+          <VStack gap={3} width="100%">
             <HStack gap={2} vAlign="center">
-              <Icon icon={SparklesIcon} size="sm" color="accent" />
-              <Heading level={3}>Active Online ML Weights</Heading>
+              <Icon icon={FireIcon} size="sm" color="accent" />
+              <Heading level={3}>Top Recurring Open Issues</Heading>
             </HStack>
-            <Text type="supporting" color="secondary" hasTabularNumbers>
-              {`${summary.sgd_training_samples} Online SGD update(s)`}
-            </Text>
-          </HStack>
-          <VStack gap={1.5} width="100%">
             <Text type="supporting" color="secondary">
-              Learned Trigger Phrases (Online L2 Logistic SGD + Bilingual Seed Priors):
+              Open reports grouped by sheet and issue type. Fix an entire group with one Verified Rule.
             </Text>
-            {summary.top_learned_triggers.length > 0 ? (
-              <HStack gap={1} wrap="wrap">
-                {summary.top_learned_triggers.map(item => (
-                  <Token
-                    key={item.feature}
-                    size="sm"
-                    color="orange"
-                    label={`${item.feature} (+${item.weight})`}
-                  />
-                ))}
-              </HStack>
-            ) : (
-              <Text type="supporting" color="secondary">
-                Using calibrated English/Tagalog dissatisfaction priors (e.g., &quot;wrong answer&quot;, &quot;recheck&quot;, &quot;mali yung sagot mo&quot;, &quot;bilangin mo ulit&quot;). Admin confirmation or dismissal updates SGD weights live.
-              </Text>
-            )}
-          </VStack>
-
-          {summary.corpus_bandit_weights.length > 0 ? (
-            <VStack gap={1.5} width="100%">
-              <Text type="supporting" color="secondary">
-                Bayesian Bandit Reference Section Multipliers:
-              </Text>
-              <HStack gap={1} wrap="wrap">
-                {summary.corpus_bandit_weights.map(item => (
-                  <Token
-                    key={item.section_id}
-                    size="sm"
-                    color={item.multiplier >= 1 ? 'teal' : 'red'}
-                    label={`${item.section_id} (${item.multiplier}x)`}
-                  />
-                ))}
-              </HStack>
+            <VStack gap={2} width="100%">
+              {recurringIssues.map(cluster => (
+                <Card key={cluster.key} variant="default" padding={3}>
+                  <HStack
+                    gap={2}
+                    hAlign="between"
+                    vAlign="center"
+                    wrap="wrap"
+                    width="100%">
+                    <StackItem size="fill">
+                      <VStack gap={0.5}>
+                        <HStack gap={1.5} vAlign="center" wrap="wrap">
+                          <Token
+                            size="sm"
+                            color="red"
+                            label={`${cluster.count} open report${cluster.count === 1 ? '' : 's'}`}
+                          />
+                          <Text type="label" weight="semibold">
+                            {cluster.workbook_scope
+                              ? `@${cluster.workbook_scope}`
+                              : 'Global Chat'}
+                          </Text>
+                          <Text type="supporting" color="secondary">
+                            {`· ${formatReasonLabel(cluster.reason_tag) || 'General Issue'}`}
+                          </Text>
+                        </HStack>
+                        {cluster.sample_question ? (
+                          <Text
+                            type="supporting"
+                            color="secondary"
+                            maxLines={1}>
+                            {`Sample: ${cluster.sample_question}`}
+                          </Text>
+                        ) : null}
+                      </VStack>
+                    </StackItem>
+                    <HStack gap={1.5} vAlign="center">
+                      <Button
+                        label="Filter"
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => {
+                          setFilterMode('open');
+                          setWorkbookFilter(
+                            cluster.workbook_scope
+                              ? cluster.workbook_scope
+                              : '__global__',
+                          );
+                        }}
+                      />
+                      <Button
+                        label={`Teach & Resolve All (${cluster.count})`}
+                        variant="secondary"
+                        size="sm"
+                        icon={<Icon icon={AcademicCapIcon} size="sm" />}
+                        onClick={() => handleFixRecurringCluster(cluster)}
+                      />
+                    </HStack>
+                  </HStack>
+                </Card>
+              ))}
             </VStack>
-          ) : null}
-        </VStack>
-      </Card>
+          </VStack>
+        </Card>
+      ) : null}
 
-      <HStack gap={3} hAlign="between" vAlign="center" wrap="wrap" width="100%">
-        <Text type="supporting" color="secondary">
-          Only Admin-approved signals update permanent Verified Memory, Online SGD, and global Bandit weights.
-        </Text>
-        <ToggleButtonGroup
-          label="Filter ML feedback queue"
-          type="single"
-          size="sm"
-          value={filterMode}
-          onChange={next => {
-            if (
-              next === 'open' ||
-              next === 'implicit' ||
-              next === 'down' ||
-              next === 'up' ||
-              next === 'all'
-            ) {
-              setFilterMode(next);
-            }
-          }}>
-          <ToggleButton
-            value="open"
-            label={`Open (${summary.open_triage_count})`}
+      <FeedbackMlControlsCard
+        summary={summary}
+        onModelChanged={msg => {
+          setStatusBanner({type: 'success', message: msg});
+          reloadFeedback();
+        }}
+      />
+
+      <VStack gap={2} width="100%">
+        <HStack
+          gap={3}
+          hAlign="between"
+          vAlign="center"
+          wrap="wrap"
+          width="100%">
+          <StackItem size="fill">
+            <TextInput
+              label="Search feedback queue"
+              isLabelHidden
+              value={searchText}
+              onChange={setSearchText}
+              placeholder="Search question, answer, comment, or @Workbook…"
+              startIcon={MagnifyingGlassIcon}
+              hasClear
+              width="100%"
+            />
+          </StackItem>
+          <Selector
+            label="Filter by sheet"
+            isLabelHidden
+            value={workbookFilter}
+            options={workbookFilterOptions}
+            onChange={next => setWorkbookFilter(next ?? '__all__')}
+            width={210}
           />
-          <ToggleButton value="implicit" label="Auto-Triggered" />
-          <ToggleButton value="down" label="Disliked" />
-          <ToggleButton value="up" label="Helpful" />
-          <ToggleButton value="all" label="All" />
-        </ToggleButtonGroup>
-      </HStack>
+          {visibleOpenIds.length > 1 ? (
+            <Button
+              label={`Dismiss Visible (${visibleOpenIds.length})`}
+              variant="ghost"
+              size="sm"
+              icon={<Icon icon={XMarkIcon} size="sm" />}
+              isDisabled={isBulkUpdating}
+              onClick={() => setIsBulkDismissOpen(true)}
+            />
+          ) : null}
+        </HStack>
+
+        <HStack
+          gap={3}
+          hAlign="between"
+          vAlign="center"
+          wrap="wrap"
+          width="100%">
+          <Text type="supporting" color="secondary">
+            Only Admin-approved reviews update permanent rules and AI weights. Click the eye icon to inspect full text.
+          </Text>
+          <ToggleButtonGroup
+            label="Filter feedback queue"
+            type="single"
+            size="sm"
+            value={filterMode}
+            onChange={next => {
+              if (
+                next === 'open' ||
+                next === 'implicit' ||
+                next === 'down' ||
+                next === 'up' ||
+                next === 'all'
+              ) {
+                setFilterMode(next);
+              }
+            }}>
+            <ToggleButton
+              value="open"
+              label={`Open (${summary.open_triage_count})`}
+            />
+            <ToggleButton value="implicit" label="Auto-Detected" />
+            <ToggleButton value="down" label="Disliked" />
+            <ToggleButton value="up" label="Helpful" />
+            <ToggleButton value="all" label="All" />
+          </ToggleButtonGroup>
+        </HStack>
+      </VStack>
 
       {filteredItems.length === 0 ? (
         <Card variant="muted" padding={5}>
@@ -580,6 +824,34 @@ export function FeedbackLearningPanel({
       ) : (
         <Table data={filteredItems} columns={columns} idKey="id" />
       )}
+
+      <FeedbackReviewDialog
+        item={reviewingItem}
+        reasonLabel={
+          reviewingItem ? formatReasonLabel(reviewingItem.reason_tag) : ''
+        }
+        isBusy={reviewingItem != null && busyIds.has(reviewingItem.id)}
+        onClose={() => setReviewingItem(null)}
+        onTeachFix={item => openTeachFromFeedback(item)}
+        onUpdateStatus={(item, nextStatus) => {
+          void handleReviewStatus(item, nextStatus);
+        }}
+      />
+
+      <ConfirmDialog
+        isOpen={isBulkDismissOpen}
+        onOpenChange={open => {
+          if (!isBulkUpdating) {
+            setIsBulkDismissOpen(open);
+          }
+        }}
+        title={`Dismiss ${visibleOpenIds.length} open feedback report(s)?`}
+        description="These open reports will be marked as false alarms and removed from the active queue. You can reopen any item later from the All tab."
+        confirmLabel="Dismiss All Visible"
+        isDestructive
+        isLoading={isBulkUpdating}
+        onConfirm={handleBulkDismissVisible}
+      />
     </VStack>
   );
 }

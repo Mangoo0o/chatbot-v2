@@ -3,14 +3,17 @@ import {VStack, HStack, StackItem} from '@astryxdesign/core/Layout';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {Card} from '@astryxdesign/core/Card';
 import {Banner} from '@astryxdesign/core/Banner';
+import {Token} from '@astryxdesign/core/Token';
 import {TextInput} from '@astryxdesign/core/TextInput';
 import {Selector} from '@astryxdesign/core/Selector';
 import {Button} from '@astryxdesign/core/Button';
 import {Icon} from '@astryxdesign/core/Icon';
+import {Divider} from '@astryxdesign/core/Divider';
 import {useAnnounce} from '@astryxdesign/core/hooks';
-import {BeakerIcon} from '@heroicons/react/24/outline';
+import {BeakerIcon, PencilSquareIcon} from '@heroicons/react/24/outline';
 import type {
   GoogleSheetWorkbookConfig,
+  KnowledgeTestDiagnostic,
   UserRole,
   VerifiedKnowledgeEntry,
 } from '../data/clinicalData';
@@ -18,14 +21,37 @@ import type {
 interface KnowledgeTestResult {
   pinned: VerifiedKnowledgeEntry[];
   matched: Array<{score: number; entry: VerifiedKnowledgeEntry}>;
+  near_misses?: KnowledgeTestDiagnostic[];
 }
 
 export interface KnowledgeTestSimulatorProps {
   workbooks: GoogleSheetWorkbookConfig[];
+  onEditEntry?: (entry: VerifiedKnowledgeEntry) => void;
+}
+
+function getReasonBadge(reasonCode: string): {
+  label: string;
+  color: 'orange' | 'red' | 'gray' | 'purple';
+} {
+  switch (reasonCode) {
+    case 'paused':
+      return {label: 'Paused', color: 'gray'};
+    case 'expired':
+      return {label: 'Expired', color: 'orange'};
+    case 'rbac_blocked':
+      return {label: 'Role Blocked', color: 'red'};
+    case 'workbook_scope':
+      return {label: 'Different Sheet', color: 'purple'};
+    case 'pin_limit':
+      return {label: 'Pin Cap (10)', color: 'orange'};
+    default:
+      return {label: 'Low Match', color: 'gray'};
+  }
 }
 
 export function KnowledgeTestSimulator({
   workbooks,
+  onEditEntry,
 }: KnowledgeTestSimulatorProps) {
   const announce = useAnnounce();
   const [testQuery, setTestQuery] = useState<string>('');
@@ -76,8 +102,9 @@ export function KnowledgeTestSimulator({
       const data = (await res.json()) as KnowledgeTestResult;
       if (!controller.signal.aborted) {
         setTestResult(data);
+        const nearCount = data.near_misses?.length ?? 0;
         announce(
-          `${data.pinned.length} pinned and ${data.matched.length} matched rules`,
+          `${data.pinned.length} pinned, ${data.matched.length} matched, and ${nearCount} blocked or near-miss rules`,
         );
       }
     } catch (err) {
@@ -94,6 +121,8 @@ export function KnowledgeTestSimulator({
     }
   };
 
+  const nearMisses = testResult?.near_misses ?? [];
+
   return (
     <Card variant="muted" padding={4}>
       <form
@@ -106,7 +135,7 @@ export function KnowledgeTestSimulator({
             <Heading level={3}>Test Match Simulator (0 API Tokens)</Heading>
           </HStack>
           <Text type="supporting" color="secondary">
-            Preview which pinned and semantically matched rules fire for any role and question before going live.
+            Preview which rules fire for any user role and question — and see exact reasons why other rules did not fire.
           </Text>
           {testError ? (
             <Banner status="error" title={testError} collapsible={false} />
@@ -165,25 +194,146 @@ export function KnowledgeTestSimulator({
           </HStack>
 
           {testResult ? (
-            <VStack gap={2} width="100%">
-              <Text type="supporting" weight="semibold">
-                {`Pinned in Static Prefix (${testResult.pinned.length}) · Dynamic Matches (${testResult.matched.length})`}
-              </Text>
-              {testResult.pinned.map(item => (
-                <Text key={`pin-${item.id}`} type="supporting">
-                  {`[PINNED · ${item.access_scope.toUpperCase()}] ${item.title} => ${item.verified_answer}`}
+            <VStack gap={3} width="100%">
+              <VStack gap={2} width="100%">
+                <Text type="label" weight="semibold">
+                  {`Rules That Will Fire · Pinned (${testResult.pinned.length}) · Matched (${testResult.matched.length})`}
                 </Text>
-              ))}
-              {testResult.matched.map(hit => (
-                <Text key={`hit-${hit.entry.id}`} type="supporting">
-                  {`[MATCH ${hit.score} · ${hit.entry.access_scope.toUpperCase()}] ${hit.entry.title} => ${hit.entry.verified_answer}`}
-                </Text>
-              ))}
-              {testResult.pinned.length === 0 &&
-              testResult.matched.length === 0 ? (
-                <Text type="supporting" color="secondary">
-                  No verified rules fired for this query and role.
-                </Text>
+                {testResult.pinned.map(item => (
+                  <Card key={`pin-${item.id}`} variant="default" padding={3}>
+                    <HStack gap={2} hAlign="between" vAlign="start" wrap="wrap">
+                      <StackItem size="fill">
+                        <VStack gap={0.5}>
+                          <HStack gap={1.5} vAlign="center" wrap="wrap">
+                            <Token size="sm" color="teal" label="Pinned" />
+                            <Text type="label" weight="semibold">
+                              {item.title}
+                            </Text>
+                            <Text type="supporting" color="secondary">
+                              {`· ${item.access_scope.toUpperCase()}`}
+                            </Text>
+                          </HStack>
+                          <Text type="supporting" color="secondary">
+                            {item.verified_answer}
+                          </Text>
+                        </VStack>
+                      </StackItem>
+                      {onEditEntry ? (
+                        <Button
+                          label="Edit"
+                          variant="ghost"
+                          size="sm"
+                          icon={<Icon icon={PencilSquareIcon} size="sm" />}
+                          onClick={() => onEditEntry(item)}
+                        />
+                      ) : null}
+                    </HStack>
+                  </Card>
+                ))}
+                {testResult.matched.map(hit => (
+                  <Card
+                    key={`hit-${hit.entry.id}`}
+                    variant="default"
+                    padding={3}>
+                    <HStack gap={2} hAlign="between" vAlign="start" wrap="wrap">
+                      <StackItem size="fill">
+                        <VStack gap={0.5}>
+                          <HStack gap={1.5} vAlign="center" wrap="wrap">
+                            <Token
+                              size="sm"
+                              color="green"
+                              label={`Match ${hit.score}`}
+                            />
+                            <Text type="label" weight="semibold">
+                              {hit.entry.title}
+                            </Text>
+                            <Text type="supporting" color="secondary">
+                              {`· ${hit.entry.access_scope.toUpperCase()}`}
+                            </Text>
+                          </HStack>
+                          <Text type="supporting" color="secondary">
+                            {hit.entry.verified_answer}
+                          </Text>
+                        </VStack>
+                      </StackItem>
+                      {onEditEntry ? (
+                        <Button
+                          label="Edit"
+                          variant="ghost"
+                          size="sm"
+                          icon={<Icon icon={PencilSquareIcon} size="sm" />}
+                          onClick={() => onEditEntry(hit.entry)}
+                        />
+                      ) : null}
+                    </HStack>
+                  </Card>
+                ))}
+                {testResult.pinned.length === 0 &&
+                testResult.matched.length === 0 ? (
+                  <Text type="supporting" color="secondary">
+                    No verified rules fired for this query and role.
+                  </Text>
+                ) : null}
+              </VStack>
+
+              {nearMisses.length > 0 ? (
+                <>
+                  <Divider />
+                  <VStack gap={2} width="100%">
+                    <Text type="label" weight="semibold">
+                      {`Why Didn't Other Rules Fire? (${nearMisses.length})`}
+                    </Text>
+                    {nearMisses.map(diag => {
+                      const badge = getReasonBadge(diag.reason_code);
+                      return (
+                        <Card
+                          key={`miss-${diag.entry.id}`}
+                          variant="default"
+                          padding={3}>
+                          <HStack
+                            gap={2}
+                            hAlign="between"
+                            vAlign="start"
+                            wrap="wrap">
+                            <StackItem size="fill">
+                              <VStack gap={0.5}>
+                                <HStack gap={1.5} vAlign="center" wrap="wrap">
+                                  <Token
+                                    size="sm"
+                                    color={badge.color}
+                                    label={badge.label}
+                                  />
+                                  <Text type="label" weight="semibold">
+                                    {diag.entry.title}
+                                  </Text>
+                                  {diag.score > 0 ? (
+                                    <Text type="supporting" color="secondary">
+                                      {`· Score ${diag.score}`}
+                                    </Text>
+                                  ) : null}
+                                </HStack>
+                                <Text type="supporting" color="secondary">
+                                  {diag.reason}
+                                </Text>
+                              </VStack>
+                            </StackItem>
+                            {onEditEntry ? (
+                              <Button
+                                label="Edit Rule"
+                                variant="secondary"
+                                size="sm"
+                                icon={
+                                  <Icon icon={PencilSquareIcon} size="sm" />
+                                }
+                                onClick={() => onEditEntry(diag.entry)}
+                              />
+                            ) : null}
+                          </HStack>
+                        </Card>
+                      );
+                    })}
+                  </VStack>
+                </>
               ) : null}
             </VStack>
           ) : null}

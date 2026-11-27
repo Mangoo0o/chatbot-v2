@@ -329,6 +329,106 @@ def _format_knowledge_entry_line(item: VerifiedKnowledgeItem) -> str:
     return f"- [{tag}]{wb_badge} {clean_title}{trigger_part} => {answer}"
 
 
+_INLINE_MENTION_DRAFT_RE = re.compile(r"(?<![\w.])@([a-zA-Z0-9_-]+)")
+_RULE_DRAFT_CUE_RE = re.compile(
+    r"\b(?:always|never|must|classify|categorize|count|unique|dedup\w*|filter|exclude|"
+    r"column|sheet|tab|patients?|clients?|instead\s+of|interpret|treat|calculate|formula)\b",
+    re.IGNORECASE,
+)
+
+
+def build_smart_rule_draft(
+    note: str,
+    *,
+    question: str = "",
+    wrong_answer: str = "",
+    workbook_scope: str = "",
+    available_workbooks: Sequence[dict[str, Any]] = (),
+) -> dict[str, Any]:
+    """Deterministically turns a plain-English Admin note into a structured rule draft (0 API tokens)."""
+    clean_note = sanitize_prompt_label(note, 1200).strip()
+    clean_q = sanitize_prompt_label(question, 500).strip()
+    combined = f"{clean_q} {clean_note}".strip()
+
+    wb_map = {
+        str(wb.get("mentionKey", "")).strip().lower(): wb
+        for wb in available_workbooks
+        if wb.get("mentionKey")
+    }
+    resolved_wb = workbook_scope.strip().lstrip("@")
+    if not resolved_wb:
+        for match in _INLINE_MENTION_DRAFT_RE.findall(combined):
+            if match.lower() in wb_map:
+                resolved_wb = str(wb_map[match.lower()]["mentionKey"])
+                break
+    elif resolved_wb.lower() in wb_map:
+        resolved_wb = str(wb_map[resolved_wb.lower()]["mentionKey"])
+    else:
+        resolved_wb = re.sub(r"[^A-Za-z0-9_-]", "", resolved_wb)[:128]
+
+    # Determine Rule vs. Fact
+    is_rule = bool(_RULE_DRAFT_CUE_RE.search(clean_note) or (resolved_wb and _RULE_DRAFT_CUE_RE.search(clean_q)))
+    entry_type = "rule" if is_rule else "fact"
+
+    # Strip leading negation fillers ("no, ", "wrong, ", "actually, ") for a clean authoritative answer
+    cleaned_answer = re.sub(
+        r"^(?:no|nope|wrong|incorrect|actually|mali|hindi)\b[\s,:;-]+",
+        "",
+        clean_note,
+        flags=re.IGNORECASE,
+    ).strip()
+    if cleaned_answer:
+        cleaned_answer = cleaned_answer[0].upper() + cleaned_answer[1:]
+        if cleaned_answer[-1] not in ".!?":
+            cleaned_answer = f"{cleaned_answer}."
+    else:
+        cleaned_answer = clean_note
+
+    # Build concise title
+    title_src = _INLINE_MENTION_DRAFT_RE.sub("", clean_q or cleaned_answer).strip(" ?.")
+    if len(title_src) > 68:
+        title_src = f"{title_src[:67].rstrip()}…"
+    title = title_src if len(title_src) >= 2 else "Verified Institutional Rule"
+
+    # Extract domain trigger keywords
+    kw_pool: list[str] = []
+    seen_kw: set[str] = set()
+    for src in (clean_q, cleaned_answer):
+        for tok in _WORD_RE.findall(_INLINE_MENTION_DRAFT_RE.sub(" ", src).lower()):
+            if tok not in _STOPWORDS and len(tok) >= 3 and tok not in seen_kw:
+                seen_kw.add(tok)
+                kw_pool.append(tok)
+            if len(kw_pool) >= 8:
+                break
+    question_pattern = clean_q if (clean_q and len(clean_q) <= 160) else ", ".join(kw_pool)
+
+    # Inherit safe RBAC visibility from target workbook when scoped
+    # Unknown workbook scopes fail closed to Admin-only visibility
+    access_scope = "admin" if resolved_wb else "user"
+    if resolved_wb and resolved_wb.lower() in wb_map:
+        wb_scope_val = str(wb_map[resolved_wb.lower()].get("accessScope", "admin")).lower()
+        access_scope = wb_scope_val if wb_scope_val in {"user", "staff", "admin"} else "admin"
+
+    rationale = (
+        "Classified as a reusable Interpretation Rule so live sheet counts stay dynamic."
+        if entry_type == "rule"
+        else "Classified as a Verified Fact / Official Answer."
+    )
+    if wrong_answer.strip():
+        rationale = f"{rationale} Ready to override the prior reply."
+
+    return {
+        "title": title,
+        "entry_type": entry_type,
+        "question_pattern": question_pattern,
+        "verified_answer": cleaned_answer,
+        "workbook_scope": resolved_wb,
+        "access_scope": access_scope,
+        "is_pinned": False,
+        "rationale": rationale,
+    }
+
+
 class KnowledgeService:
     """Thread-safe cache and retrieval service for Admin-verified HAMAKA memory."""
 
@@ -527,6 +627,118 @@ class KnowledgeService:
             scored = [(s, item) for s, _, item in local_scored if s >= min_score]
         scored.sort(key=lambda pair: (-pair[0], pair[1].id))
         return scored[:limit]
+
+    def explain_query_diagnostics(
+        self,
+        query: str,
+        role: str,
+        active_workbook_keys: set[str] | frozenset[str] | None = None,
+        *,
+        matched_ids: set[str] | frozenset[str] = frozenset(),
+        pinned_ids: set[str] | frozenset[str] = frozenset(),
+        limit: int = 6,
+        now: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        """Explains in plain English why non-firing rules were skipped or scored below threshold."""
+        cleaned_query = (query or "").strip()
+        if not cleaned_query:
+            return []
+        norm_role = (role or "user").strip().lower()
+        allowed_scopes = _ALLOWED_SCOPES_BY_ROLE.get(
+            norm_role, _ALLOWED_SCOPES_BY_ROLE["user"]
+        )
+        lowered_wb_keys = frozenset(
+            k.strip().lower().lstrip("@")
+            for k in (active_workbook_keys or ())
+            if k.strip()
+        )
+        ref_now = _as_utc(now) or _utc_now()
+        q_tokens = tokenize_with_concepts(cleaned_query)
+        q_terms = frozenset(_norm_token_set(cleaned_query))
+        all_entries = self.get_cached_entries()
+        if not all_entries:
+            return []
+
+        df_counts: Counter[str] = Counter()
+        total_dl = 0.0
+        for cand in all_entries:
+            c_toks = tokenize_with_concepts(
+                f"{cand.title} {cand.title} {cand.question_pattern} {cand.question_pattern} {cand.verified_answer}"
+            )
+            total_dl += float(len(c_toks)) or 1.0
+            for ut in set(c_toks):
+                df_counts[ut] += 1
+        n_cands = max(1, len(all_entries))
+        cand_idf = {
+            tok: math.log(1.0 + (n_cands - df + 0.5) / (df + 0.5))
+            for tok, df in df_counts.items()
+        }
+        sparse_ctx = _QueryMatchContext(
+            cleaned_query=cleaned_query,
+            terms=q_terms,
+            phonetic_terms=frozenset(
+                phonetic_name_skeleton(t) for t in q_terms if len(t) >= 4
+            ),
+            q_counts=Counter(q_tokens),
+            vector=_l2_unit_vector(q_tokens),
+            trigrams=char_trigram_vector(cleaned_query),
+            dense_vec=(),
+            idf=cand_idf,
+            avg_doc_len=(total_dl / n_cands) if total_dl > 0 else 1.0,
+            active_wb_keys=lowered_wb_keys,
+        )
+
+        diagnostics: list[tuple[float, dict[str, Any]]] = []
+        for item in all_entries:
+            if item.id in matched_ids or item.id in pinned_ids:
+                continue
+            raw_score = _score_entry_against_context(sparse_ctx, item)
+            wb_scope = item.workbook_scope.strip().lower().lstrip("@")
+            item_scope = (item.access_scope or "user").strip().lower()
+            reason_code = ""
+            reason_text = ""
+
+            if not item.is_active:
+                reason_code = "paused"
+                reason_text = "Rule is currently paused (toggle Active on to enable)."
+            elif item.is_expired(ref_now):
+                exp_str = item.expires_at.strftime("%Y-%m-%d") if item.expires_at else "past date"
+                reason_code = "expired"
+                reason_text = f"Rule expired on {exp_str} — clear or extend its expiry date."
+            elif item_scope not in allowed_scopes:
+                reason_code = "rbac_blocked"
+                reason_text = f"Hidden from {norm_role.title()} role (rule visibility is set to {item_scope.title()})."
+            elif wb_scope and wb_scope not in lowered_wb_keys:
+                reason_code = "workbook_scope"
+                reason_text = f"Scoped only to @{item.workbook_scope} — select that sheet or switch scope to Global."
+            elif item.is_pinned:
+                reason_code = "pin_limit"
+                reason_text = f"Over the {MAX_PINNED_RULES_IN_PROMPT}-rule pinned limit — unpin an older rule."
+            elif raw_score > 0.4:
+                reason_code = "low_score"
+                reason_text = (
+                    f"Partial match (score {raw_score:.1f} < {DEFAULT_MIN_MATCH_SCORE:.1f}) — "
+                    "add keywords from this question to Trigger Keywords or pin the rule."
+                )
+            else:
+                continue
+
+            if reason_code in {"paused", "expired", "rbac_blocked", "workbook_scope"} and raw_score < 1.2:
+                continue
+
+            diagnostics.append(
+                (
+                    raw_score,
+                    {
+                        "score": raw_score,
+                        "reason_code": reason_code,
+                        "reason": reason_text,
+                        "entry": item.to_dict(),
+                    },
+                )
+            )
+        diagnostics.sort(key=lambda pair: (-pair[0], pair[1]["entry"]["id"]))
+        return [d for _, d in diagnostics[:limit]]
 
     def build_dynamic_knowledge_lines(
         self,
