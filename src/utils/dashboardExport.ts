@@ -54,6 +54,15 @@ export function buildCsvContent(
     lines.push(
       [sanitizeCsvCell('Chart'), sanitizeCsvCell(chart.title)].join(','),
     );
+    if (chart.referenceLine) {
+      lines.push(
+        [
+          sanitizeCsvCell('Benchmark'),
+          sanitizeCsvCell(chart.referenceLine.label),
+          sanitizeCsvCell(chart.referenceLine.value),
+        ].join(','),
+      );
+    }
     const headers = [chart.xKey, ...chart.series.map(s => s.label)];
     lines.push(headers.map(sanitizeCsvCell).join(','));
     for (const row of chart.data) {
@@ -127,10 +136,18 @@ export function printDashboardReport(
           return `<tr>${cells}</tr>`;
         })
         .join('');
+      const benchmarkHtml = chart.referenceLine
+        ? `<p class="sub">Benchmark: ${escapeHtml(chart.referenceLine.label)}${
+            chart.referenceLine.label.includes(String(chart.referenceLine.value))
+              ? ''
+              : ` (${escapeHtml(chart.referenceLine.value)})`
+          }</p>`
+        : '';
       return `
         <section class="panel">
-          <h3>${escapeHtml(chart.title)}</h3>
+          <h2>${escapeHtml(chart.title)}</h2>
           ${chart.subtitle ? `<p class="sub">${escapeHtml(chart.subtitle)}</p>` : ''}
+          ${benchmarkHtml}
           <table><thead><tr>${headCells}</tr></thead><tbody>${bodyRows}</tbody></table>
         </section>`;
     })
@@ -153,7 +170,7 @@ export function printDashboardReport(
   .kpi-val { font-size: 18px; font-weight: 600; }
   .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
   .panel { border: 1px solid #e5e7eb; border-radius: 8px; padding: 12px; break-inside: avoid; }
-  .panel h3 { font-size: 14px; margin: 0 0 2px 0; }
+  .panel h2 { font-size: 14px; margin: 0 0 2px 0; }
   .sub { font-size: 11px; color: #6b7280; margin: 0 0 8px 0; }
   table { width: 100%; border-collapse: collapse; font-size: 12px; }
   th, td { border-bottom: 1px solid #e5e7eb; padding: 5px 6px; text-align: left; }

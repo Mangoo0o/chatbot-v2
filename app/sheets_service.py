@@ -1877,32 +1877,45 @@ class SheetService:
 
     @staticmethod
     def _build_chart_protocol_lines() -> list[str]:
-        """Returns the compact mandatory interactive chart JSON protocol block for single-chart queries."""
+        """Returns the mandatory interactive chart JSON protocol aligned to DOH-TRCLU Official Monthly Reports."""
         return [
             "",
             "[INTERACTIVE CHART RENDERING PROTOCOL]:",
             (
                 "Output a valid fenced ```chart JSON block (no comments/trailing commas) using ONLY exact numbers above, "
                 "followed by ONE concise takeaway sentence (no bullets unless requested). "
-                "Keys: title, subtitle, chartType ('bar'|'line'|'area'|'pie'), valueFormat ('number'|'currency'), "
-                "xKey ('label'), series ([{\"key\":\"value\",\"label\":\"Count\"}]), kpis (<=4, formatted e.g. \"1,194\" or \"₱17,500.00\"), "
-                "data (<=12 rows of {\"label\":...,\"value\":<plain number>})."
+                "Keys: title, subtitle, chartType ('bar'|'line'|'area'|'pie'), layout (optional 'vertical' for horizontal bars "
+                "such as Educational Attainment or Age Group), valueFormat ('number'|'currency'|'percent'), xKey ('label'), "
+                "series ([{\"key\":\"value\",\"label\":\"Count\"}] or Overall/Male/Female for Residential timelines), "
+                "referenceLine (optional {\"value\":<num>,\"label\":\"<Prior Year> Average: <num>\"} when prior-year average exists), "
+                "kpis (<=4, formatted e.g. \"1,194\" or \"₱17,500.00\"), data (<=12 rows of {\"label\":...,\"value\":<plain number>}). "
+                "Align titles & bins to DOH-TRCLU Monthly Reports (COH-IC-010-0 / 011-0 / 012-0): "
+                "Program Status ('Admission (Inflow)', 'Graduate', 'Discharge (Outflow)', 'Active Patients'/'Active Clients', 'Bed Occupancy Rate', 'Attendance Rate'); "
+                "Demographics ('Geographic Location' [La Union, Ilocos Sur, Pangasinan, Ilocos Norte, Others], 'Gender', 'Case Category' [Court Mandated, Voluntary, HCPN], "
+                "'Civil Status' [Single, Married, Live-in, Widow, Separated], 'Employment' [Employed, Unemployed], 'Religion' [Roman Catholic, Others], "
+                "'Educational Attainment', 'Age Group' [Below 18, 18-19, 20-30, 31-40, 41-50, 51-60, 61 and Above]); "
+                "Service Trends ('Drug Dependency Examination', 'Drug Test', 'Alcohol Brief Intervention', 'Medical Detoxification', 'Psychological Examination', 'YAKAP', 'Social Classification', 'Patient Navigation')."
             ),
         ]
 
     @staticmethod
     def _build_dashboard_protocol_lines() -> list[str]:
-        """Returns the mandatory multi-chart ```dashboard JSON protocol block for custom dashboard queries."""
+        """Returns the mandatory multi-chart ```dashboard JSON protocol aligned to DOH-TRCLU Official Monthly Reports."""
         return [
             "",
             "[INTERACTIVE MULTI-CHART DASHBOARD PROTOCOL]:",
             (
-                "Output ONE valid fenced ```dashboard JSON block (no comments/trailing commas) with 2 to 4 complementary "
+                "Output ONE valid fenced ```dashboard JSON block (no comments/trailing commas) with 2 to 8 complementary "
                 "charts using ONLY exact numbers from the Python analytics above, followed by ONE concise takeaway sentence. "
                 "Top-level keys: title, subtitle, badge, kpis (array of <=4 objects {\"label\":\"...\",\"value\":\"1,194\"|\"₱17,500.00\"|\"84.2%\"}), "
-                "charts (array of 2-4 chart objects, each with title, subtitle, chartType ('bar'|'line'|'area'|'pie'), "
-                "span ('full' for a hero trend when 3 charts else 'half'), valueFormat ('number'|'currency'|'percent'), "
-                "xKey ('label'), series ([{\"key\":\"value\",\"label\":\"Count\"}]), data (<=12 rows of {\"label\":...,\"value\":<plain number>})). "
+                "charts (array of 2-8 chart objects, each with title, subtitle, chartType ('bar'|'line'|'area'|'pie'), "
+                "layout (optional 'vertical' for horizontal bars like Age Group or Educational Attainment), "
+                "span ('full' for hero chart on odd panel counts else 'half'), valueFormat ('number'|'currency'|'percent'), "
+                "xKey ('label'), series ([{\"key\":\"value\",\"label\":\"Count\"}]), "
+                "referenceLine (optional {\"value\":<num>,\"label\":\"<Prior Year> Average: <num>\"} when prior-year average is verified above), "
+                "data (<=12 rows of {\"label\":...,\"value\":<plain number>})). "
+                "Use official DOH-TRCLU report headers (COH-IC-010-0 Demographics, COH-IC-011-0 Program Status, COH-IC-012-0 Trends & Consolidated DCF: Emergency Room, PhilHealth YAKAP, Patient Navigation, Laboratory) "
+                "and official Age Group bins (Below 18, 18-19, 20-30, 31-40, 41-50, 51-60, 61 and Above). "
                 "Do NOT invent any number or metric absent from the verified analytics above."
             ),
         ]

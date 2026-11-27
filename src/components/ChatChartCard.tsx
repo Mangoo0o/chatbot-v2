@@ -1,4 +1,4 @@
-import {useEffect, useState} from 'react';
+import { useEffect, useState } from 'react';
 import {
   ResponsiveContainer,
   BarChart,
@@ -15,12 +15,13 @@ import {
   CartesianGrid,
   Tooltip,
   Legend,
+  ReferenceLine,
 } from 'recharts';
-import {Card} from '@astryxdesign/core/Card';
-import {VStack, HStack, Stack, StackItem} from '@astryxdesign/core/Layout';
-import {Heading, Text} from '@astryxdesign/core/Text';
-import {Divider} from '@astryxdesign/core/Divider';
-import {StatusDot} from '@astryxdesign/core/StatusDot';
+import { Card } from '@astryxdesign/core/Card';
+import { VStack, HStack, Stack, StackItem } from '@astryxdesign/core/Layout';
+import { Heading, Text } from '@astryxdesign/core/Text';
+import { Divider } from '@astryxdesign/core/Divider';
+import { StatusDot } from '@astryxdesign/core/StatusDot';
 import {
   ToggleButton,
   ToggleButtonGroup,
@@ -38,16 +39,23 @@ export interface ChartKpiSpec {
   value: string;
 }
 
+export interface ChartReferenceLineSpec {
+  value: number;
+  label: string;
+}
+
 export interface ChartSpec {
   title: string;
   subtitle?: string;
   chartType: ChartKind;
+  layout?: 'horizontal' | 'vertical';
   span?: 'full' | 'half';
   xKey: string;
   series: ChartSeriesSpec[];
   kpis?: ChartKpiSpec[];
   valueFormat?: 'currency' | 'number' | 'percent';
   currencySymbol?: string;
+  referenceLine?: ChartReferenceLineSpec;
   data: Array<Record<string, string | number>>;
 }
 
@@ -79,11 +87,11 @@ export interface DashboardSpec {
 }
 
 export type AssistantContentSegment =
-  | {type: 'markdown'; content: string}
-  | {type: 'chart'; spec: ChartSpec}
-  | {type: 'chart-loading'}
-  | {type: 'dashboard'; spec: DashboardSpec}
-  | {type: 'dashboard-loading'};
+  | { type: 'markdown'; content: string }
+  | { type: 'chart'; spec: ChartSpec }
+  | { type: 'chart-loading' }
+  | { type: 'dashboard'; spec: DashboardSpec }
+  | { type: 'dashboard-loading' };
 
 const DATA_SERIES_COLORS = [
   'var(--color-data-categorical-blue)',
@@ -189,9 +197,9 @@ export function normalizeChartSpec(raw: unknown): ChartSpec | null {
         const numeric = Number(clamped.replace(/[₱,\s%]/g, '').trim());
         row[k] =
           clamped.trim() !== '' &&
-          Number.isFinite(numeric) &&
-          k !== 'label' &&
-          k !== 'name'
+            Number.isFinite(numeric) &&
+            k !== 'label' &&
+            k !== 'name'
             ? numeric
             : clamped;
       }
@@ -210,17 +218,17 @@ export function normalizeChartSpec(raw: unknown): ChartSpec | null {
     isSafeKey(rawXKey) && Object.hasOwn(firstRow, rawXKey)
       ? rawXKey
       : Object.keys(firstRow).find(k => typeof firstRow[k] === 'string') ??
-        Object.keys(firstRow)[0];
+      Object.keys(firstRow)[0];
 
   const rawSeries = Array.isArray(obj.series) ? obj.series : [];
   let series: ChartSeriesSpec[] = rawSeries
     .slice(0, 12)
     .filter(
-      (s): s is {key: string; label?: string} =>
+      (s): s is { key: string; label?: string } =>
         Boolean(s) &&
         typeof s === 'object' &&
-        typeof (s as {key?: unknown}).key === 'string' &&
-        isSafeKey((s as {key: string}).key),
+        typeof (s as { key?: unknown }).key === 'string' &&
+        isSafeKey((s as { key: string }).key),
     )
     .map(s => ({
       key: s.key,
@@ -231,7 +239,7 @@ export function normalizeChartSpec(raw: unknown): ChartSpec | null {
     series = Object.keys(firstRow)
       .filter(k => k !== xKey && typeof firstRow[k] === 'number')
       .slice(0, 12)
-      .map(k => ({key: k, label: k}));
+      .map(k => ({ key: k, label: k }));
   }
   if (series.length === 0) {
     return null;
@@ -276,16 +284,46 @@ export function normalizeChartSpec(raw: unknown): ChartSpec | null {
   const span: 'full' | 'half' | undefined =
     rawSpan === 'full' || rawSpan === 'half' ? rawSpan : undefined;
 
+  const rawLayout =
+    typeof obj.layout === 'string' ? obj.layout.toLowerCase() : '';
+  const layout: 'horizontal' | 'vertical' | undefined =
+    rawLayout === 'vertical' ? 'vertical' : undefined;
+
+  let referenceLine: ChartReferenceLineSpec | undefined;
+  if (
+    obj.referenceLine &&
+    typeof obj.referenceLine === 'object' &&
+    !Array.isArray(obj.referenceLine)
+  ) {
+    const refObj = obj.referenceLine as Record<string, unknown>;
+    let rawRefVal = NaN;
+    if (typeof refObj.value === 'number') {
+      rawRefVal = refObj.value;
+    } else if (typeof refObj.value === 'string') {
+      const cleanedRef = refObj.value.replace(/[₱,\s%]/g, '').trim();
+      if (cleanedRef !== '') {
+        rawRefVal = Number(cleanedRef);
+      }
+    }
+    if (Number.isFinite(rawRefVal)) {
+      const refLabel =
+        clampText(refObj.label, 48) || `Benchmark: ${rawRefVal}`;
+      referenceLine = {value: rawRefVal, label: refLabel};
+    }
+  }
+
   return {
     title: titleStr,
     subtitle: subtitleStr,
     chartType,
+    layout,
     span,
     xKey,
     series,
     kpis: kpis.length > 0 ? kpis : undefined,
     valueFormat,
     currencySymbol,
+    referenceLine,
     data,
   };
 }
@@ -296,12 +334,12 @@ function normalizeKpiList(rawKpis: unknown): ChartKpiSpec[] {
   }
   return rawKpis
     .filter(
-      (k): k is {label: string; value: string | number} =>
+      (k): k is { label: string; value: string | number } =>
         Boolean(k) &&
         typeof k === 'object' &&
-        typeof (k as {label?: unknown}).label === 'string' &&
-        (typeof (k as {value?: unknown}).value === 'string' ||
-          typeof (k as {value?: unknown}).value === 'number'),
+        typeof (k as { label?: unknown }).label === 'string' &&
+        (typeof (k as { value?: unknown }).value === 'string' ||
+          typeof (k as { value?: unknown }).value === 'number'),
     )
     .slice(0, 4)
     .map(k => ({
@@ -316,19 +354,19 @@ function normalizeChartArray(rawCharts: unknown): ChartSpec[] {
     return [];
   }
   const normalized: ChartSpec[] = [];
-  for (const item of rawCharts.slice(0, 6)) {
+  for (const item of rawCharts.slice(0, 8)) {
     const spec = normalizeChartSpec(item);
     if (spec) {
       normalized.push(spec);
     }
   }
   if (normalized.length === 1) {
-    normalized[0] = {...normalized[0], span: 'full'};
+    normalized[0] = { ...normalized[0], span: 'full' };
   } else if (
-    normalized.length === 3 &&
+    normalized.length % 2 === 1 &&
     normalized.every(c => c.span !== 'full')
   ) {
-    normalized[0] = {...normalized[0], span: 'full'};
+    normalized[0] = { ...normalized[0], span: 'full' };
   }
   return normalized;
 }
@@ -359,11 +397,11 @@ export function normalizeDashboardSpec(raw: unknown): DashboardSpec | null {
       const rawOpts = Array.isArray(sObj.options) ? sObj.options : [];
       const options: DashboardSlicerOption[] = rawOpts
         .filter(
-          (opt): opt is {id: string; label: string} =>
+          (opt): opt is { id: string; label: string } =>
             Boolean(opt) &&
             typeof opt === 'object' &&
-            typeof (opt as {id?: unknown}).id === 'string' &&
-            typeof (opt as {label?: unknown}).label === 'string',
+            typeof (opt as { id?: unknown }).id === 'string' &&
+            typeof (opt as { label?: unknown }).label === 'string',
         )
         .slice(0, 8)
         .map(opt => ({
@@ -372,7 +410,7 @@ export function normalizeDashboardSpec(raw: unknown): DashboardSpec | null {
         }))
         .filter(opt => isSafeKey(opt.id) && opt.label.length > 0);
       if (options.length >= 2) {
-        slicers.push({group, label, options});
+        slicers.push({ group, label, options });
       }
     }
   }
@@ -429,7 +467,7 @@ export function parseAssistantSegments(
   while ((match = fencedRegex.exec(rawText)) !== null) {
     const before = rawText.slice(lastIndex, match.index).trim();
     if (before) {
-      segments.push({type: 'markdown', content: before});
+      segments.push({ type: 'markdown', content: before });
     }
     const fenceKind = match[1].toLowerCase();
     const jsonBlock = match[2].trim();
@@ -437,7 +475,7 @@ export function parseAssistantSegments(
       visualBlockCount >= MAX_PARSED_VISUAL_BLOCKS ||
       jsonBlock.length > MAX_VISUAL_JSON_CHARS
     ) {
-      segments.push({type: 'markdown', content: match[0]});
+      segments.push({ type: 'markdown', content: match[0] });
       lastIndex = match.index + match[0].length;
       continue;
     }
@@ -447,21 +485,21 @@ export function parseAssistantSegments(
         const dashSpec = normalizeDashboardSpec(parsed);
         if (dashSpec) {
           visualBlockCount += 1;
-          segments.push({type: 'dashboard', spec: dashSpec});
+          segments.push({ type: 'dashboard', spec: dashSpec });
         } else {
-          segments.push({type: 'markdown', content: match[0]});
+          segments.push({ type: 'markdown', content: match[0] });
         }
       } else {
         const chartSpec = normalizeChartSpec(parsed);
         if (chartSpec) {
           visualBlockCount += 1;
-          segments.push({type: 'chart', spec: chartSpec});
+          segments.push({ type: 'chart', spec: chartSpec });
         } else {
-          segments.push({type: 'markdown', content: match[0]});
+          segments.push({ type: 'markdown', content: match[0] });
         }
       }
     } catch {
-      segments.push({type: 'markdown', content: match[0]});
+      segments.push({ type: 'markdown', content: match[0] });
     }
     lastIndex = match.index + match[0].length;
   }
@@ -471,7 +509,7 @@ export function parseAssistantSegments(
   if (partialMatch && isStreaming) {
     const beforePartial = tail.slice(0, partialMatch.index).trim();
     if (beforePartial) {
-      segments.push({type: 'markdown', content: beforePartial});
+      segments.push({ type: 'markdown', content: beforePartial });
     }
     segments.push({
       type:
@@ -484,7 +522,7 @@ export function parseAssistantSegments(
 
   const remaining = tail.trim();
   if (remaining) {
-    segments.push({type: 'markdown', content: remaining});
+    segments.push({ type: 'markdown', content: remaining });
   }
 
   return segments;
@@ -533,6 +571,23 @@ export function ChatChartCard({
     color: 'var(--color-text-primary)',
     fontSize: 'var(--text-supporting-size)',
   };
+
+  const isVerticalBar = activeType === 'bar' && spec.layout === 'vertical';
+  const chartHeight = isVerticalBar
+    ? Math.min(680, Math.max(compact ? 240 : 280, spec.data.length * 28 + 48))
+    : compact
+      ? 220
+      : 280;
+
+  const formatCategoryTick = (val: unknown) => {
+    const text = String(val ?? '');
+    return text.length > 22 ? `${text.slice(0, 21)}…` : text;
+  };
+
+  const chartAriaLabel =
+    spec.referenceLine && activeType !== 'pie'
+      ? `${spec.title} (${activeType} chart with ${spec.data.length} data points, benchmark ${spec.referenceLine.label})`
+      : `${spec.title} (${activeType} chart with ${spec.data.length} data points)`;
 
   return (
     <Card variant="muted" padding={4} width="100%">
@@ -605,14 +660,71 @@ export function ChatChartCard({
 
         <Stack
           width="100%"
-          height={compact ? 220 : 280}
-          role="img"
-          aria-label={`${spec.title} (${activeType} chart with ${spec.data.length} data points)`}>
+          height={chartHeight}
+          role="region"
+          aria-label={chartAriaLabel}>
           <ResponsiveContainer width="100%" height="100%">
-            {activeType === 'bar' ? (
+            {activeType === 'bar' && isVerticalBar ? (
               <BarChart
                 data={spec.data}
-                margin={{top: 8, right: 16, left: 0, bottom: 16}}>
+                layout="vertical"
+                margin={{top: 12, right: 24, left: 8, bottom: 8}}>
+                <CartesianGrid
+                  strokeDasharray="3 3"
+                  stroke="var(--color-border)"
+                  horizontal={false}
+                />
+                <XAxis
+                  type="number"
+                  tickFormatter={formatAxisTick}
+                  tick={{fill: 'var(--color-text-secondary)', fontSize: 12}}
+                  axisLine={false}
+                  tickLine={false}
+                />
+                <YAxis
+                  type="category"
+                  dataKey={spec.xKey}
+                  width={136}
+                  interval={0}
+                  tickFormatter={formatCategoryTick}
+                  tick={{fill: 'var(--color-text-secondary)', fontSize: 11}}
+                  axisLine={{stroke: 'var(--color-border)'}}
+                  tickLine={false}
+                />
+                <Tooltip
+                  contentStyle={tooltipContentStyle}
+                  formatter={formatTooltipValue}
+                />
+                {spec.series.length > 1 ? <Legend /> : null}
+                {spec.referenceLine ? (
+                  <ReferenceLine
+                    x={spec.referenceLine.value}
+                    ifOverflow="extendDomain"
+                    stroke="var(--color-data-categorical-pink)"
+                    strokeWidth={2}
+                    strokeDasharray="4 3"
+                    label={{
+                      value: spec.referenceLine.label,
+                      position: 'insideTopRight',
+                      fill: 'var(--color-text-primary)',
+                      fontSize: 11,
+                    }}
+                  />
+                ) : null}
+                {spec.series.map((seriesItem, idx) => (
+                  <Bar
+                    key={`${seriesItem.key}-${idx}`}
+                    dataKey={seriesItem.key}
+                    name={seriesItem.label}
+                    fill={DATA_SERIES_COLORS[idx % DATA_SERIES_COLORS.length]}
+                    radius={[0, 6, 6, 0]}
+                  />
+                ))}
+              </BarChart>
+            ) : activeType === 'bar' ? (
+              <BarChart
+                data={spec.data}
+                margin={{ top: 8, right: 16, left: 0, bottom: 16 }}>
                 <CartesianGrid
                   strokeDasharray="3 3"
                   stroke="var(--color-border)"
@@ -620,14 +732,15 @@ export function ChatChartCard({
                 />
                 <XAxis
                   dataKey={spec.xKey}
-                  tick={{fill: 'var(--color-text-secondary)', fontSize: 12}}
-                  axisLine={{stroke: 'var(--color-border)'}}
+                  tickFormatter={formatCategoryTick}
+                  tick={{ fill: 'var(--color-text-secondary)', fontSize: 12 }}
+                  axisLine={{ stroke: 'var(--color-border)' }}
                   tickLine={false}
                 />
                 <YAxis
                   width={yAxisWidth}
                   tickFormatter={formatAxisTick}
-                  tick={{fill: 'var(--color-text-secondary)', fontSize: 12}}
+                  tick={{ fill: 'var(--color-text-secondary)', fontSize: 12 }}
                   axisLine={false}
                   tickLine={false}
                 />
@@ -636,6 +749,21 @@ export function ChatChartCard({
                   formatter={formatTooltipValue}
                 />
                 {spec.series.length > 1 ? <Legend /> : null}
+                {spec.referenceLine ? (
+                  <ReferenceLine
+                    y={spec.referenceLine.value}
+                    ifOverflow="extendDomain"
+                    stroke="var(--color-data-categorical-pink)"
+                    strokeWidth={2}
+                    strokeDasharray="4 3"
+                    label={{
+                      value: spec.referenceLine.label,
+                      position: 'insideTopRight',
+                      fill: 'var(--color-text-primary)',
+                      fontSize: 11,
+                    }}
+                  />
+                ) : null}
                 {spec.series.map((seriesItem, idx) => (
                   <Bar
                     key={`${seriesItem.key}-${idx}`}
@@ -649,7 +777,7 @@ export function ChatChartCard({
             ) : activeType === 'line' ? (
               <LineChart
                 data={spec.data}
-                margin={{top: 8, right: 16, left: 0, bottom: 16}}>
+                margin={{ top: 8, right: 16, left: 0, bottom: 16 }}>
                 <CartesianGrid
                   strokeDasharray="3 3"
                   stroke="var(--color-border)"
@@ -657,14 +785,15 @@ export function ChatChartCard({
                 />
                 <XAxis
                   dataKey={spec.xKey}
-                  tick={{fill: 'var(--color-text-secondary)', fontSize: 12}}
-                  axisLine={{stroke: 'var(--color-border)'}}
+                  tickFormatter={formatCategoryTick}
+                  tick={{ fill: 'var(--color-text-secondary)', fontSize: 12 }}
+                  axisLine={{ stroke: 'var(--color-border)' }}
                   tickLine={false}
                 />
                 <YAxis
                   width={yAxisWidth}
                   tickFormatter={formatAxisTick}
-                  tick={{fill: 'var(--color-text-secondary)', fontSize: 12}}
+                  tick={{ fill: 'var(--color-text-secondary)', fontSize: 12 }}
                   axisLine={false}
                   tickLine={false}
                 />
@@ -673,6 +802,21 @@ export function ChatChartCard({
                   formatter={formatTooltipValue}
                 />
                 {spec.series.length > 1 ? <Legend /> : null}
+                {spec.referenceLine ? (
+                  <ReferenceLine
+                    y={spec.referenceLine.value}
+                    ifOverflow="extendDomain"
+                    stroke="var(--color-data-categorical-pink)"
+                    strokeWidth={2}
+                    strokeDasharray="4 3"
+                    label={{
+                      value: spec.referenceLine.label,
+                      position: 'insideTopRight',
+                      fill: 'var(--color-text-primary)',
+                      fontSize: 11,
+                    }}
+                  />
+                ) : null}
                 {spec.series.map((seriesItem, idx) => (
                   <Line
                     key={`${seriesItem.key}-${idx}`}
@@ -681,15 +825,15 @@ export function ChatChartCard({
                     name={seriesItem.label}
                     stroke={DATA_SERIES_COLORS[idx % DATA_SERIES_COLORS.length]}
                     strokeWidth={2}
-                    dot={{r: 4}}
-                    activeDot={{r: 6}}
+                    dot={{ r: 4 }}
+                    activeDot={{ r: 6 }}
                   />
                 ))}
               </LineChart>
             ) : activeType === 'area' ? (
               <AreaChart
                 data={spec.data}
-                margin={{top: 8, right: 16, left: 0, bottom: 16}}>
+                margin={{ top: 8, right: 16, left: 0, bottom: 16 }}>
                 <CartesianGrid
                   strokeDasharray="3 3"
                   stroke="var(--color-border)"
@@ -697,14 +841,15 @@ export function ChatChartCard({
                 />
                 <XAxis
                   dataKey={spec.xKey}
-                  tick={{fill: 'var(--color-text-secondary)', fontSize: 12}}
-                  axisLine={{stroke: 'var(--color-border)'}}
+                  tickFormatter={formatCategoryTick}
+                  tick={{ fill: 'var(--color-text-secondary)', fontSize: 12 }}
+                  axisLine={{ stroke: 'var(--color-border)' }}
                   tickLine={false}
                 />
                 <YAxis
                   width={yAxisWidth}
                   tickFormatter={formatAxisTick}
-                  tick={{fill: 'var(--color-text-secondary)', fontSize: 12}}
+                  tick={{ fill: 'var(--color-text-secondary)', fontSize: 12 }}
                   axisLine={false}
                   tickLine={false}
                 />
@@ -713,6 +858,21 @@ export function ChatChartCard({
                   formatter={formatTooltipValue}
                 />
                 {spec.series.length > 1 ? <Legend /> : null}
+                {spec.referenceLine ? (
+                  <ReferenceLine
+                    y={spec.referenceLine.value}
+                    ifOverflow="extendDomain"
+                    stroke="var(--color-data-categorical-pink)"
+                    strokeWidth={2}
+                    strokeDasharray="4 3"
+                    label={{
+                      value: spec.referenceLine.label,
+                      position: 'insideTopRight',
+                      fill: 'var(--color-text-primary)',
+                      fontSize: 11,
+                    }}
+                  />
+                ) : null}
                 {spec.series.map((seriesItem, idx) => (
                   <Area
                     key={`${seriesItem.key}-${idx}`}
@@ -739,15 +899,20 @@ export function ChatChartCard({
                   nameKey={spec.xKey}
                   cx="50%"
                   cy="50%"
-                  innerRadius={56}
-                  outerRadius={96}
+                  innerRadius="48%"
+                  outerRadius="78%"
                   paddingAngle={2}>
-                  {spec.data.map((entry, idx) => (
-                    <Cell
-                      key={`slice-${String(entry[spec.xKey] ?? idx)}-${idx}`}
-                      fill={DATA_SERIES_COLORS[idx % DATA_SERIES_COLORS.length]}
-                    />
-                  ))}
+                  {spec.data.map((entry, idx) => {
+                    const labelVal = Object.hasOwn(entry, spec.xKey)
+                      ? entry[spec.xKey]
+                      : idx;
+                    return (
+                      <Cell
+                        key={`slice-${String(labelVal)}-${idx}`}
+                        fill={DATA_SERIES_COLORS[idx % DATA_SERIES_COLORS.length]}
+                      />
+                    );
+                  })}
                 </Pie>
               </PieChart>
             )}

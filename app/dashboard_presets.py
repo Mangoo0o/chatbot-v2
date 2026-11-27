@@ -1,15 +1,30 @@
-"""Database-aware multi-chart executive dashboard presets for DOH-TRCLU Institutional Databases."""
+"""Program Status, SubCART, Social Classification, Pharmacy & generic dashboard presets (COH-IC-010-0 / 011-0)."""
 
 from __future__ import annotations
 
 import calendar
 from collections import Counter, defaultdict
-from dataclasses import dataclass, field
+from collections.abc import Sequence
 from datetime import date
 import math
 import re
 from typing import Any
 
+from app.dashboard_dcf_presets import (
+    PresetResult,
+    build_category_chart,
+    build_er_preset,
+    build_konsulta_preset,
+    build_laboratory_dfw_preset,
+    build_patient_navigation_preset,
+    sex_pct_kpi,
+)
+from app.dashboard_demographics import (
+    build_monthly_omf_line_chart,
+    build_monthly_trend_with_benchmark_chart,
+    collect_official_demographic_charts,
+    parse_safe_float,
+)
 from app.sheet_analytics import (
     WorkbookSchema,
     _CAT_COL_HINTS,
@@ -17,6 +32,7 @@ from app.sheet_analytics import (
     _is_non_service_helper_column,
     _normalize_sex,
     compact_header_label,
+    extract_canonical_person_name,
     is_non_empty_entry,
     parse_full_date,
     parse_year_month,
@@ -24,7 +40,26 @@ from app.sheet_analytics import (
     sanitize_prompt_label,
 )
 
-_NUMERIC_CLEAN_RE = re.compile(r"(?:php|[₱,\s%])", re.IGNORECASE)
+__all__ = [
+    "PresetResult",
+    "assign_grid_spans",
+    "build_base_kpis",
+    "build_category_chart",
+    "build_demographics_preset",
+    "build_er_preset",
+    "build_konsulta_preset",
+    "build_laboratory_dfw_preset",
+    "build_opd_aftercare_preset",
+    "build_patient_navigation_preset",
+    "build_pharmacy_preset",
+    "build_residential_preset",
+    "build_social_class_preset",
+    "build_subcart_preset",
+    "entity_label",
+    "fill_generic_charts",
+]
+
+_BLANK_SENTINELS = frozenset({"", "-", "—", "–", ".", "n/a", "na", "null", "nil", "none"})
 _SQD_COL_RE = re.compile(r"\bsqd\s*([0-8])\b", re.IGNORECASE)
 _SQD_EXCLUDE_RE = re.compile(r"\b(?:remarks?|comment|notes?|reason|feedback)\b", re.IGNORECASE)
 _LIKERT_LEADING_RE = re.compile(r"^\s*([1-5])\b")
@@ -44,31 +79,44 @@ _MAIFIP_AMT_RE = re.compile(
 )
 _DISCOUNT_TIER_RE = re.compile(r"social\s+class|discount\s+tier|classification", re.IGNORECASE)
 _PRICE_COL_RE = re.compile(r"\b(price|charge|amount|fee|billed|total\s+bill)\b", re.IGNORECASE)
-_YAKAP_STATUS_RE = re.compile(r"\b(enlistment\s+status|yakap\s+status|status)\b", re.IGNORECASE)
-_YAKAP_EXCLUDED_STATUS_RE = re.compile(r"\b(civil|marital|employment|payment|billing)\b", re.IGNORECASE)
-_YAKAP_CHECKUP_RE = re.compile(r"consultation|check[\s-]*up|service|package", re.IGNORECASE)
-_IF_PWUD_RE = re.compile(r"if\s+pwud|pwud\s+vs|client\s+type", re.IGNORECASE)
+_ADMISSION_DATE_RE = re.compile(r"\b(date\s+(?:of\s+)?admission|admission\s+date|date\s+admitted)\b", re.IGNORECASE)
+_DISCHARGE_DATE_RE = re.compile(r"\b(date\s+(?:of\s+)?discharge|discharge\s+date|date\s+discharged)\b", re.IGNORECASE)
+_DISCHARGE_STATUS_RE = re.compile(
+    r"\b(discharge\s+(?:status|mode|type|classification)|exit\s+status|treatment\s+status|outcome)\b",
+    re.IGNORECASE,
+)
+_ATTENDANCE_COL_RE = re.compile(r"^\s*(?:attended|attendance(?:\s+status)?)\s*$", re.IGNORECASE)
+_ABSENT_VAL_RE = re.compile(
+    r"\b(?:no|0|false|absent|did\s+not|not\s+attend\w*|unattend\w*|dna|missed|cancel\w*|no\s+show)\b",
+    re.IGNORECASE,
+)
+_PRESENT_VAL_RE = re.compile(r"\b(?:yes|1|true|present|attend\w*|completed|done|ok)\b", re.IGNORECASE)
 _PHASE_COL_RE = re.compile(r"\bphase\b", re.IGNORECASE)
 _LOCATION_COL_RE = re.compile(r"\b(location|dorm|dormitory|ward)\b", re.IGNORECASE)
-_AGE_COL_RE = re.compile(r"^\s*age\s*$|\bage\b", re.IGNORECASE)
 _STOCK_COL_RE = re.compile(r"\b(stock(?:\s+balance)?|balance|qty|quantity|on[\s-]*hand|available)\b", re.IGNORECASE)
 _DRUG_CAT_RE = re.compile(r"\b(category|class|drug\s+type|classification|group)\b", re.IGNORECASE)
 _MED_NAME_RE = re.compile(r"\b(medicine|drug|item|generic|brand|product)\b", re.IGNORECASE)
 _EXPIRY_COL_RE = re.compile(r"\b(expir(?:y|ation|ing))\b", re.IGNORECASE)
 
+# Prescribed vs. Support Services keywords (excluding demographic/classification columns)
+_SVC_EXCLUDE_RE = re.compile(
+    r"\b(attainment|classification|status|category|employment|date|birthday|address|province)\b",
+    re.IGNORECASE,
+)
+_PRESCRIBED_SVC_RE = re.compile(
+    r"\b(medical|psychiatric|dental|psychological|social|referral|spiritual|religious|"
+    r"sports|recreation|residential|house\s+care|aftercare|follow[\s-]*up|"
+    r"screening|assessment|structured|modalit|vocational|skills|coaching|family\s+support|outreach)\b",
+    re.IGNORECASE,
+)
+_SUPPORT_SVC_RE = re.compile(
+    r"\b(dde|volunteer|detox(?:ification)?|placement|educational\s+opportunit|drug\s+test|"
+    r"hiv|family/social|networking|community\s+reinforcement)\b",
+    re.IGNORECASE,
+)
+
 _AUTHORIZED_RESIDENTIAL_BEDS = 106
-_FIRST_TRANCHE_PESO_VALUE = 680.0
 _PATIENT_DB_NUMBERS = frozenset({3, 6})
-
-
-@dataclass
-class PresetResult:
-    """Structured output of a DB-specific dashboard preset with deduplication metadata."""
-
-    kpis: list[dict[str, str]]
-    charts: list[dict[str, Any]]
-    used_kinds: set[str] = field(default_factory=set)
-    used_cols: set[str] = field(default_factory=set)
 
 
 def entity_label(db_number: int | None, plural: bool = True) -> str:
@@ -80,23 +128,7 @@ def entity_label(db_number: int | None, plural: bool = True) -> str:
     return "Records" if plural else "Record"
 
 
-def parse_safe_float(raw: Any) -> float | None:
-    """Parses finite numbers from cells, stripping PHP/₱/commas/% and rejecting NaN/Inf."""
-    text = sanitize_prompt_label(str(raw or ""), 40)
-    if not text:
-        return None
-    cleaned = _NUMERIC_CLEAN_RE.sub("", text).strip()
-    if not cleaned:
-        return None
-    try:
-        val = float(cleaned)
-    except ValueError:
-        return None
-    return val if math.isfinite(val) else None
-
-
 def _parse_likert_score(raw: Any) -> float | None:
-    """Parses numeric (1-5) or textual ('5 - Strongly Agree', 'Agree') ARTA CSM Likert scores."""
     val = parse_safe_float(raw)
     if val is not None and 1.0 <= val <= 5.0:
         return val
@@ -112,71 +144,39 @@ def _parse_likert_score(raw: Any) -> float | None:
     return None
 
 
-def assign_grid_spans(charts: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Assigns clean 2-column grid spans so 1- and 3-chart dashboards never leave an orphan cell."""
+def assign_grid_spans(
+    charts: list[dict[str, Any]],
+    *,
+    max_charts: int = 8,
+) -> list[dict[str, Any]]:
+    """Assigns clean 2-column grid spans (up to 8 panels) so odd-count dashboards never leave an orphan cell."""
     if not charts:
         return []
-    out = [dict(c) for c in charts[:4]]
+    out = [dict(c) for c in charts[:max_charts]]
     if len(out) == 1:
         out[0]["span"] = "full"
-    elif len(out) == 3:
+    elif len(out) % 2 == 1 and all(c.get("span") != "full" for c in out):
         out[0]["span"] = "full"
-        out[1]["span"] = "half"
-        out[2]["span"] = "half"
+        for item in out[1:]:
+            item.setdefault("span", "half")
     else:
         for item in out:
             item.setdefault("span", "half")
     return out
 
 
-def build_monthly_trend_chart(
-    rows: list[dict[str, str]],
-    schema: WorkbookSchema,
-    *,
-    title: str = "Monthly Trend",
-) -> dict[str, Any] | None:
-    """Builds a chronological monthly area chart (requires >= 2 distinct months)."""
-    primary_date = schema.primary_date
-    if not primary_date:
-        return None
-    ym_c: Counter[str] = Counter(
-        f"{yr}-{mo:02d}"
-        for r in rows
-        for yr, mo in (parse_year_month(str(r.get(primary_date, ""))),)
-        if yr and mo
-    )
-    if len(ym_c) < 2:
-        return None
-    data = [{"label": k, "value": v} for k, v in sorted(ym_c.items())[-12:]]
-    return {
-        "title": title,
-        "subtitle": f"{len(data)} active months",
-        "chartType": "area",
-        "valueFormat": "number",
-        "xKey": "label",
-        "series": [{"key": "value", "label": "Records"}],
-        "data": data,
-    }
-
-
 def build_sex_split_chart(
     rows: list[dict[str, str]],
     schema: WorkbookSchema,
     *,
-    title: str = "Distribution by Sex",
+    title: str = "Gender",
 ) -> dict[str, Any] | None:
-    """Builds a pie chart of Male/Female record counts."""
+    """Builds the official Gender donut/pie chart of Male/Female counts."""
     sex_col = schema.sex_col
     if not sex_col:
         return None
-    freq: Counter[str] = Counter(
-        _normalize_sex(str(r.get(sex_col, ""))) for r in rows
-    )
-    data = [
-        {"label": k, "value": v}
-        for k, v in sorted(freq.items(), key=lambda kv: (-kv[1], kv[0]))
-        if v > 0 and k != "Unspecified"
-    ]
+    freq: Counter[str] = Counter(_normalize_sex(str(r.get(sex_col, ""))) for r in rows)
+    data = [{"label": k, "value": freq[k]} for k in ("Male", "Female") if freq.get(k, 0) > 0]
     if len(data) < 2:
         return None
     return {
@@ -190,11 +190,83 @@ def build_sex_split_chart(
     }
 
 
+def _build_services_breakdown_chart(
+    rows: list[dict[str, str]],
+    schema: WorkbookSchema,
+    *,
+    pattern: re.Pattern[str],
+    title: str,
+) -> dict[str, Any] | None:
+    """Builds Prescribed or Support Services bar chart showing Services vs. Recipients counts."""
+    service_cols = [
+        h
+        for h in schema.headers
+        if h != schema.sex_col
+        and not _is_non_service_helper_column(h)
+        and not _SVC_EXCLUDE_RE.search(h)
+        and pattern.search(h)
+    ]
+    if not service_cols:
+        return None
+    split_cols = resolve_split_name_columns(schema.headers)
+    has_names = bool(schema.primary_name or split_cols is not None)
+    points: list[dict[str, Any]] = []
+    for col in service_cols:
+        svc_total = 0.0
+        recipients: set[str] = set()
+        row_hits = 0
+        for idx, r in enumerate(rows):
+            raw_v = str(r.get(col, ""))
+            if not is_non_empty_entry(raw_v):
+                continue
+            row_hits += 1
+            num = parse_safe_float(raw_v)
+            add_val = num if (num is not None and num > 0) else 1.0
+            if math.isfinite(svc_total + add_val):
+                svc_total += add_val
+            if has_names:
+                raw_n = extract_canonical_person_name(
+                    r, schema.headers, schema.primary_name
+                )
+                recipients.add(sanitize_prompt_label(raw_n, 64).lower() if is_non_empty_entry(raw_n) else f"r-{idx}")
+            else:
+                recipients.add(f"r-{idx}")
+        if row_hits > 0:
+            points.append(
+                {
+                    "label": compact_header_label(col, 24),
+                    "Services": int(round(svc_total)),
+                    "Recipients": len(recipients),
+                    "_sort": svc_total,
+                }
+            )
+    if len(points) < 2:
+        return None
+    points.sort(key=lambda item: (-float(item["_sort"]), str(item["label"])))
+    clean_pts = [
+        {"label": p["label"], "Services": p["Services"], "Recipients": p["Recipients"]}
+        for p in points[:10]
+    ]
+    return {
+        "title": title,
+        "subtitle": f"Top {len(clean_pts)} active services (Services vs. Recipients)",
+        "chartType": "bar",
+        "layout": "vertical",
+        "valueFormat": "number",
+        "xKey": "label",
+        "series": [
+            {"key": "Services", "label": "Services"},
+            {"key": "Recipients", "label": "Recipients"},
+        ],
+        "data": clean_pts,
+    }
+
+
 def build_services_by_sex_chart(
     rows: list[dict[str, str]],
     schema: WorkbookSchema,
     *,
-    title: str = "Top Services by Sex",
+    title: str = "Services Rendered by Sex",
 ) -> dict[str, Any] | None:
     """Builds a grouped bar chart of top active service/metric columns split by Male/Female."""
     sex_col = schema.sex_col
@@ -247,90 +319,10 @@ def build_services_by_sex_chart(
     }
 
 
-def build_category_chart(
-    rows: list[dict[str, str]],
-    col: str,
-    *,
-    title: str | None = None,
-    chart_type: str | None = None,
-    max_items: int = 8,
-) -> dict[str, Any] | None:
-    """Builds a frequency bar or pie chart for a bounded categorical column."""
-    freq: Counter[str] = Counter(
-        val
-        for r in rows
-        for val in (sanitize_prompt_label(r.get(col, ""), 36),)
-        if is_non_empty_entry(val)
-    )
-    if not freq or len(freq) > 25:
-        return None
-    top_items = sorted(freq.items(), key=lambda kv: (-kv[1], kv[0]))[:max_items]
-    data = [{"label": k, "value": v} for k, v in top_items]
-    chosen_type = chart_type or ("pie" if 2 <= len(data) <= 5 else "bar")
-    short_col = compact_header_label(col, 28)
-    return {
-        "title": title or f"Breakdown by {short_col}",
-        "subtitle": f"{sum(d['value'] for d in data):,} tagged records",
-        "chartType": chosen_type,
-        "valueFormat": "number",
-        "xKey": "label",
-        "series": [{"key": "value", "label": "Count"}],
-        "data": data,
-    }
-
-
-def build_age_bracket_chart(
-    rows: list[dict[str, str]],
-    age_col: str,
-) -> dict[str, Any] | None:
-    """Builds an age-bracket bar chart across standard clinical cohorts."""
-    buckets = {
-        "<18": 0,
-        "18–25": 0,
-        "26–35": 0,
-        "36–45": 0,
-        "46–59": 0,
-        "60+": 0,
-    }
-    total = 0
-    for r in rows:
-        val = parse_safe_float(r.get(age_col, ""))
-        if val is None or val <= 0 or val > 120:
-            continue
-        total += 1
-        if val < 18:
-            buckets["<18"] += 1
-        elif val <= 25:
-            buckets["18–25"] += 1
-        elif val <= 35:
-            buckets["26–35"] += 1
-        elif val <= 45:
-            buckets["36–45"] += 1
-        elif val <= 59:
-            buckets["46–59"] += 1
-        else:
-            buckets["60+"] += 1
-    if total < 2:
-        return None
-    data = [{"label": k, "value": v} for k, v in buckets.items() if v > 0]
-    if len(data) < 2:
-        return None
-    return {
-        "title": "Age Distribution",
-        "subtitle": f"{total:,} records with age",
-        "chartType": "bar",
-        "valueFormat": "number",
-        "xKey": "label",
-        "series": [{"key": "value", "label": "Count"}],
-        "data": data,
-    }
-
-
 def build_multi_tab_chart(rows: list[dict[str, str]]) -> dict[str, Any] | None:
     """Builds a bar chart comparing record volumes across worksheet tabs."""
     tab_counts = Counter(
-        sanitize_prompt_label(r.get("_Tab", ""), 36) or "Primary Tab"
-        for r in rows
+        sanitize_prompt_label(r.get("_Tab", ""), 36) or "Primary Tab" for r in rows
     )
     if len(tab_counts) < 2:
         return None
@@ -356,9 +348,7 @@ def build_base_kpis(
 ) -> list[dict[str, str]]:
     """Builds generic fallback KPIs respecting official TRC Patients vs. Clients terminology."""
     noun = entity_label(db_number, plural=True)
-    kpis: list[dict[str, str]] = [
-        {"label": "Active Records", "value": f"{len(rows):,}"},
-    ]
+    kpis: list[dict[str, str]] = [{"label": "Active Records", "value": f"{len(rows):,}"}]
     has_names = bool(
         schema.primary_name or resolve_split_name_columns(schema.headers) is not None
     )
@@ -368,22 +358,72 @@ def build_base_kpis(
         else 0
     )
     if uniq > 0:
-        kpis.append({"label": f"Unique {noun}", "value": f"{uniq:,}"})
-    sex_col = schema.sex_col
-    if sex_col:
-        sex_c = Counter(_normalize_sex(str(r.get(sex_col, ""))) for r in rows)
-        m_cnt = sex_c.get("Male", 0)
-        f_cnt = sex_c.get("Female", 0)
-        if m_cnt + f_cnt > 0:
-            kpis.append({"label": "Male / Female", "value": f"{m_cnt:,} / {f_cnt:,}"})
+        lbl = f"Total Active {noun}" if db_number in _PATIENT_DB_NUMBERS else f"Total Enrolled {noun}"
+        kpis.append({"label": lbl, "value": f"{uniq:,}"})
+    sex_kpi = sex_pct_kpi(rows, schema.sex_col)
+    if sex_kpi:
+        kpis.append(sex_kpi)
     return kpis
+
+
+def build_demographics_preset(
+    rows: list[dict[str, str]],
+    schema: WorkbookSchema,
+    db_number: int | None,
+) -> PresetResult:
+    """Official COH-IC-010-0 Monthly Statistics Demographics preset (up to 8 official panels)."""
+    noun = entity_label(db_number, plural=True)
+    has_names = bool(
+        schema.primary_name or resolve_split_name_columns(schema.headers) is not None
+    )
+    uniq = (
+        len(_collect_scope_clients(rows, schema.primary_name, schema.headers))
+        if has_names
+        else len(rows)
+    )
+    headline_label = (
+        "Total Active Patients" if db_number in _PATIENT_DB_NUMBERS else f"Total Enrolled {noun}"
+    )
+    kpis: list[dict[str, str]] = [{"label": headline_label, "value": f"{uniq:,}"}]
+    if len(rows) != uniq:
+        kpis.append({"label": "Active Records", "value": f"{len(rows):,}"})
+    sex_kpi = sex_pct_kpi(rows, schema.sex_col)
+    if sex_kpi:
+        kpis.append(sex_kpi)
+
+    charts, consumed = collect_official_demographic_charts(rows, schema, max_panels=8)
+    res = PresetResult(kpis=kpis[:4], charts=charts, used_cols=consumed)
+    if schema.sex_col and schema.sex_col.lower() in consumed:
+        res.used_kinds.add("sex_split")
+    return res
+
+
+def _compute_avg_los_days(
+    rows: Sequence[dict[str, str]],
+    adm_col: str | None,
+    dis_col: str | None,
+) -> int | None:
+    if not adm_col or not dis_col:
+        return None
+    spans: list[int] = []
+    for r in rows:
+        d1 = parse_full_date(str(r.get(adm_col, "")))
+        d2 = parse_full_date(str(r.get(dis_col, "")))
+        if d1 and d2 and d2 >= d1:
+            days = (d2 - d1).days
+            if days <= 1825:
+                spans.append(days)
+    return int(round(sum(spans) / len(spans))) if spans else None
 
 
 def build_residential_preset(
     rows: list[dict[str, str]],
     schema: WorkbookSchema,
+    *,
+    all_rows: Sequence[dict[str, str]] | None = None,
 ) -> PresetResult:
-    """DB #6 Form 4 - Residential executive preset (occupancy vs. 106 authorized beds)."""
+    """DB #6 Form 4 - Residential preset aligned to Monthly Major Services-19.pdf Page 1 (COH-IC-011-0)."""
+    _ = all_rows
     has_names = bool(
         schema.primary_name or resolve_split_name_columns(schema.headers) is not None
     )
@@ -393,48 +433,207 @@ def build_residential_preset(
         else len(rows)
     )
     occ_pct = min(999.9, (uniq / float(_AUTHORIZED_RESIDENTIAL_BEDS)) * 100.0)
-    kpis = [
-        {"label": "Unique Patients", "value": f"{uniq:,}"},
-        {"label": "Active Records", "value": f"{len(rows):,}"},
-        {"label": "Est. Occupancy (106 Beds)", "value": f"{occ_pct:.1f}%"},
+    adm_col = next((h for h in schema.headers if _ADMISSION_DATE_RE.search(h)), None)
+    dis_date_col = next((h for h in schema.headers if _DISCHARGE_DATE_RE.search(h)), None)
+    dis_status_col = next((h for h in schema.headers if _DISCHARGE_STATUS_RE.search(h)), None)
+    avg_los = _compute_avg_los_days(rows, adm_col, dis_date_col)
+
+    kpis: list[dict[str, str]] = [
+        {"label": "Total Active Patients", "value": f"{uniq:,}"},
+        {"label": "Bed Occupancy Rate", "value": f"{occ_pct:.1f}%"},
+        (
+            {"label": "Average Length of Stay", "value": f"{avg_los:,} Days"}
+            if avg_los is not None
+            else {"label": "Active Records", "value": f"{len(rows):,}"}
+        ),
     ]
-    sex_col = schema.sex_col
-    if sex_col:
-        sex_c = Counter(_normalize_sex(str(r.get(sex_col, ""))) for r in rows)
-        kpis.append(
-            {
-                "label": "Male / Female",
-                "value": f"{sex_c.get('Male', 0):,} / {sex_c.get('Female', 0):,}",
-            }
-        )
+    sex_kpi = sex_pct_kpi(rows, schema.sex_col)
+    if sex_kpi:
+        kpis.append(sex_kpi)
 
     res = PresetResult(kpis=kpis[:4], charts=[])
-    trend = build_monthly_trend_chart(rows, schema, title="Monthly Residential Census")
-    if trend:
-        res.charts.append(trend)
+    active_line = build_monthly_omf_line_chart(
+        rows,
+        schema,
+        title="Active Patients",
+        subtitle="Total Number of Patients Served (Overall / Male / Female)",
+        unique_people=True,
+    )
+    if active_line:
+        res.charts.append(active_line)
         res.used_kinds.add("monthly")
-    svc_sex = build_services_by_sex_chart(rows, schema, title="Services Rendered by Sex")
-    if svc_sex:
-        res.charts.append(svc_sex)
+
+    occ_line = build_monthly_omf_line_chart(
+        rows,
+        schema,
+        title="Bed Occupancy Rate",
+        subtitle=f"% of {_AUTHORIZED_RESIDENTIAL_BEDS} Authorized Beds (Overall / Male / Female)",
+        denominator=float(_AUTHORIZED_RESIDENTIAL_BEDS),
+        unique_people=True,
+    )
+    if occ_line:
+        res.charts.append(occ_line)
+
+    if adm_col and adm_col != schema.primary_date:
+        adm_chart = build_monthly_omf_line_chart(rows, schema, title="Admission (Inflow)", date_col=adm_col)
+        if adm_chart:
+            res.charts.append(adm_chart)
+    if dis_date_col and dis_date_col != schema.primary_date:
+        dis_chart = build_monthly_omf_line_chart(rows, schema, title="Discharge (Outflow)", date_col=dis_date_col)
+        if dis_chart:
+            res.charts.append(dis_chart)
+    if dis_status_col:
+        st_chart = build_category_chart(rows, dis_status_col, title="Graduate & Discharge Modes", chart_type="bar")
+        if st_chart:
+            res.charts.append(st_chart)
+            res.used_cols.add(dis_status_col.lower())
+
+    prescribed = _build_services_breakdown_chart(
+        rows, schema, pattern=_PRESCRIBED_SVC_RE, title="Prescribed Services"
+    )
+    if prescribed:
+        res.charts.append(prescribed)
         res.used_kinds.add("services_by_sex")
+    support = _build_services_breakdown_chart(
+        rows, schema, pattern=_SUPPORT_SVC_RE, title="Support Services"
+    )
+    if support and len(res.charts) < 6:
+        res.charts.append(support)
+    if "services_by_sex" not in res.used_kinds:
+        svc_sex = build_services_by_sex_chart(rows, schema, title="Services Rendered by Sex")
+        if svc_sex:
+            res.charts.append(svc_sex)
+            res.used_kinds.add("services_by_sex")
+
     phase_col = next((h for h in schema.headers if _PHASE_COL_RE.search(h)), None)
-    if phase_col:
+    if phase_col and len(res.charts) < 8:
         phase_chart = build_category_chart(rows, phase_col, title="Patients by Phase", chart_type="pie")
         if phase_chart:
             res.charts.append(phase_chart)
             res.used_cols.add(phase_col.lower())
     loc_col = next((h for h in schema.headers if _LOCATION_COL_RE.search(h)), None)
-    if loc_col and len(res.charts) < 4:
-        loc_chart = build_category_chart(rows, loc_col, title="Dormitory / Location Breakdown", chart_type="bar")
+    if loc_col and len(res.charts) < 8:
+        loc_chart = build_category_chart(rows, loc_col, title="Dormitory / Location", chart_type="bar")
         if loc_chart:
             res.charts.append(loc_chart)
             res.used_cols.add(loc_col.lower())
-    age_col = next((h for h in schema.headers if _AGE_COL_RE.search(h)), None)
-    if age_col and len(res.charts) < 4:
-        age_chart = build_age_bracket_chart(rows, age_col)
-        if age_chart:
-            res.charts.append(age_chart)
-            res.used_cols.add(age_col.lower())
+
+    remaining_slots = max(0, 8 - len(res.charts))
+    if remaining_slots > 0:
+        demo_charts, demo_cols = collect_official_demographic_charts(
+            rows, schema, used_cols=res.used_cols, max_panels=remaining_slots
+        )
+        res.charts.extend(demo_charts)
+        res.used_cols.update(demo_cols)
+        if schema.sex_col and schema.sex_col.lower() in demo_cols:
+            res.used_kinds.add("sex_split")
+    return res
+
+
+def build_opd_aftercare_preset(
+    rows: list[dict[str, str]],
+    schema: WorkbookSchema,
+    *,
+    all_rows: Sequence[dict[str, str]] | None = None,
+) -> PresetResult:
+    """DB #5 Form 3 - OPD/AP preset aligned to Monthly Major Services-19.pdf Pages 2 & 3 (COH-IC-011-0)."""
+    has_names = bool(
+        schema.primary_name or resolve_split_name_columns(schema.headers) is not None
+    )
+    uniq = (
+        len(_collect_scope_clients(rows, schema.primary_name, schema.headers))
+        if has_names
+        else len(rows)
+    )
+    att_col = next((h for h in schema.headers if _ATTENDANCE_COL_RE.match(h)), None)
+    att_yes = 0
+    att_no = 0
+    if att_col:
+        for r in rows:
+            val = sanitize_prompt_label(r.get(att_col, ""), 32).lower()
+            if val in _BLANK_SENTINELS:
+                continue
+            if _ABSENT_VAL_RE.search(val):
+                att_no += 1
+            elif _PRESENT_VAL_RE.search(val):
+                att_yes += 1
+    att_total = att_yes + att_no
+
+    kpis: list[dict[str, str]] = [
+        {"label": "Total Enrolled Clients", "value": f"{uniq:,}"},
+        {"label": "Active Encounters", "value": f"{len(rows):,}"},
+    ]
+    if att_total > 0:
+        att_pct = (att_yes / att_total) * 100.0
+        kpis.append({"label": "Attendance Rate", "value": f"{att_pct:.1f}% ({att_yes}/{att_total})"})
+    sex_kpi = sex_pct_kpi(rows, schema.sex_col)
+    if sex_kpi:
+        kpis.append(sex_kpi)
+
+    res = PresetResult(kpis=kpis[:4], charts=[])
+    active_line = build_monthly_omf_line_chart(
+        rows, schema, title="Active Clients", subtitle="Total Number of Clients Served", unique_people=True
+    )
+    if active_line:
+        res.charts.append(active_line)
+        res.used_kinds.add("monthly")
+    else:
+        trend = build_monthly_trend_with_benchmark_chart(
+            rows, schema, title="Active Clients", all_rows=all_rows, chart_type="line"
+        )
+        if trend:
+            res.charts.append(trend)
+            res.used_kinds.add("monthly")
+
+    if att_total > 0 and att_col:
+        res.charts.append(
+            {
+                "title": "Attendance Rate",
+                "subtitle": f"{(att_yes / att_total) * 100.0:.1f}% ({att_yes:,}/{att_total:,} attended)",
+                "chartType": "pie",
+                "valueFormat": "number",
+                "xKey": "label",
+                "series": [{"key": "value", "label": "Sessions"}],
+                "data": [
+                    {"label": "Attended", "value": att_yes},
+                    {"label": "Did Not Attend", "value": att_no},
+                ],
+            }
+        )
+        res.used_cols.add(att_col.lower())
+
+    adm_col = next((h for h in schema.headers if _ADMISSION_DATE_RE.search(h)), None)
+    if adm_col and adm_col != schema.primary_date:
+        adm_chart = build_monthly_omf_line_chart(rows, schema, title="Admission (Inflow)", date_col=adm_col)
+        if adm_chart:
+            res.charts.append(adm_chart)
+    dis_date_col = next((h for h in schema.headers if _DISCHARGE_DATE_RE.search(h)), None)
+    if dis_date_col and dis_date_col != schema.primary_date:
+        dis_chart = build_monthly_omf_line_chart(rows, schema, title="Discharge (Outflow)", date_col=dis_date_col)
+        if dis_chart:
+            res.charts.append(dis_chart)
+
+    prescribed = _build_services_breakdown_chart(
+        rows, schema, pattern=_PRESCRIBED_SVC_RE, title="Prescribed Services"
+    )
+    if prescribed:
+        res.charts.append(prescribed)
+        res.used_kinds.add("services_by_sex")
+    support = _build_services_breakdown_chart(
+        rows, schema, pattern=_SUPPORT_SVC_RE, title="Support Services"
+    )
+    if support and len(res.charts) < 6:
+        res.charts.append(support)
+
+    remaining_slots = max(0, 6 - len(res.charts))
+    if remaining_slots > 0:
+        demo_charts, demo_cols = collect_official_demographic_charts(
+            rows, schema, used_cols=res.used_cols, max_panels=remaining_slots
+        )
+        res.charts.extend(demo_charts)
+        res.used_cols.update(demo_cols)
+        if schema.sex_col and schema.sex_col.lower() in demo_cols:
+            res.used_kinds.add("sex_split")
     return res
 
 
@@ -458,9 +657,7 @@ def _compute_sqd_scores(
             if num >= 1:
                 total_pos += pos
                 total_valid += valid
-            sqd_data.append(
-                {"label": f"SQD{num}", "value": round((pos / valid) * 100.0, 1)}
-            )
+            sqd_data.append({"label": f"SQD{num}", "value": round((pos / valid) * 100.0, 1)})
     return sqd_data, total_pos, total_valid
 
 
@@ -505,6 +702,8 @@ def _build_section_csm_chart(
 def build_subcart_preset(
     rows: list[dict[str, str]],
     schema: WorkbookSchema,
+    *,
+    all_rows: Sequence[dict[str, str]] | None = None,
 ) -> PresetResult:
     """DB #2 SubCART Monitoring Tool ARTA MC 2023-05 CSM / SQD executive preset."""
     seen_sqd: dict[int, str] = {}
@@ -521,19 +720,14 @@ def build_subcart_preset(
         overall_pct = round((total_pos / total_valid) * 100.0, 1)
         score_str = f"{overall_pct:.1f}%"
         tier = (
-            "Outstanding"
-            if overall_pct >= 95.0
-            else "Very Satisfactory"
-            if overall_pct >= 90.0
-            else "Satisfactory"
-            if overall_pct >= 80.0
-            else "Fair"
-            if overall_pct >= 60.0
+            "Outstanding" if overall_pct >= 95.0
+            else "Very Satisfactory" if overall_pct >= 90.0
+            else "Satisfactory" if overall_pct >= 80.0
+            else "Fair" if overall_pct >= 60.0
             else "Poor"
         )
     else:
-        score_str = "N/A"
-        tier = "N/A"
+        score_str, tier = "N/A", "N/A"
 
     sec_col = next((h for h in schema.headers if _SECTION_COL_RE.search(h)), None)
     sec_chart, top_sec_label = (
@@ -573,74 +767,16 @@ def build_subcart_preset(
         if ct_chart:
             res.charts.append(ct_chart)
             res.used_cols.add(ctype_col.lower())
-    trend = build_monthly_trend_chart(rows, schema, title="Monthly Survey Volume")
+    trend = build_monthly_trend_with_benchmark_chart(
+        rows, schema, title="Monthly Survey Volume", all_rows=all_rows, series_label="Surveys"
+    )
     if trend:
         res.charts.append(trend)
         res.used_kinds.add("monthly")
     return res
 
 
-def build_konsulta_preset(
-    rows: list[dict[str, str]],
-    schema: WorkbookSchema,
-) -> PresetResult:
-    """DB #4 Form 2 - KONSULTA / Yakap executive preset."""
-    check_col = next((h for h in schema.headers if _YAKAP_CHECKUP_RE.search(h)), None)
-    fpe_cnt = 0
-    followup_cnt = 0
-    if check_col:
-        for r in rows:
-            val = str(r.get(check_col, "")).lower()
-            if "fpe" in val or "first patient" in val:
-                fpe_cnt += 1
-            elif "follow" in val:
-                followup_cnt += 1
-    tranche_val = fpe_cnt * _FIRST_TRANCHE_PESO_VALUE
-    res = PresetResult(
-        kpis=[
-            {"label": "Total Encounters", "value": f"{len(rows):,}"},
-            {"label": "FPE Visits", "value": f"{fpe_cnt:,}"},
-            {"label": "Est. 1st Tranche", "value": f"₱{tranche_val:,.2f}"},
-            {"label": "Follow-Up Visits", "value": f"{followup_cnt:,}"},
-        ],
-        charts=[],
-    )
-    status_col = next(
-        (
-            h
-            for h in schema.headers
-            if _YAKAP_STATUS_RE.search(h) and not _YAKAP_EXCLUDED_STATUS_RE.search(h)
-        ),
-        None,
-    )
-    if status_col:
-        st_chart = build_category_chart(rows, status_col, title="Yakap Enlistment Status", chart_type="pie")
-        if st_chart:
-            res.charts.append(st_chart)
-            res.used_cols.add(status_col.lower())
-    if check_col:
-        ck_chart = build_category_chart(rows, check_col, title="Consultation / Package Types", chart_type="bar")
-        if ck_chart:
-            res.charts.append(ck_chart)
-            res.used_cols.add(check_col.lower())
-    pwud_col = next((h for h in schema.headers if _IF_PWUD_RE.search(h)), None)
-    if pwud_col:
-        pw_chart = build_category_chart(rows, pwud_col, title="PWUD vs. Non-PWUD Split", chart_type="pie")
-        if pw_chart:
-            res.charts.append(pw_chart)
-            res.used_cols.add(pwud_col.lower())
-    trend = build_monthly_trend_chart(rows, schema, title="Monthly PCSU Encounters")
-    if trend:
-        res.charts.append(trend)
-        res.used_kinds.add("monthly")
-    return res
-
-
-def _build_yes_no_eligibility_chart(
-    rows: list[dict[str, str]],
-    flag_col: str,
-) -> dict[str, Any] | None:
-    """Counts Yes / No / Unspecified MAIFIP eligibility explicitly without stripping 'No'."""
+def _build_yes_no_eligibility_chart(rows: list[dict[str, str]], flag_col: str) -> dict[str, Any] | None:
     counts: Counter[str] = Counter()
     for r in rows:
         raw = sanitize_prompt_label(r.get(flag_col, ""), 16).lower()
@@ -648,14 +784,10 @@ def _build_yes_no_eligibility_chart(
             counts["Yes (Eligible)"] += 1
         elif raw == "no":
             counts["No (Ineligible)"] += 1
-        elif raw:
+        elif raw and raw not in _BLANK_SENTINELS:
             counts[raw.title()] += 1
     if not counts:
         return None
-    data = [
-        {"label": k, "value": v}
-        for k, v in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
-    ]
     return {
         "title": "MAIFIP Eligibility (Yes / No)",
         "subtitle": f"{sum(counts.values()):,} evaluated records",
@@ -663,20 +795,19 @@ def _build_yes_no_eligibility_chart(
         "valueFormat": "number",
         "xKey": "label",
         "series": [{"key": "value", "label": "Records"}],
-        "data": data,
+        "data": [{"label": k, "value": v} for k, v in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))],
     }
 
 
 def build_social_class_preset(
     rows: list[dict[str, str]],
     schema: WorkbookSchema,
+    *,
+    all_rows: Sequence[dict[str, str]] | None = None,
 ) -> PresetResult:
-    """DB #10 Social Classification & MAIFIP preset (strictly gating automated MAIFIP sums on Flag == Yes)."""
+    """DB #10 Social Classification & MAIFIP preset aligned to Monthly v4-18.pdf Page 7."""
     flag_col = next((h for h in schema.headers if _MAIFIP_FLAG_RE.search(h)), None)
-    amt_col = next(
-        (h for h in schema.headers if h != flag_col and _MAIFIP_AMT_RE.search(h)),
-        None,
-    )
+    amt_col = next((h for h in schema.headers if h != flag_col and _MAIFIP_AMT_RE.search(h)), None)
     tier_col = next((h for h in schema.headers if _DISCOUNT_TIER_RE.search(h)), None)
     price_col = next(
         (h for h in schema.headers if h not in {flag_col, amt_col} and _PRICE_COL_RE.search(h)),
@@ -695,7 +826,7 @@ def build_social_class_preset(
             yes_cnt += 1
         if amt_col and is_yes:
             v = parse_safe_float(r.get(amt_col, ""))
-            if v is not None and v > 0:
+            if v is not None and v > 0 and math.isfinite(maifip_sum + v):
                 maifip_sum += v
 
     pct_yes = (yes_cnt / len(rows) * 100.0) if (rows and flag_col) else 0.0
@@ -708,6 +839,12 @@ def build_social_class_preset(
         kpis.append({"label": "MAIFIP Share", "value": f"{pct_yes:.1f}%"})
 
     res = PresetResult(kpis=kpis[:4], charts=[])
+    trend = build_monthly_trend_with_benchmark_chart(
+        rows, schema, title="Social Classification", all_rows=all_rows, series_label="Assessments"
+    )
+    if trend:
+        res.charts.append(trend)
+        res.used_kinds.add("monthly")
     if tier_col:
         t_chart = build_category_chart(rows, tier_col, title="Social Classification Tiers", chart_type="bar")
         if t_chart:
@@ -728,7 +865,7 @@ def build_social_class_preset(
                 continue
             t_lbl = sanitize_prompt_label(r.get(tier_col, ""), 28)
             v = parse_safe_float(r.get(val_col, ""))
-            if is_non_empty_entry(t_lbl) and v is not None and v > 0:
+            if is_non_empty_entry(t_lbl) and v is not None and v > 0 and math.isfinite(tier_sums[t_lbl] + v):
                 tier_sums[t_lbl] += v
         if tier_sums:
             c_data = [
@@ -746,15 +883,10 @@ def build_social_class_preset(
                     "data": c_data,
                 }
             )
-    trend = build_monthly_trend_chart(rows, schema, title="Monthly Social Classification")
-    if trend:
-        res.charts.append(trend)
-        res.used_kinds.add("monthly")
     return res
 
 
 def _parse_expiry_date(raw: Any) -> date | None:
-    """Parses exact expiration date first; falls back to calendar month-end when only Year/Month exists."""
     text = str(raw or "").strip()
     if not text:
         return None
@@ -771,6 +903,8 @@ def _parse_expiry_date(raw: Any) -> date | None:
 def build_pharmacy_preset(
     rows: list[dict[str, str]],
     schema: WorkbookSchema,
+    *,
+    all_rows: Sequence[dict[str, str]] | None = None,
 ) -> PresetResult:
     """DB #13 Pharmacy Dashboard inventory & exact-date expiry preset."""
     stock_col = next((h for h in schema.headers if _STOCK_COL_RE.search(h)), None)
@@ -788,7 +922,9 @@ def build_pharmacy_preset(
         if stock_col:
             v = parse_safe_float(r.get(stock_col, ""))
             if v is not None:
-                total_units += max(0.0, v)
+                pos_v = max(0.0, v)
+                if math.isfinite(total_units + pos_v):
+                    total_units += pos_v
                 if v <= 10:
                     low_stock += 1
         if exp_col:
@@ -823,7 +959,7 @@ def build_pharmacy_preset(
         for r in rows:
             name = sanitize_prompt_label(r.get(med_col, ""), 28)
             val = parse_safe_float(r.get(stock_col, ""))
-            if is_non_empty_entry(name) and val is not None and val > 0:
+            if is_non_empty_entry(name) and val is not None and val > 0 and math.isfinite(med_totals[name] + val):
                 med_totals[name] += val
         if med_totals:
             m_data = [
@@ -835,6 +971,7 @@ def build_pharmacy_preset(
                     "title": f"Top Medicines by {compact_header_label(stock_col, 18)}",
                     "subtitle": f"Top {len(m_data)} items",
                     "chartType": "bar",
+                    "layout": "vertical",
                     "valueFormat": "number",
                     "xKey": "label",
                     "series": [{"key": "value", "label": "Units"}],
@@ -857,7 +994,9 @@ def build_pharmacy_preset(
         )
         if exp_col:
             res.used_cols.add(exp_col.lower())
-    trend = build_monthly_trend_chart(rows, schema, title="Monthly Pharmacy Activity")
+    trend = build_monthly_trend_with_benchmark_chart(
+        rows, schema, title="Monthly Pharmacy Activity", all_rows=all_rows, series_label="Entries"
+    )
     if trend:
         res.charts.append(trend)
         res.used_kinds.add("monthly")
@@ -868,15 +1007,19 @@ def fill_generic_charts(
     rows: list[dict[str, str]],
     schema: WorkbookSchema,
     preset: PresetResult,
+    *,
+    all_rows: Sequence[dict[str, str]] | None = None,
+    min_target: int = 4,
+    max_charts: int = 8,
 ) -> list[dict[str, Any]]:
-    """Tops up a workbook dashboard to 3–4 non-redundant panels using deduplicated kinds & columns."""
-    charts = list(preset.charts)
+    """Tops up a workbook dashboard up to min_target non-redundant panels using deduplicated kinds & columns."""
+    charts = list(preset.charts[:max_charts])
     used_titles = {c["title"].lower() for c in charts}
     used_kinds = set(preset.used_kinds)
     used_cols = set(preset.used_cols)
 
     def _add(chart: dict[str, Any] | None, *, kind: str = "", col: str = "") -> None:
-        if not chart or len(charts) >= 4:
+        if not chart or len(charts) >= min_target:
             return
         if kind and kind in used_kinds:
             return
@@ -891,12 +1034,27 @@ def fill_generic_charts(
         if col:
             used_cols.add(col.lower())
 
-    _add(build_monthly_trend_chart(rows, schema, title="Monthly Activity Trend"), kind="monthly")
-    _add(build_multi_tab_chart(rows), kind="multi_tab")
-    _add(build_services_by_sex_chart(rows, schema, title="Services by Sex"), kind="services_by_sex")
-    _add(build_sex_split_chart(rows, schema, title="Sex Distribution"), kind="sex_split")
+    if len(charts) < min_target:
+        demo_charts, demo_cols = collect_official_demographic_charts(
+            rows, schema, used_cols=used_cols, max_panels=min_target - len(charts)
+        )
+        for dc in demo_charts:
+            _add(dc)
+        used_cols.update(demo_cols)
+        if schema.sex_col and schema.sex_col.lower() in demo_cols:
+            used_kinds.add("sex_split")
 
-    if len(charts) < 4:
+    _add(
+        build_monthly_trend_with_benchmark_chart(
+            rows, schema, title="Monthly Activity Trend", all_rows=all_rows
+        ),
+        kind="monthly",
+    )
+    _add(build_multi_tab_chart(rows), kind="multi_tab")
+    _add(build_services_by_sex_chart(rows, schema, title="Services Rendered by Sex"), kind="services_by_sex")
+    _add(build_sex_split_chart(rows, schema, title="Gender"), kind="sex_split")
+
+    if len(charts) < min_target:
         for col in schema.headers:
             if (
                 col in {"_Tab", schema.sex_col, schema.primary_name}
@@ -906,7 +1064,7 @@ def fill_generic_charts(
                 continue
             if any(h in col.lower() for h in _CAT_COL_HINTS):
                 _add(build_category_chart(rows, col), col=col)
-                if len(charts) >= 4:
+                if len(charts) >= min_target:
                     break
 
     if len(charts) < 2:
@@ -931,4 +1089,4 @@ def fill_generic_charts(
                 },
                 kind="populated_cols",
             )
-    return assign_grid_spans(charts)
+    return assign_grid_spans(charts, max_charts=max_charts)

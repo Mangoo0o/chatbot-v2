@@ -169,6 +169,23 @@ def _extract_single_visual_claims(
                 val, unit = _parse_numeric_token(m.group(0))
                 if val is not None:
                     claims.append((sanitize_cell_label(m.group(0), 24), val, unit))
+    ref_line = payload.get("referenceLine")
+    if isinstance(ref_line, dict):
+        ref_val = ref_line.get("value")
+        if isinstance(ref_val, (int, float)) and not isinstance(ref_val, bool):
+            if math.isfinite(float(ref_val)):
+                claims.append((f"{ref_val}", float(ref_val), "benchmark"))
+        elif isinstance(ref_val, str) and ref_val.strip():
+            parsed_val, _ = _parse_numeric_token(sanitize_cell_label(ref_val, 32))
+            if parsed_val is not None:
+                claims.append((sanitize_cell_label(ref_val, 24), parsed_val, "benchmark"))
+        ref_label = ref_line.get("label")
+        if isinstance(ref_label, str) and ref_label.strip():
+            cleaned_lbl = _strip_non_claim_patterns(sanitize_cell_label(ref_label, 64))
+            for m in _NUM_TOKEN_RE.finditer(cleaned_lbl):
+                val, unit = _parse_numeric_token(m.group(0))
+                if val is not None and not (unit == "number" and 1990 <= val <= 2100 and val.is_integer()):
+                    claims.append((sanitize_cell_label(m.group(0), 24), val, "benchmark"))
     for point in payload.get("data") or ():
         if not isinstance(point, dict):
             continue
@@ -204,6 +221,7 @@ def _extract_source_numbers(source_context: str) -> tuple[set[float], dict[str, 
         "number": set(_SMALL_STRUCTURAL_CONSTANTS),
         "percent": set(),
         "currency": set(),
+        "benchmark": set(),
     }
     cleaned = _strip_non_claim_patterns(source_context)
     for m in _NUM_TOKEN_RE.finditer(cleaned):
@@ -212,6 +230,7 @@ def _extract_source_numbers(source_context: str) -> tuple[set[float], dict[str, 
             continue
         all_nums.add(val)
         by_unit[unit].add(val)
+        by_unit["benchmark"].add(val)
         if unit != "number":
             by_unit["number"].add(val)
     return all_nums, by_unit
@@ -223,14 +242,18 @@ def _is_value_grounded(
     all_nums: set[float],
     by_unit: dict[str, set[float]],
 ) -> bool:
-    pool = by_unit.get(unit, all_nums) if unit in {"percent", "currency"} else all_nums
+    pool = (
+        by_unit.get(unit, all_nums)
+        if unit in {"percent", "currency", "benchmark"}
+        else all_nums
+    )
     if val in pool:
         return True
     # Strict exact match for non-decimal integer counts (prevents off-by-1..2 census hallucinations)
     if unit == "number" and val.is_integer():
         return any(s.is_integer() and s == val for s in pool)
-    # Allow 1-decimal display rounding on percentages and decimals (e.g. 4.7% matching 4.72%)
-    tol = 0.15 if unit == "percent" else max(0.05, abs(val) * 0.002)
+    # Allow 1-decimal display rounding on percentages, benchmarks, and decimals (e.g. 4.7% matching 4.72%)
+    tol = 0.15 if unit in {"percent", "benchmark"} else max(0.05, abs(val) * 0.002)
     return any(
         abs(val - s) <= tol and ((val < 0) == (s < 0) or abs(val) <= 0.15)
         for s in pool

@@ -18,6 +18,14 @@ from app.dashboard_builder import (
     is_custom_dashboard_request,
     is_dashboard_request,
 )
+from app.dashboard_demographics import (
+    normalize_case_category,
+    normalize_civil_status,
+    normalize_education,
+    normalize_employment,
+    normalize_program_modality,
+    parse_safe_float,
+)
 from app.numeric_verifier import verify_numeric_grounding
 from app.sheet_analytics import prepare_workbooks
 from app.sheets_service import SheetService, sheet_service
@@ -344,14 +352,29 @@ def test_residential_dashboard_preset_kpis_charts_and_interactive_slicers() -> N
 
     assert payload["title"] == "Form 4 - Residential Dashboard"
     assert "DB #6" in payload["badge"]
-    assert len(payload["charts"]) == 4
-    # Deduplication: all chart titles are distinct
+    assert len(payload["charts"]) == 7
+    # Deduplication: all chart titles are distinct, and Dormitory 'Location' stays out of Geographic Location
     chart_titles = [c["title"].lower() for c in payload["charts"]]
     assert len(chart_titles) == len(set(chart_titles))
+    assert "dormitory / location" in chart_titles
+    assert "geographic location" not in chart_titles
 
     kpi_labels = [k["label"] for k in payload["kpis"]]
-    assert "Unique Patients" in kpi_labels
+    assert "Total Active Patients" in kpi_labels
     assert any("Occupancy" in lbl for lbl in kpi_labels)
+    chart_titles_list = [c["title"] for c in payload["charts"]]
+    assert "Active Patients" in chart_titles_list
+    assert "Bed Occupancy Rate" in chart_titles_list
+    assert "Age Group" in chart_titles_list
+    # Verify official DOH-TRCLU 7 Age Group bins + horizontal bar layout
+    age_chart = next(c for c in payload["charts"] if c["title"] == "Age Group")
+    assert age_chart["layout"] == "vertical"
+    assert [pt["label"] for pt in age_chart["data"]] == [
+        "Below 18", "18-19", "20-30", "31-40", "41-50", "51-60", "61 and Above"
+    ]
+    # Verify 3-series Overall / Male / Female on Active Patients (COH-IC-011-0)
+    active_chart = next(c for c in payload["charts"] if c["title"] == "Active Patients")
+    assert [s["key"] for s in active_chart["series"]] == ["Overall", "Male", "Female"]
 
     slicer_groups = [s["group"] for s in payload["slicers"]]
     assert slicer_groups == ["sex", "year"]
@@ -366,6 +389,248 @@ def test_residential_dashboard_preset_kpis_charts_and_interactive_slicers() -> N
     after_fence = md.split("```")[-1].strip()
     assert "\n" not in after_fence
     assert "6 active patients" in after_fence
+
+
+def test_official_demographics_8_panels_and_program_slicer() -> None:
+    """Verifies Monthly v4-18.pdf Pages 1-3 COH-IC-010-0 Demographics 8 official headers & Program slicer."""
+    pwuds_wb = {
+        "mentionKey": "PWUDs_Dashboard",
+        "workbookTitle": "PWUDs Dashboard",
+        "tabsSummary": "Masterlist",
+        "tabNames": ["Masterlist"],
+        "rowCount": 4,
+        "headers": [
+            "Date",
+            "Name",
+            "Program",
+            "Province",
+            "Sex",
+            "Case Category",
+            "Civil Status",
+            "Employment",
+            "Religion",
+            "Educational Attainment",
+            "Age",
+        ],
+        "rows": [
+            {
+                "Date": "2026-01-10",
+                "Name": "Juan Dela Cruz",
+                "Program": "Residential",
+                "Province": "La Union",
+                "Sex": "Male",
+                "Case Category": "Court Mandated",
+                "Civil Status": "Single",
+                "Employment": "Employed",
+                "Religion": "Roman Catholic",
+                "Educational Attainment": "High School Graduate",
+                "Age": "34",
+            },
+            {
+                "Date": "2026-02-12",
+                "Name": "Maria Clara",
+                "Program": "Residential",
+                "Province": "Ilocos Sur",
+                "Sex": "Female",
+                "Case Category": "Voluntary",
+                "Civil Status": "Married",
+                "Employment": "Unemployed",
+                "Religion": "Iglesia ni Cristo",
+                "Educational Attainment": "College Level",
+                "Age": "25",
+            },
+            {
+                "Date": "2026-03-14",
+                "Name": "Pedro Santos",
+                "Program": "OPD",
+                "Province": "Pangasinan",
+                "Sex": "Male",
+                "Case Category": "HCPN",
+                "Civil Status": "Live-in",
+                "Employment": "Employed",
+                "Religion": "Roman Catholic",
+                "Educational Attainment": "Vocational/Technical",
+                "Age": "45",
+            },
+            {
+                "Date": "2026-04-18",
+                "Name": "Jose Rizal",
+                "Program": "Aftercare",
+                "Province": "Benguet",
+                "Sex": "Male",
+                "Case Category": "Court Mandated",
+                "Civil Status": "Separated",
+                "Employment": "Employed",
+                "Religion": "Roman Catholic",
+                "Educational Attainment": "ALS",
+                "Age": "19",
+            },
+        ],
+        "sharedUrl": "https://docs.google.com/spreadsheets/d/1dashPwuds00000010/edit",
+        "spreadsheetId": "1dashPwuds00000010",
+        "connectionState": "Connected",
+        "accessScope": "user",
+        "lastSyncedAt": "09:15",
+    }
+    md = build_deterministic_dashboard_response(
+        [pwuds_wb], prepare_workbooks([pwuds_wb]), query="make a demographics dashboard"
+    )
+    payload = _extract_dashboard_json(md)
+    titles = [c["title"] for c in payload["charts"]]
+    assert titles == [
+        "Geographic Location",
+        "Gender",
+        "Case Category",
+        "Civil Status",
+        "Employment",
+        "Religion",
+        "Educational Attainment",
+        "Age Group",
+    ]
+    geo = next(c for c in payload["charts"] if c["title"] == "Geographic Location")
+    assert {pt["label"]: pt["value"] for pt in geo["data"]} == {
+        "La Union": 1,
+        "Ilocos Sur": 1,
+        "Pangasinan": 1,
+        "Others": 1,
+    }
+    edu = next(c for c in payload["charts"] if c["title"] == "Educational Attainment")
+    assert edu["layout"] == "vertical"
+    assert len(edu["data"]) == 11
+    assert edu["data"][0]["label"] == "ALS"
+    assert edu["data"][-1]["label"] == "Post-Graduate"
+    # Program slicer exposes Residential, OPD, Aftercare slices
+    slicer_groups = [s["group"] for s in payload["slicers"]]
+    assert "program" in slicer_groups
+    assert "program=Residential" in payload["slices"]
+    assert "program=OPD" in payload["slices"]
+    assert "program=Aftercare" in payload["slices"]
+
+
+def test_official_dcf_presets_and_prior_year_average_reference_line() -> None:
+    """Verifies Form 1 ER, Form 2 YAKAP (with prior-year average line), Form 5 Patient Nav, Form 6 Lab/DFW, and Form 3 OPD/AP."""
+    er_wb = {
+        "mentionKey": "Form_1_ER",
+        "workbookTitle": "Form 1 - ER Cases and Admission",
+        "tabsSummary": "ER",
+        "tabNames": ["ER"],
+        "rowCount": 4,
+        "headers": ["Date", "Name", "Program", "Disposition", "Age"],
+        "rows": [
+            {"Date": "2025-01-10", "Name": "P1", "Program": "DDE", "Disposition": "Managed", "Age": "28"},
+            {"Date": "2025-02-12", "Name": "P2", "Program": "Med Detox", "Disposition": "Managed", "Age": "35"},
+            {"Date": "2026-01-15", "Name": "P3", "Program": "OPD", "Disposition": "Intra-Referral", "Age": "41"},
+            {"Date": "2026-02-20", "Name": "P4", "Program": "Residential", "Disposition": "Inter-Referral", "Age": "22"},
+        ],
+        "sharedUrl": "https://docs.google.com/spreadsheets/d/1dashEr00000011/edit",
+        "spreadsheetId": "1dashEr00000011",
+        "connectionState": "Connected",
+        "accessScope": "user",
+        "lastSyncedAt": "09:15",
+    }
+    er_payload = _extract_dashboard_json(
+        build_deterministic_dashboard_response([er_wb], prepare_workbooks([er_wb]), query="make a dashboard for 2026")
+    )
+    er_titles = [c["title"] for c in er_payload["charts"]]
+    assert "New Admission by Program" in er_titles
+    assert "ER Cases Disposition" in er_titles
+    er_trend = next(c for c in er_payload["charts"] if "Trend" in c["title"])
+    assert er_trend["referenceLine"]["value"] == 1.0
+    assert "2025 Average" in er_trend["referenceLine"]["label"]
+
+    nav_wb = {
+        "mentionKey": "Form_5_Patient_Navigation",
+        "workbookTitle": "Form 5 - Patient Navigation",
+        "tabsSummary": "Nav",
+        "tabNames": ["Nav"],
+        "rowCount": 4,
+        "headers": ["Date", "If PWUD", "Reason", "Medium"],
+        "rows": [
+            {"Date": "2025-05-01", "If PWUD": "PWUD", "Reason": "Session", "Medium": "Walk-in"},
+            {"Date": "2025-06-01", "If PWUD": "PWUD", "Reason": "Session", "Medium": "Walk-in"},
+            {"Date": "2026-01-05", "If PWUD": "PWUD", "Reason": "Session", "Medium": "Walk-in"},
+            {"Date": "2026-02-05", "If PWUD": "Non-PWUD", "Reason": "Inquiry", "Medium": "Phone"},
+        ],
+        "sharedUrl": "https://docs.google.com/spreadsheets/d/1dashNav00000012/edit",
+        "spreadsheetId": "1dashNav00000012",
+        "connectionState": "Connected",
+        "accessScope": "user",
+        "lastSyncedAt": "09:15",
+    }
+    nav_payload = _extract_dashboard_json(
+        build_deterministic_dashboard_response([nav_wb], prepare_workbooks([nav_wb]), query="make a dashboard")
+    )
+    nav_titles = [c["title"] for c in nav_payload["charts"]]
+    assert "Patient Navigation" in nav_titles
+    assert "PWUD vs. Non-PWUD" in nav_titles
+    assert "Top Reasons" in nav_titles
+    assert "Medium" in nav_titles
+
+    lab_wb = {
+        "mentionKey": "Form_6_DFW",
+        "workbookTitle": "Form 6 - DFW v2",
+        "tabsSummary": "Lab",
+        "tabNames": ["Lab"],
+        "rowCount": 4,
+        "headers": ["Date", "DFW Category", "Collection Type", "DFW Status"],
+        "rows": [
+            {"Date": "2025-05-01", "DFW Category": "DFW", "Collection Type": "TRCLU", "DFW Status": "Awarded"},
+            {"Date": "2025-06-01", "DFW Category": "Non-DFW", "Collection Type": "TRCLU", "DFW Status": "Completed Drug Testing"},
+            {"Date": "2026-01-10", "DFW Category": "DFW", "Collection Type": "Remote", "DFW Status": "On-Going Drug Testing"},
+            {"Date": "2026-02-10", "DFW Category": "Non-DFW", "Collection Type": "TRCLU", "DFW Status": "In Coordination"},
+        ],
+        "sharedUrl": "https://docs.google.com/spreadsheets/d/1dashLab00000013/edit",
+        "spreadsheetId": "1dashLab00000013",
+        "connectionState": "Connected",
+        "accessScope": "user",
+        "lastSyncedAt": "09:15",
+    }
+    lab_payload = _extract_dashboard_json(
+        build_deterministic_dashboard_response([lab_wb], prepare_workbooks([lab_wb]), query="make a dashboard")
+    )
+    lab_titles = [c["title"] for c in lab_payload["charts"]]
+    assert "Drug Test" in lab_titles
+    assert "DFW vs. Non-DFW" in lab_titles
+    assert "Collection Type" in lab_titles
+    assert "DFW Status Pipeline" in lab_titles
+
+    opd_wb = {
+        "mentionKey": "Form_3_OPD_AP",
+        "workbookTitle": "Form 3 - OPD/AP",
+        "tabsSummary": "OPD",
+        "tabNames": ["OPD"],
+        "rowCount": 4,
+        "headers": ["Date", "Name", "Sex", "Program", "Attended"],
+        "rows": [
+            {"Date": "2026-01-04", "Name": "C1", "Sex": "Male", "Program": "OPD", "Attended": "Yes"},
+            {"Date": "2026-02-04", "Name": "C2", "Sex": "Male", "Program": "OPD", "Attended": "No"},
+            {"Date": "2026-01-14", "Name": "C3", "Sex": "Female", "Program": "Aftercare", "Attended": "Yes"},
+            {"Date": "2026-02-14", "Name": "C4", "Sex": "Male", "Program": "Aftercare", "Attended": "Yes"},
+        ],
+        "sharedUrl": "https://docs.google.com/spreadsheets/d/1dashOpd00000014/edit",
+        "spreadsheetId": "1dashOpd00000014",
+        "connectionState": "Connected",
+        "accessScope": "user",
+        "lastSyncedAt": "09:15",
+    }
+    opd_payload = _extract_dashboard_json(
+        build_deterministic_dashboard_response([opd_wb], prepare_workbooks([opd_wb]), query="make a dashboard")
+    )
+    opd_titles = [c["title"] for c in opd_payload["charts"]]
+    assert "Active Clients" in opd_titles
+    assert "Attendance Rate" in opd_titles
+    assert any("Attendance Rate" == k["label"] and "75.0%" in k["value"] for k in opd_payload["kpis"])
+
+    # Multi-sheet trends focus ("make a monthly trends dashboard") builds official service trends with benchmark lines
+    multi_trends = _extract_dashboard_json(
+        build_deterministic_dashboard_response(
+            [er_wb, nav_wb, lab_wb],
+            prepare_workbooks([er_wb, nav_wb, lab_wb]),
+            query="make a monthly trends dashboard for all sheets",
+        )
+    )
+    assert multi_trends["title"] == "DOH-TRCLU Monthly Statistics Trends"
+    assert any(c.get("referenceLine") for c in multi_trends["charts"])
 
 
 def test_subcart_sqd0_textual_likert_and_zero_valid_na() -> None:
@@ -479,6 +744,19 @@ def test_numeric_verifier_checks_fenced_dashboard_blocks() -> None:
     assert ok_res.verified is True
     assert ok_res.total_claims >= 3
 
+    hallucinated_ref_dash = (
+        '```dashboard\n'
+        '{"title":"YAKAP Trends","kpis":[{"label":"Active","value":"4"}],'
+        '"charts":[{"title":"YAKAP","chartType":"bar","xKey":"label","series":[{"key":"value","label":"Count"}],'
+        '"referenceLine":{"value":777,"label":"2025 Average: 777"},'
+        '"data":[{"label":"Male","value":2},{"label":"Female","value":2}]}]}\n'
+        '```\n'
+        'Summary.'
+    )
+    ref_bad = verify_numeric_grounding(hallucinated_ref_dash, source_ctx)
+    assert ref_bad.verified is False
+    assert any("777" in claim for claim in ref_bad.ungrounded_claims)
+
     hallucinated_dash = (
         '```dashboard\n'
         '{"title":"Residential Dashboard","kpis":[{"label":"Active","value":"4"}],'
@@ -490,6 +768,37 @@ def test_numeric_verifier_checks_fenced_dashboard_blocks() -> None:
     bad_res = verify_numeric_grounding(hallucinated_dash, source_ctx)
     assert bad_res.verified is False
     assert any("999" in claim for claim in bad_res.ungrounded_claims)
+
+
+def test_pdf_normalizer_edge_cases_and_string_benchmark_verification() -> None:
+    """Regression tests for reviewer-caught normalizer edge cases and strict referenceLine verification."""
+    assert parse_safe_float(0) == 0.0
+    assert normalize_employment("No") == "Unemployed"
+    assert normalize_employment("None") == "Unemployed"
+    assert normalize_employment("Not working") == "Unemployed"
+    assert normalize_employment("N/A") is None
+    assert normalize_education("College Undergraduate") == "College Level"
+    assert normalize_education("BS Information Technology") == "College Level"
+    assert normalize_education("Grade 8") == "Junior High School"
+    assert normalize_education("Grade 12") == "Senior High School"
+    assert normalize_education("Post-Secondary") is None
+    assert normalize_education("Informal Schooling") is None
+    assert normalize_case_category("Involuntary") == "Court Mandated"
+    assert normalize_civil_status("Unmarried") == "Single"
+    assert normalize_program_modality("Out-patient Rehabilitation") == "OPD"
+
+    source_ctx = "[DETERMINISTIC PYTHON ANALYTICS]:\n- Active Patients: 4\n- Male: 2, Female: 2\n"
+    # String referenceLine.value AND small hallucinated benchmark (7 not in source) MUST fail verification
+    str_ref_bad = (
+        '```dashboard\n'
+        '{"title":"YAKAP","kpis":[{"label":"Active","value":"4"}],'
+        '"charts":[{"title":"YAKAP","chartType":"bar","xKey":"label","series":[{"key":"value","label":"Count"}],'
+        '"referenceLine":{"value":"7","label":"2025 Average: 7"},'
+        '"data":[{"label":"Male","value":2},{"label":"Female","value":2}]}]}\n```\nSummary.'
+    )
+    res_bad = verify_numeric_grounding(str_ref_bad, source_ctx)
+    assert res_bad.verified is False
+    assert any("7" in claim for claim in res_bad.ungrounded_claims)
 
 
 def test_dashboard_fast_path_zero_llm_rbac_isolation_and_custom_llm_protocol(
