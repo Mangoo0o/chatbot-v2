@@ -1,15 +1,15 @@
-import {useEffect, useRef, useState} from 'react';
-import {VStack, HStack, StackItem} from '@astryxdesign/core/Layout';
-import {Heading, Text} from '@astryxdesign/core/Text';
-import {Card} from '@astryxdesign/core/Card';
-import {Banner} from '@astryxdesign/core/Banner';
-import {Token} from '@astryxdesign/core/Token';
-import {TextInput} from '@astryxdesign/core/TextInput';
-import {Button} from '@astryxdesign/core/Button';
-import {IconButton} from '@astryxdesign/core/IconButton';
-import {Icon} from '@astryxdesign/core/Icon';
-import {Divider} from '@astryxdesign/core/Divider';
-import {useAnnounce} from '@astryxdesign/core/hooks';
+import { useEffect, useRef, useState } from 'react';
+import { VStack, HStack, StackItem } from '@astryxdesign/core/Layout';
+import { Heading, Text } from '@astryxdesign/core/Text';
+import { Card } from '@astryxdesign/core/Card';
+import { Banner } from '@astryxdesign/core/Banner';
+import { Token } from '@astryxdesign/core/Token';
+import { TextInput } from '@astryxdesign/core/TextInput';
+import { Button } from '@astryxdesign/core/Button';
+import { IconButton } from '@astryxdesign/core/IconButton';
+import { Icon } from '@astryxdesign/core/Icon';
+import { Divider } from '@astryxdesign/core/Divider';
+import { useAnnounce } from '@astryxdesign/core/hooks';
 import {
   ArrowPathIcon,
   BeakerIcon,
@@ -21,7 +21,7 @@ import type {
   FeedbackModelSummary,
   FeedbackTriggerTestResult,
 } from '../data/clinicalData';
-import {ConfirmDialog} from './ConfirmDialog';
+import { ConfirmDialog } from './ConfirmDialog';
 
 export interface FeedbackMlControlsCardProps {
   summary: FeedbackModelSummary;
@@ -91,11 +91,11 @@ export function FeedbackMlControlsCard({
       const res = await fetch('/api/admin/feedback/triggers', {
         method: 'POST',
         credentials: 'include',
-        headers: {'Content-Type': 'application/json'},
+        headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
-        body: JSON.stringify({phrase: clean, action}),
+        body: JSON.stringify({ phrase: clean, action }),
       });
-      const data = (await res.json().catch(() => ({}))) as {detail?: string};
+      const data = (await res.json().catch(() => ({}))) as { detail?: string };
       if (controller.signal.aborted) {
         return;
       }
@@ -142,11 +142,11 @@ export function FeedbackMlControlsCard({
       const res = await fetch('/api/admin/feedback/triggers/remove', {
         method: 'POST',
         credentials: 'include',
-        headers: {'Content-Type': 'application/json'},
+        headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
-        body: JSON.stringify({feature_key: rawKey}),
+        body: JSON.stringify({ feature_key: rawKey }),
       });
-      const data = (await res.json().catch(() => ({}))) as {detail?: string};
+      const data = (await res.json().catch(() => ({}))) as { detail?: string };
       if (controller.signal.aborted) {
         return;
       }
@@ -187,13 +187,13 @@ export function FeedbackMlControlsCard({
       const res = await fetch('/api/admin/feedback/test-trigger', {
         method: 'POST',
         credentials: 'include',
-        headers: {'Content-Type': 'application/json'},
+        headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
-        body: JSON.stringify({followup_message: clean}),
+        body: JSON.stringify({ followup_message: clean }),
       });
       const data = (await res.json().catch(() => ({}))) as Partial<
         FeedbackTriggerTestResult
-      > & {detail?: string};
+      > & { detail?: string };
       if (controller.signal.aborted) {
         return;
       }
@@ -243,7 +243,7 @@ export function FeedbackMlControlsCard({
         credentials: 'include',
       });
       if (!res.ok) {
-        const err = (await res.json().catch(() => ({}))) as {detail?: string};
+        const err = (await res.json().catch(() => ({}))) as { detail?: string };
         const msg = err.detail ?? 'Could not reset learned AI weights.';
         setLocalError(msg);
         announce(msg);

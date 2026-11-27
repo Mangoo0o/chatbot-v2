@@ -367,6 +367,7 @@ def refresh_sheet_links_from_google(
             .all()
         )
         any_succeeded = False
+        any_changed = False
         for link in fresh_links:
             fetched, err_name = results_by_id.get(link.id, (None, "UnknownError"))
             if fetched is not None:
@@ -375,17 +376,29 @@ def refresh_sheet_links_from_google(
                     str(fetched.get("workbookTitle") or "").strip()
                     or link.workbook_title
                 )
-                link.workbook_title = resolved_title
-                if is_placeholder_workbook_title(
-                    link.mention_key, link.spreadsheet_id
-                ):
-                    link.mention_key = sanitize_mention_key(resolved_title)
-                link.tabs_summary = fetched["tabsSummary"]
-                link.tabs_json = json.dumps(fetched["tabNames"])
-                link.row_count = fetched["rowCount"]
-                link.headers_json = json.dumps(fetched["headers"])
-                link.rows_json = json.dumps(fetched["rows"])
-                link.connection_state = "Connected"
+                new_tabs_json = json.dumps(fetched["tabNames"])
+                new_headers_json = json.dumps(fetched["headers"])
+                new_rows_json = json.dumps(fetched["rows"])
+                content_changed = (
+                    link.workbook_title != resolved_title
+                    or link.tabs_json != new_tabs_json
+                    or link.headers_json != new_headers_json
+                    or link.rows_json != new_rows_json
+                    or link.connection_state != "Connected"
+                )
+                if content_changed:
+                    any_changed = True
+                    link.workbook_title = resolved_title
+                    if is_placeholder_workbook_title(
+                        link.mention_key, link.spreadsheet_id
+                    ):
+                        link.mention_key = sanitize_mention_key(resolved_title)
+                    link.tabs_summary = fetched["tabsSummary"]
+                    link.tabs_json = new_tabs_json
+                    link.row_count = fetched["rowCount"]
+                    link.headers_json = new_headers_json
+                    link.rows_json = new_rows_json
+                    link.connection_state = "Connected"
                 link.last_synced_at = fetched["lastSyncedAt"]
             else:
                 logger.warning(
@@ -397,8 +410,10 @@ def refresh_sheet_links_from_google(
                 link.connection_state = "Attention"
 
         db.commit()
-        if any_succeeded or not sheet_service.get_cached_workbook_count():
+        if any_changed or not sheet_service.get_cached_workbook_count():
             return sync_memory_cache_from_db(db)
+        if any_succeeded:
+            sheet_service.touch_sync_epoch()
         return sheet_service.get_cached_workbooks()
 
 

@@ -300,3 +300,29 @@ class DenseEmbeddingCache(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utc_now, onupdate=_utc_now, nullable=False
     )
+
+
+
+class UploadedReferenceDoc(Base):
+    """Admin-uploaded DOH-TRCLU reference document (PDF/DOCX/TXT/MD) with RBAC visibility scope."""
+
+    __tablename__ = "uploaded_reference_docs"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=_uuid_str)
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    filename: Mapped[str] = mapped_column(String(200), nullable=False)
+    content_type: Mapped[str] = mapped_column(
+        String(128), default="application/octet-stream", nullable=False
+    )
+    access_scope: Mapped[str] = mapped_column(
+        String(32), default="user", index=True, nullable=False
+    )
+    is_active: Mapped[bool] = mapped_column(
+        Boolean, default=True, index=True, nullable=False
+    )
+    extracted_text: Mapped[str] = mapped_column(Text, nullable=False)
+    chunk_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    uploaded_by: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now, nullable=False
+    )

@@ -22,6 +22,7 @@ from app.auth import get_current_user, get_effective_role
 from app.database import get_db
 from app.gemini_service import ChatStreamRequestContext, generate_chat_sse_stream
 from app.knowledge_service import knowledge_service
+from app.reference_docs_service import reference_docs_service
 from app.ml_feedback_service import (
     TurnRetrievalTrace,
     classify_implicit_dissatisfaction,
@@ -544,6 +545,8 @@ def _prepare_chat_caches_and_sheets(
         knowledge_service.sync_from_db(db)
     if not ml_feedback_service.is_hydrated():
         ml_feedback_service.sync_from_db(db)
+    if not reference_docs_service.is_hydrated():
+        reference_docs_service.sync_from_db(db)
 
     mentioned_sheets = _resolve_connected_target_keys(
         message, context_tabs, effective_role

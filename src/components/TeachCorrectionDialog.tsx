@@ -1,5 +1,5 @@
-import {type FormEvent, useEffect, useMemo, useRef, useState} from 'react';
-import {Dialog, DialogHeader} from '@astryxdesign/core/Dialog';
+import { type FormEvent, useEffect, useMemo, useRef, useState } from 'react';
+import { Dialog, DialogHeader } from '@astryxdesign/core/Dialog';
 import {
   Layout,
   LayoutContent,
@@ -7,21 +7,21 @@ import {
   HStack,
   StackItem,
 } from '@astryxdesign/core/Layout';
-import {Text} from '@astryxdesign/core/Text';
-import {TextInput} from '@astryxdesign/core/TextInput';
-import {TextArea} from '@astryxdesign/core/TextArea';
-import {Selector} from '@astryxdesign/core/Selector';
-import {Switch} from '@astryxdesign/core/Switch';
-import {Banner} from '@astryxdesign/core/Banner';
-import {Card} from '@astryxdesign/core/Card';
-import {Divider} from '@astryxdesign/core/Divider';
-import {Button} from '@astryxdesign/core/Button';
-import {Icon} from '@astryxdesign/core/Icon';
+import { Text } from '@astryxdesign/core/Text';
+import { TextInput } from '@astryxdesign/core/TextInput';
+import { TextArea } from '@astryxdesign/core/TextArea';
+import { Selector } from '@astryxdesign/core/Selector';
+import { Switch } from '@astryxdesign/core/Switch';
+import { Banner } from '@astryxdesign/core/Banner';
+import { Card } from '@astryxdesign/core/Card';
+import { Divider } from '@astryxdesign/core/Divider';
+import { Button } from '@astryxdesign/core/Button';
+import { Icon } from '@astryxdesign/core/Icon';
 import {
   ToggleButton,
   ToggleButtonGroup,
 } from '@astryxdesign/core/ToggleButton';
-import {useAnnounce} from '@astryxdesign/core/hooks';
+import { useAnnounce } from '@astryxdesign/core/hooks';
 import {
   ChevronDownIcon,
   ChevronUpIcon,
@@ -220,9 +220,9 @@ function TeachCorrectionForm({
   const [showAdvanced, setShowAdvanced] = useState<boolean>(() =>
     Boolean(
       draft.existingId ||
-        draft.isPinned ||
-        draft.expiresAt ||
-        draft.isActive === false,
+      draft.isPinned ||
+      draft.expiresAt ||
+      draft.isActive === false,
     ),
   );
   const [resolveAllRelated, setResolveAllRelated] = useState<boolean>(true);
@@ -257,7 +257,7 @@ function TeachCorrectionForm({
       void fetch('/api/admin/knowledge/check-conflicts', {
         method: 'POST',
         credentials: 'include',
-        headers: {'Content-Type': 'application/json'},
+        headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
         body: JSON.stringify({
           title: title.trim(),
@@ -369,7 +369,7 @@ function TeachCorrectionForm({
       const res = await fetch('/api/admin/knowledge/draft', {
         method: 'POST',
         credentials: 'include',
-        headers: {'Content-Type': 'application/json'},
+        headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
         body: JSON.stringify({
           note: cleanNote,
@@ -380,7 +380,7 @@ function TeachCorrectionForm({
       });
       const data = (await res.json().catch(() => ({}))) as Partial<
         SmartRuleDraftResponse
-      > & {detail?: string};
+      > & { detail?: string };
       if (controller.signal.aborted) {
         return;
       }
@@ -473,7 +473,7 @@ function TeachCorrectionForm({
       const res = await fetch(endpoint, {
         method,
         credentials: 'include',
-        headers: {'Content-Type': 'application/json'},
+        headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
         body: JSON.stringify({
           title: cleanTitle,
@@ -506,8 +506,8 @@ function TeachCorrectionForm({
       onClose();
       const idsToResolve =
         resolveAllRelated &&
-        Array.isArray(draft.resolveFeedbackIds) &&
-        draft.resolveFeedbackIds.length > 0
+          Array.isArray(draft.resolveFeedbackIds) &&
+          draft.resolveFeedbackIds.length > 0
           ? draft.resolveFeedbackIds
           : undefined;
       onSaved(data.entry, {

@@ -2,13 +2,19 @@ import type {StatusDotVariant} from '@astryxdesign/core/StatusDot';
 
 export type UserRole = 'user' | 'staff' | 'admin';
 export type ClinicalMode = 'consult' | 'protocol' | 'sheet';
-export type ModelTier = 'hydrogen' | 'instant' | 'flash' | 'pro' | 'neon';
+export type ModelTier = 'auto' | 'hydrogen' | 'instant' | 'flash' | 'pro' | 'neon';
 export type ThinkingLevel = 'low' | 'medium' | 'high';
 
 export const MODEL_TIER_CONFIG: Record<
   ModelTier,
   {id: string; shortLabel: string; fullLabel: string; description: string}
 > = {
+  auto: {
+    id: 'auto',
+    shortLabel: 'Auto Smart',
+    fullLabel: 'Auto (Smart Router)',
+    description: '0-token Python fast path + adaptive Gemini routing',
+  },
   hydrogen: {
     id: 'gemini-4-hydrogen',
     shortLabel: 'Hydrogen',
@@ -203,6 +209,56 @@ export interface FeedbackModelSummary {
   recurring_issues?: RecurringFeedbackCluster[];
 }
 
+export interface NumericGroundingInfo {
+  verified: boolean;
+  total_claims: number;
+  grounded_claims: number;
+  ungrounded_claims: string[];
+  grounding_ratio: number;
+}
+
+export interface ClinicalPulseAlert {
+  id: string;
+  severity: 'info' | 'warning' | 'error';
+  title: string;
+  detail: string;
+  suggested_prompt: string;
+  workbook_scope: string;
+}
+
+export interface RuntimeTelemetrySummary {
+  total_turns: number;
+  zero_token_turns: number;
+  fast_path_turns: number;
+  cache_hit_turns: number;
+  live_gemini_turns: number;
+  zero_token_rate: number;
+  avg_latency_ms: number;
+  fast_avg_latency_ms: number;
+  live_avg_latency_ms: number;
+  grounding_checked: number;
+  grounding_passed: number;
+  grounding_pass_rate: number;
+  auto_corrected_turns: number;
+  python_tool_calls: number;
+  model_breakdown: Record<string, number>;
+  fast_path_breakdown: Record<string, number>;
+}
+
+export interface UploadedReferenceDocItem extends Record<string, unknown> {
+  id: string;
+  title: string;
+  filename: string;
+  content_type: string;
+  access_scope: UserRole;
+  is_active: boolean;
+  chunk_count: number;
+  char_count: number;
+  preview: string;
+  uploaded_by: string;
+  created_at: string | null;
+}
+
 export interface ChatTurn {
   id: string;
   clientKey?: string;
@@ -213,6 +269,12 @@ export interface ChatTurn {
   userFeedback?: 'up' | 'down' | null;
   userReasonTag?: string;
   implicitFlagged?: boolean;
+  numericGrounding?: NumericGroundingInfo;
+  followUps?: string[];
+  fastPath?: string;
+  cacheHit?: boolean;
+  latencyMs?: number;
+  modelUsed?: string;
   sheetCitation?: {
     title: string;
     tabName: string;

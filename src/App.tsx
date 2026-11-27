@@ -100,7 +100,7 @@ export default function App() {
   const [currentUser, setCurrentUser] = useState<AuthSessionUser | null>(null);
   const [authChecked, setAuthChecked] = useState<boolean>(false);
   const [isAuthOpen, setIsAuthOpen] = useState<boolean>(false);
-  const [modelTier] = useState<ModelTier>('instant');
+  const [modelTier] = useState<ModelTier>('auto');
   const [thinkingLevel, setThinkingLevel] = useState<ThinkingLevel>('low');
   const [clinicalMode, setClinicalMode] = useState<ClinicalMode>('consult');
   const [workbooks, setWorkbooks] = useState<GoogleSheetWorkbookConfig[]>([]);
@@ -920,6 +920,12 @@ export default function App() {
               content?: string;
               message_id?: string;
               implicit_feedback_flagged?: boolean;
+              numeric_grounding?: ChatTurn['numericGrounding'];
+              follow_ups?: string[];
+              fast_path?: string;
+              cache_hit?: boolean;
+              latency_ms?: number;
+              model_used?: string;
             };
             if (payload.status === 'thinking') {
               setThinkingLabel('Consulting live Google Sheets…');
@@ -935,51 +941,69 @@ export default function App() {
                   ? payload.message_id
                   : null;
               const flaggedPrior = Boolean(payload.implicit_feedback_flagged);
+              const grounding = payload.numeric_grounding;
+              const followUps = Array.isArray(payload.follow_ups)
+                ? payload.follow_ups.filter(
+                    (item): item is string => typeof item === 'string' && item.trim().length > 0,
+                  )
+                : undefined;
+              const fastPath =
+                typeof payload.fast_path === 'string' && payload.fast_path
+                  ? payload.fast_path
+                  : undefined;
+              const cacheHit = Boolean(payload.cache_hit);
+              const latencyMs =
+                typeof payload.latency_ms === 'number' ? payload.latency_ms : undefined;
+              const modelUsed =
+                typeof payload.model_used === 'string' && payload.model_used
+                  ? payload.model_used
+                  : undefined;
               const oldTurnId = currentAssistantTurnId;
               if (serverMsgId) {
                 currentAssistantTurnId = serverMsgId;
               }
-              if (serverMsgId || flaggedPrior) {
-                setThreads(prev =>
-                  prev.map(t => {
-                    if (t.id !== targetThreadId) {
-                      return t;
-                    }
-                    let priorAssistantIdx = -1;
-                    const userTurnIdx = t.messages.findIndex(
-                      m => m.id === userTurn.id,
-                    );
-                    if (flaggedPrior && userTurnIdx > 0) {
-                      for (let idx = userTurnIdx - 1; idx >= 0; idx -= 1) {
-                        if (t.messages[idx]?.sender === 'assistant') {
-                          priorAssistantIdx = idx;
-                          break;
-                        }
+              setThreads(prev =>
+                prev.map(t => {
+                  if (t.id !== targetThreadId) {
+                    return t;
+                  }
+                  let priorAssistantIdx = -1;
+                  const userTurnIdx = t.messages.findIndex(
+                    m => m.id === userTurn.id,
+                  );
+                  if (flaggedPrior && userTurnIdx > 0) {
+                    for (let idx = userTurnIdx - 1; idx >= 0; idx -= 1) {
+                      if (t.messages[idx]?.sender === 'assistant') {
+                        priorAssistantIdx = idx;
+                        break;
                       }
                     }
-                    return {
-                      ...t,
-                      messages: t.messages.map((m, idx) => {
-                        let updated = m;
-                        if (
-                          serverMsgId &&
-                          (m.id === oldTurnId || m.clientKey === assistantTurnId)
-                        ) {
-                          updated = {
-                            ...updated,
-                            id: serverMsgId,
-                            clientKey: updated.clientKey ?? assistantTurnId,
-                          };
-                        }
-                        if (idx === priorAssistantIdx) {
-                          updated = {...updated, implicitFlagged: true};
-                        }
-                        return updated;
-                      }),
-                    };
-                  }),
-                );
-              }
+                  }
+                  return {
+                    ...t,
+                    messages: t.messages.map((m, idx) => {
+                      let updated = m;
+                      if (m.id === oldTurnId || m.clientKey === assistantTurnId) {
+                        updated = {
+                          ...updated,
+                          id: serverMsgId ?? updated.id,
+                          clientKey: updated.clientKey ?? assistantTurnId,
+                          numericGrounding: grounding ?? updated.numericGrounding,
+                          followUps: followUps ?? updated.followUps,
+                          fastPath: fastPath ?? updated.fastPath,
+                          cacheHit: cacheHit || updated.cacheHit,
+                          latencyMs: latencyMs ?? updated.latencyMs,
+                          modelUsed: modelUsed ?? updated.modelUsed,
+                        };
+                      }
+                      if (idx === priorAssistantIdx) {
+                        updated = {...updated, implicitFlagged: true};
+                      }
+                      return updated;
+                    }),
+                  };
+                }),
+              );
             }
           } catch {
             // Ignore malformed SSE chunks
@@ -1318,6 +1342,11 @@ export default function App() {
                 refreshToken={knowledgeRefreshToken}
                 onRequestOpenTeach={draft => setTeachDraft(draft)}
                 onKnowledgeCountChange={setKnowledgeCount}
+                onRunPromptInChat={promptText => {
+                  setIsKnowledgeMemoryOpen(false);
+                  setIsUserManagementOpen(false);
+                  void submitClinicalPrompt(promptText);
+                }}
               />
             ) : (
               <ChatThreadView

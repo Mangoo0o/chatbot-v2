@@ -138,6 +138,50 @@ _SIMPLE_FACT_OR_COUNT_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Tagalog / Taglish / Ilocano phrase -> English analytics/clinical bridge (preserves @Mentions & numbers)
+_BILINGUAL_PHRASE_MAP: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b(?:ilang|ilan\s+ang|ilan\s+lahat|ilan|mano\s+ti|mano\s+nga|mano)\b", re.IGNORECASE), "how many"),
+    (re.compile(r"\b(?:magkano\s+ang|magkano|sagmamano)\b", re.IGNORECASE), "how much fee"),
+    (re.compile(r"\b(?:bayad|presyo)\b", re.IGNORECASE), "fee"),
+    (re.compile(r"\b(?:lalaki|lalake|lallaki)\b", re.IGNORECASE), "male"),
+    (re.compile(r"\b(?:babae|babbai)\b", re.IGNORECASE), "female"),
+    (re.compile(r"\b(?:pasyente|pasiente)\b", re.IGNORECASE), "patients"),
+    (re.compile(r"\b(?:kliyente|kliente)\b", re.IGNORECASE), "clients"),
+    (re.compile(r"\b(?:gawan\s+mo\s+ng|gumawa\s+ng|ipakita\s+ang)\s+(?:tsart|grap|grapo|graph|chart)\b", re.IGNORECASE), "make a chart"),
+    (re.compile(r"\b(?:tsart|grap|grapo)\b", re.IGNORECASE), "chart"),
+    (re.compile(r"\b(?:ngayong\s+buwan|nitong\s+buwan|ita\s+a\s+bulan)\b", re.IGNORECASE), "this month"),
+    (re.compile(r"\b(?:nakaraang\s+buwan|napan\s+a\s+bulan)\b", re.IGNORECASE), "last month"),
+    (re.compile(r"\b(?:ngayong\s+taon|nitong\s+taon)\b", re.IGNORECASE), "this year"),
+    (re.compile(r"\b(?:nakaraang\s+taon)\b", re.IGNORECASE), "last year"),
+    (re.compile(r"\b(?:kumpara|ikompara|ikukumpara)\b", re.IGNORECASE), "compare"),
+    (re.compile(r"\b(?:bilangin|bilang\s+ng|kabuuang\s+bilang|kabuuan)\b", re.IGNORECASE), "total count"),
+    (re.compile(r"\b(?:edad|tawen)\b", re.IGNORECASE), "age"),
+    (re.compile(r"\b(?:kasarian)\b", re.IGNORECASE), "sex"),
+    (re.compile(r"\b(?:buwan|bulan)\b", re.IGNORECASE), "month"),
+    (re.compile(r"\b(?:taon|tawen)\b", re.IGNORECASE), "year"),
+    (re.compile(r"\b(?:sa|iti)\s+(?=@|__MENTION_)", re.IGNORECASE), "in "),
+)
+
+
+def normalize_bilingual_query(query: str) -> str:
+    """Translates common Tagalog, Taglish, and Ilocano analytics terms into English while keeping @Mentions intact."""
+    text = (query or "").strip()
+    if not text:
+        return ""
+    placeholders: dict[str, str] = {}
+
+    def _hold_mention(match: re.Match[str]) -> str:
+        key = f"__MENTION_{len(placeholders)}__"
+        placeholders[key] = match.group(0)
+        return key
+
+    protected = _MENTION_RE.sub(_hold_mention, text)
+    for pattern, replacement in _BILINGUAL_PHRASE_MAP:
+        protected = pattern.sub(replacement, protected)
+    for key, original in placeholders.items():
+        protected = protected.replace(key, original)
+    return re.sub(r"\s+", " ", protected).strip()
+
 
 def normalize_column_stem(token: str) -> str:
     """Lightly normalizes common English plurals so 'provinces'/'services'/'statuses' match singular headers."""
@@ -182,7 +226,8 @@ class SheetQueryIntent:
         has_entity_hit: bool = False,
     ) -> SheetQueryIntent:
         """Classifies user query intent to avoid computing and sending unrequested analytics."""
-        raw_q = (query or "").strip()
+        raw_q = normalize_bilingual_query(query or "")
+        fallback_query = normalize_bilingual_query(fallback_query or "")
         if not raw_q:
             return cls(
                 wants_full_summary=True,
@@ -261,7 +306,7 @@ def is_simple_fast_thinking_query(
     """Returns True when a prompt is a straightforward greeting, fee lookup, or pre-computed count safe for low thinking."""
     if verify_mode or implicit_flagged:
         return False
-    cleaned = _MENTION_RE.sub("", (prompt or "")).strip()
+    cleaned = _MENTION_RE.sub("", normalize_bilingual_query(prompt or "")).strip()
     if not cleaned:
         return True
     if _COMPLEX_THINKING_RE.search(cleaned):

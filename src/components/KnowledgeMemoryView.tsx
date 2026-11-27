@@ -38,10 +38,12 @@ import type {
   GoogleSheetWorkbookConfig,
   VerifiedKnowledgeEntry,
 } from '../data/clinicalData';
+import {AdminTelemetryPulseCard} from './AdminTelemetryPulseCard';
 import {ConfirmDialog} from './ConfirmDialog';
 import {FeedbackLearningPanel} from './FeedbackLearningPanel';
 import {KnowledgeImportDialog} from './KnowledgeImportDialog';
 import {KnowledgeTestSimulator} from './KnowledgeTestSimulator';
+import {ReferenceDocsManager} from './ReferenceDocsManager';
 import type {TeachCorrectionDraft} from './TeachCorrectionDialog';
 
 export interface KnowledgeMemoryViewProps {
@@ -49,6 +51,7 @@ export interface KnowledgeMemoryViewProps {
   refreshToken: number;
   onRequestOpenTeach: (draft: TeachCorrectionDraft) => void;
   onKnowledgeCountChange?: (count: number) => void;
+  onRunPromptInChat?: (prompt: string) => void;
 }
 
 interface KnowledgeSummary {
@@ -85,6 +88,7 @@ export function KnowledgeMemoryView({
   refreshToken,
   onRequestOpenTeach,
   onKnowledgeCountChange,
+  onRunPromptInChat,
 }: KnowledgeMemoryViewProps) {
   const announce = useAnnounce();
   const [entries, setEntries] = useState<VerifiedKnowledgeEntry[]>([]);
@@ -93,9 +97,9 @@ export function KnowledgeMemoryView({
   const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(
     () => new Set<string>(),
   );
-  const [activeSection, setActiveSection] = useState<'rules' | 'feedback'>(
-    'rules',
-  );
+  const [activeSection, setActiveSection] = useState<
+    'rules' | 'feedback' | 'docs'
+  >('rules');
   const [openTriageCount, setOpenTriageCount] = useState<number>(0);
   const [searchText, setSearchText] = useState<string>('');
   const [filterMode, setFilterMode] = useState<RuleFilterMode>('all');
@@ -599,7 +603,7 @@ export function KnowledgeMemoryView({
               size="sm"
               value={activeSection}
               onChange={next => {
-                if (next === 'rules' || next === 'feedback') {
+                if (next === 'rules' || next === 'feedback' || next === 'docs') {
                   setActiveSection(next);
                 }
               }}>
@@ -615,8 +619,14 @@ export function KnowledgeMemoryView({
                     : 'Feedback & AI Learning'
                 }
               />
+              <ToggleButton value="docs" label="Reference Docs (PDF/DOCX)" />
             </ToggleButtonGroup>
           </HStack>
+
+          <AdminTelemetryPulseCard
+            refreshToken={refreshToken}
+            onRunPromptInChat={onRunPromptInChat}
+          />
 
           {activeSection === 'feedback' ? (
             <FeedbackLearningPanel
@@ -625,6 +635,8 @@ export function KnowledgeMemoryView({
               onRequestOpenTeach={onRequestOpenTeach}
               onOpenTriageCountChange={setOpenTriageCount}
             />
+          ) : activeSection === 'docs' ? (
+            <ReferenceDocsManager refreshToken={refreshToken} />
           ) : (
             <>
               <HStack

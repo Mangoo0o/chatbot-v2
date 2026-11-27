@@ -1,20 +1,20 @@
-import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {VStack, HStack, StackItem} from '@astryxdesign/core/Layout';
-import {Heading, Text} from '@astryxdesign/core/Text';
-import {Card} from '@astryxdesign/core/Card';
-import {Banner} from '@astryxdesign/core/Banner';
-import {Token} from '@astryxdesign/core/Token';
-import {Table, proportional, type TableColumn} from '@astryxdesign/core/Table';
-import {TextInput} from '@astryxdesign/core/TextInput';
-import {Selector} from '@astryxdesign/core/Selector';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { VStack, HStack, StackItem } from '@astryxdesign/core/Layout';
+import { Heading, Text } from '@astryxdesign/core/Text';
+import { Card } from '@astryxdesign/core/Card';
+import { Banner } from '@astryxdesign/core/Banner';
+import { Token } from '@astryxdesign/core/Token';
+import { Table, proportional, type TableColumn } from '@astryxdesign/core/Table';
+import { TextInput } from '@astryxdesign/core/TextInput';
+import { Selector } from '@astryxdesign/core/Selector';
 import {
   ToggleButton,
   ToggleButtonGroup,
 } from '@astryxdesign/core/ToggleButton';
-import {Button} from '@astryxdesign/core/Button';
-import {IconButton} from '@astryxdesign/core/IconButton';
-import {Icon} from '@astryxdesign/core/Icon';
-import {useAnnounce} from '@astryxdesign/core/hooks';
+import { Button } from '@astryxdesign/core/Button';
+import { IconButton } from '@astryxdesign/core/IconButton';
+import { Icon } from '@astryxdesign/core/Icon';
+import { useAnnounce } from '@astryxdesign/core/hooks';
 import {
   AcademicCapIcon,
   ArrowPathIcon,
@@ -31,10 +31,10 @@ import type {
   GoogleSheetWorkbookConfig,
   RecurringFeedbackCluster,
 } from '../data/clinicalData';
-import {ConfirmDialog} from './ConfirmDialog';
-import {FeedbackMlControlsCard} from './FeedbackMlControlsCard';
-import {FeedbackReviewDialog} from './FeedbackReviewDialog';
-import type {TeachCorrectionDraft} from './TeachCorrectionDialog';
+import { ConfirmDialog } from './ConfirmDialog';
+import { FeedbackMlControlsCard } from './FeedbackMlControlsCard';
+import { FeedbackReviewDialog } from './FeedbackReviewDialog';
+import type { TeachCorrectionDraft } from './TeachCorrectionDialog';
 
 export interface FeedbackLearningPanelProps {
   workbooks: GoogleSheetWorkbookConfig[];
@@ -104,7 +104,7 @@ export function FeedbackLearningPanel({
   const [searchText, setSearchText] = useState<string>('');
   const [workbookFilter, setWorkbookFilter] = useState<string>('__all__');
   const [statusBanner, setStatusBanner] = useState<
-    {type: 'success' | 'warning' | 'error'; message: string} | undefined
+    { type: 'success' | 'warning' | 'error'; message: string } | undefined
   >(undefined);
   const [reviewingItem, setReviewingItem] = useState<FeedbackQueueItem | null>(
     null,
@@ -141,13 +141,13 @@ export function FeedbackLearningPanel({
           return;
         }
         if (!res.ok) {
-          const err = (await res.json().catch(() => ({}))) as {detail?: string};
+          const err = (await res.json().catch(() => ({}))) as { detail?: string };
           if (signal?.aborted) {
             return;
           }
           const msg =
             err.detail ?? `Failed to load feedback queue (HTTP ${res.status}).`;
-          setStatusBanner({type: 'error', message: msg});
+          setStatusBanner({ type: 'error', message: msg });
           announce(msg);
           return;
         }
@@ -163,13 +163,13 @@ export function FeedbackLearningPanel({
           setItems(data.items);
         }
         if (data.summary) {
-          setSummary({...DEFAULT_SUMMARY, ...data.summary});
+          setSummary({ ...DEFAULT_SUMMARY, ...data.summary });
           onOpenTriageCountRef.current?.(data.summary.open_triage_count);
         }
       } catch (err) {
         if (!(err instanceof DOMException && err.name === 'AbortError')) {
           const msg = 'Unable to reach server to load feedback telemetry.';
-          setStatusBanner({type: 'error', message: msg});
+          setStatusBanner({ type: 'error', message: msg });
           announce(msg);
         }
       } finally {
@@ -241,21 +241,21 @@ export function FeedbackLearningPanel({
           {
             method: 'PATCH',
             credentials: 'include',
-            headers: {'Content-Type': 'application/json'},
+            headers: { 'Content-Type': 'application/json' },
             signal: actionSignal,
-            body: JSON.stringify({review_status: nextStatus}),
+            body: JSON.stringify({ review_status: nextStatus }),
           },
         );
         if (actionSignal?.aborted) {
           return;
         }
         if (!res.ok) {
-          const err = (await res.json().catch(() => ({}))) as {detail?: string};
+          const err = (await res.json().catch(() => ({}))) as { detail?: string };
           if (actionSignal?.aborted) {
             return;
           }
           const msg = err.detail ?? 'Could not update feedback review status.';
-          setStatusBanner({type: 'error', message: msg});
+          setStatusBanner({ type: 'error', message: msg });
           announce(msg);
           return;
         }
@@ -267,14 +267,14 @@ export function FeedbackLearningPanel({
                 ? 'Marked as false alarm — HAMAKA will be less likely to flag this phrase.'
                 : 'Dismissed feedback report from active queue.'
               : 'Confirmed issue and updated HAMAKA priority weights.';
-        setStatusBanner({type: 'success', message: actionMsg});
+        setStatusBanner({ type: 'success', message: actionMsg });
         announce(actionMsg);
         setReviewingItem(prev => (prev?.id === target.id ? null : prev));
         reloadFeedback();
       } catch (err) {
         if (!(err instanceof DOMException && err.name === 'AbortError')) {
           const msg = 'Network error while updating feedback review status.';
-          setStatusBanner({type: 'error', message: msg});
+          setStatusBanner({ type: 'error', message: msg });
           announce(msg);
         }
       } finally {
@@ -289,20 +289,20 @@ export function FeedbackLearningPanel({
   const workbookFilterOptions = useMemo(() => {
     const seen = new Set<string>();
     const opts = [
-      {value: '__all__', label: 'All Sheets'},
-      {value: '__global__', label: 'Global Chat Only'},
+      { value: '__all__', label: 'All Sheets' },
+      { value: '__global__', label: 'Global Chat Only' },
     ];
     for (const wb of workbooks) {
       if (!seen.has(wb.mentionKey.toLowerCase())) {
         seen.add(wb.mentionKey.toLowerCase());
-        opts.push({value: wb.mentionKey, label: `@${wb.mentionKey}`});
+        opts.push({ value: wb.mentionKey, label: `@${wb.mentionKey}` });
       }
     }
     for (const item of items) {
       const scope = (item.workbook_scope || '').trim();
       if (scope && !seen.has(scope.toLowerCase())) {
         seen.add(scope.toLowerCase());
-        opts.push({value: scope, label: `@${scope}`});
+        opts.push({ value: scope, label: `@${scope}` });
       }
     }
     return opts;
@@ -359,7 +359,7 @@ export function FeedbackLearningPanel({
       const res = await fetch('/api/admin/feedback/bulk-review', {
         method: 'POST',
         credentials: 'include',
-        headers: {'Content-Type': 'application/json'},
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           feedback_ids: visibleOpenIds,
           review_status: 'dismissed',
@@ -372,19 +372,19 @@ export function FeedbackLearningPanel({
       if (!res.ok) {
         const msg =
           data.detail ?? `Bulk dismiss failed (HTTP ${res.status}).`;
-        setStatusBanner({type: 'error', message: msg});
+        setStatusBanner({ type: 'error', message: msg });
         announce(msg);
         return;
       }
       const count = data.updated_count ?? visibleOpenIds.length;
       const msg = `Dismissed ${count} open report(s) and updated AI sensitivity.`;
-      setStatusBanner({type: 'success', message: msg});
+      setStatusBanner({ type: 'success', message: msg });
       announce(msg);
       setIsBulkDismissOpen(false);
       reloadFeedback();
     } catch {
       const msg = 'Network error while dismissing feedback reports.';
-      setStatusBanner({type: 'error', message: msg});
+      setStatusBanner({ type: 'error', message: msg });
       announce(msg);
     } finally {
       setIsBulkUpdating(false);
@@ -729,7 +729,7 @@ export function FeedbackLearningPanel({
       <FeedbackMlControlsCard
         summary={summary}
         onModelChanged={msg => {
-          setStatusBanner({type: 'success', message: msg});
+          setStatusBanner({ type: 'success', message: msg });
           reloadFeedback();
         }}
       />

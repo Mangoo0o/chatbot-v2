@@ -28,7 +28,13 @@ from app.fast_responder import (
 from app.knowledge_service import knowledge_service
 from app.ml_types import sanitize_cell_label
 from app.numeric_verifier import NumericVerificationResult, verify_numeric_grounding
+from app.python_query_tool import (
+    build_sheet_analytics_tool,
+    generate_contextual_followups,
+    run_filtered_sheet_query,
+)
 from app.query_router import is_simple_fast_thinking_query
+from app.runtime_telemetry import runtime_telemetry
 from app.sheet_analytics import (
     WorkbookSchema,
     compact_header_label,
@@ -43,6 +49,7 @@ logger = logging.getLogger(__name__)
 
 ALLOWED_GEMINI_MODELS = frozenset(
     {
+        "auto",
         "gemini-4-hydrogen",
         "gemini-4-neon",
         "gemini-3.8-flash",
@@ -93,6 +100,7 @@ class ChatStreamRequestContext:
     previous_answer: str = ""
     implicit_feedback_flagged: bool = False
     implicit_self_audit_hint: str = ""
+    active_workbook_keys: tuple[str, ...] = ()
     on_knowledge_used: Callable[[list[str]], None] | None = None
     on_retrieval_trace: OnRetrievalTrace | None = None
     on_complete: OnStreamComplete | None = None
@@ -552,20 +560,22 @@ _RECENT_HISTORY_WINDOW = 4
 _CONTROL_BIDI_RE = re.compile(
     r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069]"
 )
-_HISTORY_CHART_FENCE_RE = re.compile(r"```chart\b[\s\S]*?```", re.IGNORECASE)
+_HISTORY_CHART_FENCE_RE = re.compile(r"```(chart|dashboard)\b[\s\S]*?```", re.IGNORECASE)
 _HISTORY_CHART_TITLE_RE = re.compile(r'"title"\s*:\s*"([^"\r\n]{1,80})"')
 
 
 def _strip_chart_json_for_history(text: str) -> str:
-    """Replaces verbose fenced ```chart JSON blocks in past assistant turns with compact title stubs."""
-    if "```chart" not in (text or "").lower():
+    """Replaces verbose fenced ```chart and ```dashboard JSON blocks in past assistant turns with compact title stubs."""
+    low = (text or "").lower()
+    if "```chart" not in low and "```dashboard" not in low:
         return text
 
-    def _replace_chart(match: re.Match[str]) -> str:
+    def _replace_visual(match: re.Match[str]) -> str:
+        kind = "Dashboard" if (match.group(1) or "").lower() == "dashboard" else "Chart"
         title_match = _HISTORY_CHART_TITLE_RE.search(match.group(0))
-        return f"[Chart: {title_match.group(1)}]" if title_match else "[Chart]"
+        return f"[{kind}: {title_match.group(1)}]" if title_match else f"[{kind}]"
 
-    return _HISTORY_CHART_FENCE_RE.sub(_replace_chart, text)
+    return _HISTORY_CHART_FENCE_RE.sub(_replace_visual, text)
 
 
 def _sanitize_history_turn_text(
@@ -642,8 +652,12 @@ def _build_interaction_input(
     ]
 
 
-def _resolve_effective_model(ctx: ChatStreamRequestContext) -> str:
-    """Option A All-3.5 Smart Split: routes simple turns to 3.5-flash-lite and complex/verify turns to 3.5-flash."""
+def _resolve_effective_model(
+    ctx: ChatStreamRequestContext,
+    *,
+    active_workbook_keys: Sequence[str] = (),
+) -> str:
+    """Auto-Smart Router: routes simple turns to Flash-Lite and complex/verify/feedback-escalated turns to 3.5 Flash."""
     if ctx.verify_mode:
         return FLASH_REASONING_MODEL
 
@@ -652,7 +666,7 @@ def _resolve_effective_model(ctx: ChatStreamRequestContext) -> str:
         if ctx.model_name in ALLOWED_GEMINI_MODELS
         else settings.gemini_model
     )
-    if req_model != FLASH_LITE_MODEL:
+    if req_model not in {"auto", FLASH_LITE_MODEL}:
         return req_model
 
     requested_thinking = (ctx.thinking_level or "").strip().lower()
@@ -660,6 +674,7 @@ def _resolve_effective_model(ctx: ChatStreamRequestContext) -> str:
         requested_thinking in {"medium", "high"}
         or ctx.implicit_feedback_flagged
         or sheet_service.is_chart_request(ctx.prompt)
+        or runtime_telemetry.should_escalate_for_feedback(active_workbook_keys)
         or not is_simple_fast_thinking_query(
             ctx.prompt,
             verify_mode=False,
@@ -846,39 +861,119 @@ def _extract_visible_chunk_text(chunk: Any) -> str:
     return fallback if isinstance(fallback, str) else ""
 
 
+_TOOL_QUERY_CUES_RE = re.compile(
+    r"\b(?:compare|versus|vs\.?|average|avg|median|sum|between|from\s+[a-z]+\s+and|who\s+are\s+both|excluding|except|percentage\s+change|growth|diff(?:erence)?)\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_function_calls_from_chunk(chunk: Any) -> list[Any]:
+    fcalls = getattr(chunk, "function_calls", None)
+    if fcalls:
+        return list(fcalls)
+    out: list[Any] = []
+    for cand in getattr(chunk, "candidates", None) or ():
+        content = getattr(cand, "content", None)
+        for part in getattr(content, "parts", None) or ():
+            fc = getattr(part, "function_call", None)
+            if fc is not None:
+                out.append(fc)
+    return out
+
+
 def _stream_fast_generate_content(
     client: genai.Client,
     ctx: ChatStreamRequestContext,
     system_instruction: str,
     model_name: str = FALLBACK_OVERLOAD_MODEL,
+    tool_call_counter: list[int] | None = None,
 ) -> Iterator[tuple[str | None, str | None]]:
-    """Streams ultra-low-latency visible tokens via models.generate_content_stream."""
+    """Streams visible tokens via models.generate_content_stream, with bounded read-only Python analytics tool calling."""
     fast_thinking = _resolve_effective_thinking_level(
         ctx, model_name, fast_api=True
     )
-    config = types.GenerateContentConfig(
-        system_instruction=system_instruction,
-        temperature=0.0,
-        max_output_tokens=_resolve_max_output_tokens(
+    has_sheet_ctx = "[DETERMINISTIC PYTHON FULL-SHEET ANALYTICS" in system_instruction
+    enable_python_tool = bool(
+        has_sheet_ctx
+        and _TOOL_QUERY_CUES_RE.search(ctx.prompt or "")
+        and hasattr(types, "Tool")
+        and hasattr(types, "FunctionDeclaration")
+    )
+    config_kwargs: dict[str, Any] = {
+        "system_instruction": system_instruction,
+        "temperature": 0.0,
+        "max_output_tokens": _resolve_max_output_tokens(
             ctx,
             effective_model=model_name,
             effective_thinking=fast_thinking,
         ),
-        http_options=types.HttpOptions(timeout=45_000),
-        thinking_config=types.ThinkingConfig(
+        "http_options": types.HttpOptions(timeout=45_000),
+        "thinking_config": types.ThinkingConfig(
             thinking_level=fast_thinking,
             include_thoughts=False,
         ),
-    )
-    stream = client.models.generate_content_stream(
-        model=model_name,
-        contents=_build_generate_contents(ctx),
-        config=config,
-    )
-    for chunk in stream:
-        text = _extract_visible_chunk_text(chunk)
-        if text:
-            yield text, None
+    }
+    if enable_python_tool:
+        config_kwargs["tools"] = [build_sheet_analytics_tool()]
+
+    contents: list[Any] = _build_generate_contents(ctx)
+    for _round in range(2 if enable_python_tool else 1):
+        config = types.GenerateContentConfig(**config_kwargs)
+        stream = client.models.generate_content_stream(
+            model=model_name,
+            contents=contents,
+            config=config,
+        )
+        pending_calls: list[Any] = []
+        emitted_in_round = False
+        for chunk in stream:
+            fcalls = _extract_function_calls_from_chunk(chunk) if enable_python_tool else []
+            if fcalls:
+                pending_calls.extend(fcalls)
+            text = _extract_visible_chunk_text(chunk)
+            if text:
+                emitted_in_round = True
+                yield text, None
+
+        if not pending_calls or emitted_in_round:
+            return
+
+        # Execute up to 2 read-only RBAC-filtered Python analytics tool calls and feed exact results back
+        model_parts: list[dict[str, Any]] = []
+        response_parts: list[dict[str, Any]] = []
+        for fc in pending_calls[:2]:
+            fname = str(getattr(fc, "name", "") or "")
+            raw_args = getattr(fc, "args", None) or {}
+            args = dict(raw_args) if isinstance(raw_args, dict) else {}
+            if fname != "query_sheet_analytics":
+                continue
+            tool_res = run_filtered_sheet_query(
+                svc=sheet_service,
+                role=ctx.role,
+                workbook_key=str(args.get("workbook_key", "")),
+                filters=args.get("filters") if isinstance(args.get("filters"), dict) else None,
+                time_filter=str(args.get("time_filter", "") or ""),
+                group_by=str(args.get("group_by", "") or ""),
+                numeric_column=str(args.get("numeric_column", "") or ""),
+                compare_period_a=str(args.get("compare_period_a", "") or ""),
+                compare_period_b=str(args.get("compare_period_b", "") or ""),
+            )
+            if tool_call_counter is not None:
+                tool_call_counter[0] += 1
+            model_parts.append({"function_call": {"name": fname, "args": args}})
+            response_parts.append(
+                {"function_response": {"name": fname, "response": {"result": tool_res}}}
+            )
+
+        if not response_parts:
+            return
+        contents = [
+            *contents,
+            {"role": "model", "parts": model_parts},
+            {"role": "user", "parts": response_parts},
+        ]
+        # Second round streams final natural-language answer without further tool recursion
+        config_kwargs.pop("tools", None)
 
 
 def _is_transient_overload_error(exc: Exception) -> bool:
@@ -939,13 +1034,20 @@ def _mark_model_cooldown(model_name: str) -> None:
         )
 
 
+_STREAM_META_LOCAL = threading.local()
+
+
 def _run_gemini_with_failover(
     client: genai.Client,
     resolved: ChatStreamRequestContext,
     system_instruction: str,
 ) -> Iterator[tuple[str | None, str | None]]:
     """Streams from primary Gemini model with multi-model failover on 429/503/timeout."""
-    primary_model = _resolve_effective_model(resolved)
+    primary_model = _resolve_effective_model(
+        resolved, active_workbook_keys=resolved.active_workbook_keys
+    )
+    model_used_holder = getattr(_STREAM_META_LOCAL, "model_used_holder", None)
+    tool_call_counter = getattr(_STREAM_META_LOCAL, "tool_call_counter", None)
     has_models_api = hasattr(client, "models")
 
     raw_chain: list[str] = [primary_model]
@@ -971,10 +1073,16 @@ def _run_gemini_with_failover(
             or not is_primary
         )
         emitted_any = False
+        if model_used_holder is not None:
+            model_used_holder[0] = candidate_model
         try:
             stream_iter = (
                 _stream_fast_generate_content(
-                    client, resolved, system_instruction, model_name=candidate_model
+                    client,
+                    resolved,
+                    system_instruction,
+                    model_name=candidate_model,
+                    tool_call_counter=tool_call_counter,
                 )
                 if use_fast_path
                 else _stream_gemini_interaction(
@@ -1055,6 +1163,9 @@ def _finalize_sse_done_event(
     used_live_gemini: bool = False,
     fast_path_source: str = "",
     cache_hit: bool = False,
+    model_used: str = "",
+    latency_ms: int = 0,
+    tool_calls: int = 0,
 ) -> str:
     """Runs knowledge/trace/persistence callbacks and builds the terminal SSE done frame."""
     if record_usage and matched_knowledge_ids and resolved.on_knowledge_used is not None:
@@ -1095,7 +1206,11 @@ def _finalize_sse_done_event(
         "[DETERMINISTIC PYTHON FULL-SHEET ANALYTICS" in system_instruction
         or "[QUERY-FILTERED PYTHON ANALYTICS" in system_instruction
     )
-    if fast_path_source in {"python_exact_count", "python_dashboard"}:
+    grounding_checked = False
+    grounding_passed = True
+    if fast_path_source in {"python_exact_count", "python_dashboard", "python_single_chart"}:
+        grounding_checked = True
+        grounding_passed = True
         done_payload["numeric_grounding"] = NumericVerificationResult(
             verified=True,
             total_claims=1,
@@ -1104,7 +1219,9 @@ def _finalize_sse_done_event(
             grounding_ratio=1.0,
         ).to_dict()
     elif used_live_gemini and has_sheet_analytics:
+        grounding_checked = True
         num_check = verify_numeric_grounding(full_text, system_instruction)
+        grounding_passed = num_check.verified
         done_payload["numeric_grounding"] = num_check.to_dict()
         if not num_check.verified:
             safe_conv_id = sanitize_cell_label(resolved.conversation_id, 64)
@@ -1117,6 +1234,17 @@ def _finalize_sse_done_event(
                 safe_conv_id,
                 safe_claims,
             )
+
+    follow_ups = generate_contextual_followups(
+        prompt=resolved.prompt,
+        role=resolved.role,
+        active_workbook_keys=active_workbook_keys,
+        svc=sheet_service,
+        is_dashboard=("```dashboard" in full_text.lower()),
+        is_chart=("```chart" in full_text.lower()),
+    )
+    if follow_ups:
+        done_payload["follow_ups"] = follow_ups
     if persisted_message_id:
         done_payload["message_id"] = persisted_message_id
     if resolved.implicit_feedback_flagged:
@@ -1125,6 +1253,27 @@ def _finalize_sse_done_event(
         done_payload["fast_path"] = fast_path_source
     if cache_hit:
         done_payload["cache_hit"] = True
+    if model_used:
+        done_payload["model_used"] = model_used
+    if latency_ms >= 0:
+        done_payload["latency_ms"] = latency_ms
+
+    telemetry_mode = (
+        "fast_path" if fast_path_source
+        else "cache_hit" if cache_hit
+        else "live_gemini" if used_live_gemini
+        else "fallback"
+    )
+    runtime_telemetry.record_turn(
+        role=resolved.role,
+        mode=telemetry_mode,
+        source=fast_path_source or ("cache" if cache_hit else "gemini"),
+        model_used=model_used or ("python-0tok" if fast_path_source else "cache-0tok" if cache_hit else "local"),
+        latency_ms=latency_ms,
+        grounding_checked=grounding_checked,
+        grounding_passed=grounding_passed,
+        tool_calls=tool_calls,
+    )
     return format_sse_event(done_payload)
 
 
@@ -1149,6 +1298,7 @@ def generate_chat_sse_stream(
         context_tabs,
         on_complete,
     )
+    started_at = time.monotonic()
     yield format_sse_event({"status": "thinking"})
 
     api_key = settings.gemini_api_key
@@ -1175,6 +1325,8 @@ def generate_chat_sse_stream(
                 matched_corpus_ids=(),
                 active_workbook_keys=direct_hit.active_workbook_keys,
                 fast_path_source=direct_hit.source,
+                model_used="python-0tok",
+                latency_ms=int((time.monotonic() - started_at) * 1000),
             )
             return
 
@@ -1220,7 +1372,9 @@ def generate_chat_sse_stream(
         and not resolved.recent_history
         and not resolved.prior_workbook_scopes
     ):
-        eff_model = _resolve_effective_model(resolved)
+        eff_model = _resolve_effective_model(
+            resolved, active_workbook_keys=prompt_result.active_workbook_keys
+        )
         eff_thinking = _resolve_effective_thinking_level(
             resolved,
             eff_model,
@@ -1237,7 +1391,7 @@ def generate_chat_sse_stream(
             wants_expanded=sheet_service.wants_expanded_format(resolved.prompt),
             api_key_fingerprint=fingerprint_api_key(api_key),
         )
-        cached_entry = exact_response_cache.get(cache_key)
+        cached_entry = exact_response_cache.get_semantic(cache_key)
         if cached_entry is not None:
             yield format_sse_event({"type": "text", "content": cached_entry.text})
             yield _finalize_sse_done_event(
@@ -1249,6 +1403,8 @@ def generate_chat_sse_stream(
                 matched_corpus_ids=cached_entry.matched_corpus_ids,
                 active_workbook_keys=cached_entry.active_workbook_keys,
                 cache_hit=True,
+                model_used="cache-0tok",
+                latency_ms=int((time.monotonic() - started_at) * 1000),
             )
             return
 
@@ -1256,21 +1412,29 @@ def generate_chat_sse_stream(
     used_live_gemini = False
     stream_interrupted = False
     latest_interaction_id: str | None = None
+    model_used_holder: list[str] = [_resolve_effective_model(resolved, active_workbook_keys=prompt_result.active_workbook_keys)]
+    tool_call_counter: list[int] = [0]
 
     if api_key:
         try:
             client = _get_genai_client(api_key)
-            for visible_text, maybe_id in _run_gemini_with_failover(
-                client, resolved, system_instruction
-            ):
-                if maybe_id:
-                    latest_interaction_id = maybe_id
-                if visible_text:
-                    used_live_gemini = True
-                    accumulated_text.append(visible_text)
-                    yield format_sse_event(
-                        {"type": "text", "content": visible_text}
-                    )
+            _STREAM_META_LOCAL.model_used_holder = model_used_holder
+            _STREAM_META_LOCAL.tool_call_counter = tool_call_counter
+            try:
+                for visible_text, maybe_id in _run_gemini_with_failover(
+                    client, resolved, system_instruction
+                ):
+                    if maybe_id:
+                        latest_interaction_id = maybe_id
+                    if visible_text:
+                        used_live_gemini = True
+                        accumulated_text.append(visible_text)
+                        yield format_sse_event(
+                            {"type": "text", "content": visible_text}
+                        )
+            finally:
+                _STREAM_META_LOCAL.model_used_holder = None
+                _STREAM_META_LOCAL.tool_call_counter = None
         except Exception as exc:
             logger.error(
                 "Gemini stream failed for conversation %s: %s",
@@ -1344,4 +1508,7 @@ def generate_chat_sse_stream(
         active_workbook_keys=prompt_result.active_workbook_keys,
         system_instruction=system_instruction,
         used_live_gemini=used_live_gemini,
+        model_used=model_used_holder[0],
+        latency_ms=int((time.monotonic() - started_at) * 1000),
+        tool_calls=tool_call_counter[0],
     )

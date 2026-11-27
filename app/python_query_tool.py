@@ -1,0 +1,507 @@
+"""Safe RBAC-filtered Python analytics tool for Gemini function calling, 0-token follow-up chips, and Daily Clinical Pulse."""
+
+from __future__ import annotations
+
+from collections import Counter
+from collections.abc import Sequence
+from datetime import datetime, timezone
+import re
+import statistics
+from typing import Any
+
+from google.genai import types
+
+from app.ml_feedback_service import ml_feedback_service
+from app.ml_types import sanitize_cell_label
+from app.sheet_analytics import (
+    PreparedWorkbook,
+    _collect_scope_clients,
+    _filter_rows_by_time,
+    _normalize_sex,
+    compact_header_label,
+    extract_query_time_filter,
+    is_non_empty_entry,
+    match_institutional_database,
+    resolve_split_name_columns,
+)
+from app.sheets_service import SheetService
+
+_AUTHORIZED_RESIDENTIAL_BEDS = 106
+_NUM_PARSE_RE = re.compile(r"-?\d+(?:,\d{3})*(?:\.\d+)?")
+
+
+def _parse_numeric_value(raw: str) -> float | None:
+    s = (raw or "").strip().replace("₱", "").replace("PHP", "").replace("php", "")
+    if not s:
+        return None
+    m = _NUM_PARSE_RE.search(s)
+    if not m:
+        return None
+    try:
+        return float(m.group(0).replace(",", ""))
+    except ValueError:
+        return None
+_EXPIRY_COL_RE = re.compile(r"\b(?:expir|exp\s*date|expiration|valid\s*until)\b", re.IGNORECASE)
+_STOCK_COL_RE = re.compile(r"\b(?:stock|balance|qty|quantity|remaining|on\s*hand)\b", re.IGNORECASE)
+_ITEM_COL_RE = re.compile(r"\b(?:medicine|drug|item|generic|brand|product|name)\b", re.IGNORECASE)
+_DATE_PARSE_RE = re.compile(r"\b(20\d{2})[-/](\d{1,2})(?:[-/](\d{1,2}))?\b")
+_MDY_PARSE_RE = re.compile(r"\b(\d{1,2})[-/](\d{1,2})[-/](20\d{2})\b")
+
+
+def _resolve_column_name(headers: Sequence[str], requested: str) -> str | None:
+    """Fuzzily matches a requested column name to an actual permitted workbook header."""
+    target = (requested or "").strip().lower()
+    if not target:
+        return None
+    for h in headers:
+        if h.strip().lower() == target:
+            return h
+    for h in headers:
+        if target in h.strip().lower():
+            return h
+    target_tokens = [t for t in re.split(r"[^a-z0-9]+", target) if len(t) >= 2]
+    if not target_tokens:
+        return None
+    best_h: str | None = None
+    best_hits = 0
+    for h in headers:
+        h_low = h.strip().lower()
+        hits = sum(1 for tok in target_tokens if tok in h_low)
+        if hits > best_hits:
+            best_hits = hits
+            best_h = h
+    return best_h if best_hits > 0 else None
+
+
+def _row_matches_filter(row: dict[str, Any], col: str, expected: str, *, is_sex_col: bool) -> bool:
+    raw_val = str(row.get(col, "") or "").strip()
+    if not raw_val:
+        return False
+    exp_clean = expected.strip().lower()
+    if is_sex_col:
+        norm_row = _normalize_sex(raw_val).lower()
+        norm_exp = _normalize_sex(expected).lower()
+        if norm_exp in {"male", "female"}:
+            return norm_row == norm_exp
+    val_low = raw_val.lower()
+    return val_low == exp_clean or exp_clean in val_low
+
+
+def _summarize_rows(
+    rows: Sequence[dict[str, Any]],
+    prep: PreparedWorkbook,
+    *,
+    group_by: str = "",
+    numeric_column: str = "",
+) -> dict[str, Any]:
+    schema = prep.schema
+    has_name = bool(schema.primary_name or resolve_split_name_columns(schema.headers) is not None)
+    unique_count = (
+        len(_collect_scope_clients(rows, schema.primary_name, schema.headers))
+        if (has_name and rows)
+        else 0
+    )
+    out: dict[str, Any] = {
+        "row_count": len(rows),
+        "unique_person_count": unique_count,
+    }
+    if schema.sex_col and rows:
+        sex_counts = Counter(
+            _normalize_sex(str(r.get(schema.sex_col, "")))
+            for r in rows
+            if is_non_empty_entry(str(r.get(schema.sex_col, "")))
+        )
+        out["sex_breakdown"] = {
+            k: int(v) for k, v in sex_counts.items() if k in {"Male", "Female"}
+        }
+
+    if group_by:
+        resolved_gb = _resolve_column_name(schema.headers, group_by)
+        if resolved_gb:
+            freq: Counter[str] = Counter()
+            for r in rows:
+                val = sanitize_cell_label(r.get(resolved_gb, ""), 48)
+                if is_non_empty_entry(val):
+                    freq[val] += 1
+            out["group_by_column"] = compact_header_label(resolved_gb, 40)
+            out["group_counts"] = [
+                {"label": k, "count": int(v)} for k, v in freq.most_common(15)
+            ]
+
+    if numeric_column:
+        resolved_num = _resolve_column_name(schema.headers, numeric_column)
+        if resolved_num:
+            vals: list[float] = []
+            for r in rows:
+                parsed = _parse_numeric_value(str(r.get(resolved_num, "")))
+                if parsed is not None:
+                    vals.append(parsed)
+            if vals:
+                out["numeric_column"] = compact_header_label(resolved_num, 40)
+                out["numeric_stats"] = {
+                    "count": len(vals),
+                    "sum": round(sum(vals), 2),
+                    "average": round(statistics.fmean(vals), 2),
+                    "median": round(statistics.median(vals), 2),
+                    "min": round(min(vals), 2),
+                    "max": round(max(vals), 2),
+                }
+    return out
+
+
+def run_filtered_sheet_query(
+    *,
+    svc: SheetService,
+    role: str,
+    workbook_key: str,
+    filters: dict[str, str] | None = None,
+    time_filter: str = "",
+    group_by: str = "",
+    numeric_column: str = "",
+    compare_period_a: str = "",
+    compare_period_b: str = "",
+) -> dict[str, Any]:
+    """Executes an RBAC-safe, read-only multi-filter & comparison query strictly over permitted PreparedWorkbooks."""
+    safe_wbs, prepared_wbs, _ = svc._get_role_bundle(role=role)
+    if not safe_wbs:
+        return {"error": "No workbooks permitted for this user role."}
+
+    target_norm = (workbook_key or "").strip().lstrip("@").lower()
+    matched_pair: tuple[dict[str, Any], PreparedWorkbook] | None = None
+    for wb, prep in zip(safe_wbs, prepared_wbs):
+        mk = str(wb.get("mentionKey", "")).strip().lower()
+        title = str(wb.get("workbookTitle", "")).strip().lower()
+        if not target_norm or mk == target_norm or title == target_norm or target_norm in title or target_norm in mk:
+            matched_pair = (wb, prep)
+            break
+
+    if matched_pair is None:
+        return {
+            "error": "Requested workbook is not accessible or not connected for this role.",
+            "available_workbooks": [str(wb.get("mentionKey", "")) for wb in safe_wbs],
+        }
+
+    wb, prep = matched_pair
+    schema = prep.schema
+    rows = list(prep.active_rows)
+    applied_filters: dict[str, str] = {}
+
+    if isinstance(filters, dict):
+        for raw_col, raw_val in list(filters.items())[:6]:
+            col_name = _resolve_column_name(schema.headers, str(raw_col))
+            val_str = str(raw_val or "").strip()
+            if not col_name or not val_str:
+                continue
+            is_sex = bool(schema.sex_col and col_name == schema.sex_col)
+            rows = [r for r in rows if _row_matches_filter(r, col_name, val_str, is_sex_col=is_sex)]
+            applied_filters[compact_header_label(col_name, 36)] = sanitize_cell_label(val_str, 48)
+
+    # Period-over-period comparison mode
+    if compare_period_a.strip() and compare_period_b.strip():
+        tf_a = extract_query_time_filter(compare_period_a)
+        tf_b = extract_query_time_filter(compare_period_b)
+        rows_a = _filter_rows_by_time(rows, schema.date_cols, tf_a)[0] if tf_a.is_active else rows
+        rows_b = _filter_rows_by_time(rows, schema.date_cols, tf_b)[0] if tf_b.is_active else rows
+        sum_a = _summarize_rows(rows_a, prep, group_by=group_by, numeric_column=numeric_column)
+        sum_b = _summarize_rows(rows_b, prep, group_by=group_by, numeric_column=numeric_column)
+        diff = sum_b["row_count"] - sum_a["row_count"]
+        pct = (
+            round((diff / sum_a["row_count"]) * 100.0, 1)
+            if sum_a["row_count"] > 0
+            else None
+        )
+        return {
+            "workbook": sanitize_cell_label(wb.get("workbookTitle", "Workbook"), 64),
+            "mention_key": str(wb.get("mentionKey", "")),
+            "applied_filters": applied_filters,
+            "comparison": {
+                "period_a_label": compare_period_a.strip(),
+                "period_a": sum_a,
+                "period_b_label": compare_period_b.strip(),
+                "period_b": sum_b,
+                "row_count_diff": diff,
+                "pct_change": pct,
+            },
+        }
+
+    tf = extract_query_time_filter(time_filter) if time_filter.strip() else None
+    if tf is not None and tf.is_active:
+        rows, _tf_desc = _filter_rows_by_time(rows, schema.date_cols, tf)
+
+    result = _summarize_rows(rows, prep, group_by=group_by, numeric_column=numeric_column)
+    return {
+        "workbook": sanitize_cell_label(wb.get("workbookTitle", "Workbook"), 64),
+        "mention_key": str(wb.get("mentionKey", "")),
+        "applied_filters": applied_filters,
+        "time_filter": time_filter.strip() if (tf and tf.is_active) else "All Time",
+        **result,
+    }
+
+
+def build_sheet_analytics_tool() -> types.Tool:
+    """Returns the official google-genai FunctionDeclaration for safe read-only Python sheet analytics."""
+    return types.Tool(
+        function_declarations=[
+            types.FunctionDeclaration(
+                name="query_sheet_analytics",
+                description=(
+                    "Execute exact read-only Python aggregations, multi-column filters, group-by breakdowns, "
+                    "numeric averages/sums/medians, and period-over-period comparisons on an RBAC-permitted "
+                    "connected Google Sheet. Use this whenever the user asks for multi-condition filters "
+                    "(e.g. female patients from La Union in Q1 2026) or period comparisons."
+                ),
+                parameters={
+                    "type": "OBJECT",
+                    "properties": {
+                        "workbook_key": {
+                            "type": "STRING",
+                            "description": "Workbook mentionKey or title (e.g., Form_4_Residential, PWUDs_Dashboard).",
+                        },
+                        "filters": {
+                            "type": "OBJECT",
+                            "description": "Optional key-value column filters (e.g., {\"Sex\": \"Female\", \"Province\": \"La Union\"}).",
+                        },
+                        "time_filter": {
+                            "type": "STRING",
+                            "description": "Optional time period phrase (e.g., '2025', 'Q1 2026', 'January 2026', 'this month').",
+                        },
+                        "group_by": {
+                            "type": "STRING",
+                            "description": "Optional column name to group counts by (e.g., 'Province', 'Phase', 'Status').",
+                        },
+                        "numeric_column": {
+                            "type": "STRING",
+                            "description": "Optional numeric column to compute sum/average/median/min/max (e.g., 'Age', 'Dorm Stay').",
+                        },
+                        "compare_period_a": {
+                            "type": "STRING",
+                            "description": "Optional baseline period for comparison (e.g., 'January 2025' or '2025').",
+                        },
+                        "compare_period_b": {
+                            "type": "STRING",
+                            "description": "Optional target period to compare against baseline (e.g., 'January 2026' or '2026').",
+                        },
+                    },
+                    "required": ["workbook_key"],
+                },
+            )
+        ]
+    )
+
+
+def generate_contextual_followups(
+    *,
+    prompt: str,
+    role: str,
+    active_workbook_keys: Sequence[str],
+    svc: SheetService,
+    is_dashboard: bool = False,
+    is_chart: bool = False,
+) -> list[str]:
+    """Deterministically generates 2-3 high-value 1-click follow-up prompts (0 LLM tokens)."""
+    prompt_low = (prompt or "").lower()
+    suggestions: list[str] = []
+
+    if active_workbook_keys:
+        safe_wbs = svc.get_workbooks_for_role(role=role)
+        target_key = active_workbook_keys[0].lower().lstrip("@")
+        matched_wb = next(
+            (wb for wb in safe_wbs if str(wb.get("mentionKey", "")).lower() == target_key),
+            None,
+        )
+        mention = f"@{matched_wb['mentionKey']}" if matched_wb else f"@{active_workbook_keys[0]}"
+        db_spec = (
+            match_institutional_database(
+                workbook_title=str(matched_wb.get("workbookTitle", "")),
+                mention_key=str(matched_wb.get("mentionKey", "")),
+                headers=matched_wb.get("headers") or (),
+                tab_names=matched_wb.get("tabNames") or (),
+            )
+            if matched_wb
+            else None
+        )
+        db_num = db_spec.db_number if db_spec else 0
+
+        if not is_dashboard:
+            suggestions.append(f"Make a dashboard for {mention}")
+        if db_num == 6:  # Form 4 Residential
+            if "sex" not in prompt_low and "male" not in prompt_low:
+                suggestions.append(f"Break down {mention} patients by sex and phase")
+            suggestions.append(f"Compare {mention} monthly trends vs. prior year")
+            if "occupancy" not in prompt_low:
+                suggestions.append(f"Check residential occupancy rate and dorm distribution in {mention}")
+        elif db_num == 13:  # Pharmacy
+            suggestions.append(f"Check expiring or low-stock medicines in {mention}")
+            suggestions.append(f"Show top dispensed categories in {mention}")
+        elif db_num == 2:  # SubCART
+            suggestions.append(f"Show CSM SQD ratings and satisfaction breakdown in {mention}")
+            suggestions.append(f"Summarize logged client concerns in {mention}")
+        elif db_num == 10:  # Social Class
+            suggestions.append(f"Show MAIFIP coverage and discount tier breakdown in {mention}")
+        else:
+            if not is_chart:
+                suggestions.append(f"Bar chart of {mention} by sex")
+            suggestions.append(f"Show monthly trend and demographics for {mention}")
+            suggestions.append(f"Check data anomalies or duplicates in {mention}")
+    else:
+        if any(kw in prompt_low for kw in ("fee", "price", "cost", "magkano", "bayad")):
+            suggestions.extend(
+                [
+                    "What are the social classification discount tiers (MAIFIP)?",
+                    "List DOH-TRCLU certificate fees (DDE, Clinical Abstract, CTC)",
+                ]
+            )
+        elif any(kw in prompt_low for kw in ("patient", "client", "terminolog", "rara", "discharge")):
+            suggestions.extend(
+                [
+                    "List the 7 official discharge classifications in TRC",
+                    "Explain how the 14 TRC institutional databases connect",
+                ]
+            )
+        else:
+            suggestions.extend(
+                [
+                    "Summarize all connected Google Sheets and active counts",
+                    "Make a demographics dashboard",
+                    "Show DOH-TRCLU 2026 official pricelist",
+                ]
+            )
+
+    deduped: list[str] = []
+    for s in suggestions:
+        if s.lower() != prompt_low.strip() and s not in deduped:
+            deduped.append(s)
+        if len(deduped) >= 3:
+            break
+    return deduped
+
+
+def _parse_date_simple(raw: str) -> datetime | None:
+    s = (raw or "").strip()
+    if not s:
+        return None
+    m1 = _DATE_PARSE_RE.search(s)
+    if m1:
+        try:
+            return datetime(int(m1.group(1)), int(m1.group(2)), int(m1.group(3) or 1), tzinfo=timezone.utc)
+        except ValueError:
+            return None
+    m2 = _MDY_PARSE_RE.search(s)
+    if m2:
+        try:
+            return datetime(int(m2.group(3)), int(m2.group(1)), int(m2.group(2)), tzinfo=timezone.utc)
+        except ValueError:
+            return None
+    return None
+
+
+def build_daily_clinical_pulse(
+    *,
+    svc: SheetService,
+    role: str,
+) -> list[dict[str, Any]]:
+    """Computes live RBAC-filtered operational alerts across connected sheets in <20ms (0 LLM tokens)."""
+    safe_wbs, prepared_wbs, _ = svc._get_role_bundle(role=role)
+    alerts: list[dict[str, Any]] = []
+    now = datetime.now(timezone.utc)
+
+    for wb, prep in zip(safe_wbs, prepared_wbs):
+        mention_key = str(wb.get("mentionKey", ""))
+        wb_title = sanitize_cell_label(wb.get("workbookTitle", mention_key), 60)
+        rows = prep.active_rows
+        schema = prep.schema
+        if not rows:
+            continue
+
+        db_spec = match_institutional_database(
+            workbook_title=wb_title,
+            mention_key=mention_key,
+            headers=wb.get("headers") or (),
+            tab_names=wb.get("tabNames") or (),
+        )
+        db_num = db_spec.db_number if db_spec else 0
+
+        # 1. Residential Bed Occupancy check (106 authorized beds: 100M / 6F)
+        if db_num == 6:
+            has_name = bool(schema.primary_name or resolve_split_name_columns(schema.headers))
+            active_patients = (
+                len(_collect_scope_clients(rows, schema.primary_name, schema.headers))
+                if has_name
+                else len(rows)
+            )
+            occ_pct = round((active_patients / _AUTHORIZED_RESIDENTIAL_BEDS) * 100.0, 1)
+            sev = "warning" if occ_pct >= 85.0 else "info"
+            alerts.append(
+                {
+                    "id": f"occupancy-{mention_key}",
+                    "severity": sev,
+                    "title": f"Residential Occupancy: {occ_pct}% ({active_patients}/{_AUTHORIZED_RESIDENTIAL_BEDS} beds)",
+                    "detail": f"Computed live from @{mention_key} against TRC's 106 authorized beds (100 Male, 6 Female).",
+                    "suggested_prompt": f"Make a dashboard for @{mention_key}",
+                    "workbook_scope": mention_key,
+                }
+            )
+
+        # 2. Pharmacy Expiring / Low-Stock check
+        if db_num == 13:
+            exp_col = next((h for h in schema.headers if _EXPIRY_COL_RE.search(h)), None)
+            stock_col = next((h for h in schema.headers if _STOCK_COL_RE.search(h)), None)
+            expiring_cnt = 0
+            low_stock_cnt = 0
+            for r in rows:
+                if exp_col:
+                    dt = _parse_date_simple(str(r.get(exp_col, "")))
+                    if dt and 0 <= (dt - now).days <= 90:
+                        expiring_cnt += 1
+                if stock_col:
+                    qty = _parse_numeric_value(str(r.get(stock_col, "")))
+                    if qty is not None and qty <= 10:
+                        low_stock_cnt += 1
+            if expiring_cnt > 0 or low_stock_cnt > 0:
+                alerts.append(
+                    {
+                        "id": f"pharmacy-{mention_key}",
+                        "severity": "warning",
+                        "title": f"Pharmacy Alert: {expiring_cnt} expiring (≤90d), {low_stock_cnt} low stock",
+                        "detail": f"Detected in @{mention_key}. Click to review item-level stockout & FEFO priority.",
+                        "suggested_prompt": f"List expiring and low-stock medicines in @{mention_key}",
+                        "workbook_scope": mention_key,
+                    }
+                )
+
+        # 3. Duplicate name / multi-entry ratio check (for person registries)
+        has_name = bool(schema.primary_name or resolve_split_name_columns(schema.headers))
+        if has_name and len(rows) >= 5 and db_num in {1, 4, 6, 11, 12}:
+            uniq = len(_collect_scope_clients(rows, schema.primary_name, schema.headers))
+            dup_gap = len(rows) - uniq
+            if uniq > 0 and dup_gap >= max(3, int(len(rows) * 0.12)):
+                alerts.append(
+                    {
+                        "id": f"dups-{mention_key}",
+                        "severity": "info",
+                        "title": f"{wb_title}: {uniq:,} unique individuals across {len(rows):,} rows",
+                        "detail": f"{dup_gap:,} repeat/multi-visit entries detected in @{mention_key}.",
+                        "suggested_prompt": f"Check duplicate or repeat entries in @{mention_key}",
+                        "workbook_scope": mention_key,
+                    }
+                )
+
+    # 4. Admin-only open feedback triage spike
+    if (role or "").strip().lower() == "admin":
+        fb_entries = ml_feedback_service.get_cached_feedback()
+        open_neg = sum(
+            1 for f in fb_entries if f.rating == "down" and f.review_status == "open"
+        )
+        if open_neg > 0:
+            alerts.append(
+                {
+                    "id": "feedback-open-queue",
+                    "severity": "warning" if open_neg >= 3 else "info",
+                    "title": f"{open_neg} Open Feedback Report(s) Awaiting Admin Review",
+                    "detail": "Turn recurring reports into Verified Rules to permanently eliminate repeat mistakes.",
+                    "suggested_prompt": "",
+                    "workbook_scope": "",
+                }
+            )
+
+    return alerts[:6]

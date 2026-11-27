@@ -129,11 +129,11 @@ def test_sse_stream_filters_out_all_thought_and_thought_summary_chunks(
     assert "INTERNAL_REASONING_STEP_DO_NOT_LEAK" not in combined_visible
     assert "HIDDEN_SUMMARY_TEXT" not in combined_visible
 
-    assert parsed_events[-1] == {
-        "type": "done",
-        "conversation_id": "conv-001",
-        "interaction_id": "int_12345",
-    }
+    done_evt = parsed_events[-1]
+    assert done_evt["type"] == "done"
+    assert done_evt["conversation_id"] == "conv-001"
+    assert done_evt["interaction_id"] == "int_12345"
+    assert isinstance(done_evt.get("follow_ups"), list)
     assert completed_data["text"] == combined_visible
     assert completed_data["id"] == "int_12345"
 

@@ -1,4 +1,4 @@
-import {memo, useMemo, type ReactNode} from 'react';
+import { memo, useMemo, type ReactNode } from 'react';
 import {
   LayoutContent,
   VStack,
@@ -26,8 +26,8 @@ import { Token } from '@astryxdesign/core/Token';
 import { Icon, type IconType } from '@astryxdesign/core/Icon';
 import { ClickableCard } from '@astryxdesign/core/ClickableCard';
 import { Markdown } from '@astryxdesign/core/Markdown';
-import {Timestamp} from '@astryxdesign/core/Timestamp';
-import {Button} from '@astryxdesign/core/Button';
+import { Timestamp } from '@astryxdesign/core/Timestamp';
+import { Button } from '@astryxdesign/core/Button';
 import {
   AcademicCapIcon,
   BeakerIcon,
@@ -37,6 +37,7 @@ import {
   HandThumbUpIcon,
   HeartIcon,
   ShieldCheckIcon,
+  SparklesIcon,
   TableCellsIcon,
 } from '@heroicons/react/24/outline';
 import type {
@@ -79,12 +80,12 @@ const DISLIKE_REASON_OPTIONS: ReadonlyArray<{
   tag: FeedbackReasonTag;
   label: string;
 }> = [
-  {tag: 'wrong_count', label: 'Wrong Count'},
-  {tag: 'wrong_sheet', label: 'Wrong Sheet'},
-  {tag: 'wrong_definition', label: 'Wrong Definition'},
-  {tag: 'incomplete', label: 'Incomplete'},
-  {tag: 'too_verbose', label: 'Too Verbose'},
-];
+    { tag: 'wrong_count', label: 'Wrong Count' },
+    { tag: 'wrong_sheet', label: 'Wrong Sheet' },
+    { tag: 'wrong_definition', label: 'Wrong Definition' },
+    { tag: 'incomplete', label: 'Incomplete' },
+    { tag: 'too_verbose', label: 'Too Verbose' },
+  ];
 
 const AssistantMessageContent = memo(function AssistantMessageContent({
   turnKey,
@@ -272,210 +273,284 @@ export function ChatThreadView({
               const attachedTokens = precedingUserTurn?.attachedTokens ?? [];
 
               return (
-              <ChatMessage key={turn.clientKey ?? turn.id} sender={turn.sender}>
-                {turn.attachedTokens && turn.attachedTokens.length > 0 ? (
-                  <HStack gap={1} wrap="wrap">
-                    {turn.attachedTokens.map(tok => (
-                      <Token key={tok} label={tok} color="blue" />
-                    ))}
-                  </HStack>
-                ) : null}
+                <ChatMessage key={turn.clientKey ?? turn.id} sender={turn.sender}>
+                  {turn.attachedTokens && turn.attachedTokens.length > 0 ? (
+                    <HStack gap={1} wrap="wrap">
+                      {turn.attachedTokens.map(tok => (
+                        <Token key={tok} label={tok} color="blue" />
+                      ))}
+                    </HStack>
+                  ) : null}
 
-                <ChatMessageBubble
-                  variant={turn.sender === 'assistant' ? 'ghost' : 'filled'}
-                  metadata={
-                    <ChatMessageMetadata
-                      timestamp={
-                        <Timestamp value={turn.timestamp} format="time" />
-                      }
-                    />
-                  }>
-                  {turn.sender === 'assistant' ? (
-                    <AssistantMessageContent
-                      turnKey={turn.clientKey ?? turn.id}
-                      text={turn.text}
-                      isTurnStreaming={
-                        isStreaming && turnIdx === allTurns.length - 1
-                      }
-                    />
-                  ) : (
-                    <Text>{turn.text}</Text>
-                  )}
-                </ChatMessageBubble>
+                  <ChatMessageBubble
+                    variant={turn.sender === 'assistant' ? 'ghost' : 'filled'}
+                    metadata={
+                      <ChatMessageMetadata
+                        timestamp={
+                          <Timestamp value={turn.timestamp} format="time" />
+                        }
+                      />
+                    }>
+                    {turn.sender === 'assistant' ? (
+                      <AssistantMessageContent
+                        turnKey={turn.clientKey ?? turn.id}
+                        text={turn.text}
+                        isTurnStreaming={
+                          isStreaming && turnIdx === allTurns.length - 1
+                        }
+                      />
+                    ) : (
+                      <Text>{turn.text}</Text>
+                    )}
+                  </ChatMessageBubble>
 
-                {(() => {
-                  const isTurnStreaming =
-                    isStreaming && turnIdx === allTurns.length - 1;
-                  const hasReplyText =
-                    turn.sender === 'assistant' &&
-                    !isTurnStreaming &&
-                    turn.text.trim().length > 0;
-                  const canRateTurn =
-                    hasReplyText &&
-                    isAuthenticated &&
-                    onRateTurn != null &&
-                    !turn.id.startsWith('assistant-');
-                  const showAdminTools =
-                    hasReplyText &&
-                    role === 'admin' &&
-                    rawQuestion.trim().length > 0;
+                  {(() => {
+                    const isTurnStreaming =
+                      isStreaming && turnIdx === allTurns.length - 1;
+                    const hasReplyText =
+                      turn.sender === 'assistant' &&
+                      !isTurnStreaming &&
+                      turn.text.trim().length > 0;
+                    const canRateTurn =
+                      hasReplyText &&
+                      isAuthenticated &&
+                      onRateTurn != null &&
+                      !turn.id.startsWith('assistant-');
+                    const showAdminTools =
+                      hasReplyText &&
+                      role === 'admin' &&
+                      rawQuestion.trim().length > 0;
 
-                  if (
-                    !canRateTurn &&
-                    !showAdminTools &&
-                    !turn.implicitFlagged
-                  ) {
-                    return null;
-                  }
+                    const isLatestAssistant =
+                      hasReplyText && turnIdx === allTurns.length - 1;
+                    const hasBadges =
+                      hasReplyText &&
+                      Boolean(
+                        turn.numericGrounding ||
+                          turn.fastPath ||
+                          turn.cacheHit ||
+                          turn.implicitFlagged,
+                      );
+                    const hasFollowUps =
+                      isLatestAssistant &&
+                      !isStreaming &&
+                      Array.isArray(turn.followUps) &&
+                      turn.followUps.length > 0;
 
-                  const isRatingBusy = Boolean(pendingRatingIds?.has(turn.id));
-                  return (
-                    <VStack gap={1}>
-                      <HStack gap={1} vAlign="center" wrap="wrap">
-                        {canRateTurn ? (
-                          <>
-                            <ToggleButton
-                              label="Helpful answer"
-                              isIconOnly
-                              size="sm"
-                              isPressed={turn.userFeedback === 'up'}
-                              isDisabled={isRatingBusy}
-                              icon={<Icon icon={HandThumbUpIcon} size="sm" />}
-                              onPressedChange={nextPressed =>
-                                onRateTurn({
-                                  messageId: turn.id,
-                                  rating: nextPressed ? 'up' : null,
-                                })
-                              }
-                            />
-                            <ToggleButton
-                              label="Not helpful"
-                              isIconOnly
-                              size="sm"
-                              isPressed={turn.userFeedback === 'down'}
-                              isDisabled={isRatingBusy}
-                              icon={<Icon icon={HandThumbDownIcon} size="sm" />}
-                              onPressedChange={nextPressed =>
-                                onRateTurn({
-                                  messageId: turn.id,
-                                  rating: nextPressed ? 'down' : null,
-                                })
-                              }
-                            />
-                          </>
-                        ) : null}
+                    if (
+                      !canRateTurn &&
+                      !showAdminTools &&
+                      !hasBadges &&
+                      !hasFollowUps
+                    ) {
+                      return null;
+                    }
 
-                        {turn.implicitFlagged ? (
-                          <Token
-                            label="Auto-rechecked"
-                            size="sm"
-                            color="orange"
-                          />
-                        ) : null}
-
-                        {showAdminTools && onAdminDoubleCheck ? (
-                          <Button
-                            label="Double-check"
-                            variant="ghost"
-                            size="sm"
-                            icon={<Icon icon={ShieldCheckIcon} size="sm" />}
-                            onClick={() =>
-                              onAdminDoubleCheck({
-                                question: rawQuestion,
-                                previousAnswer: turn.text,
-                                attachedTokens,
-                              })
-                            }
-                          />
-                        ) : null}
-                        {showAdminTools && onAdminCorrectAnswer ? (
-                          <Button
-                            label="Correct & Teach"
-                            variant="ghost"
-                            size="sm"
-                            icon={<Icon icon={AcademicCapIcon} size="sm" />}
-                            onClick={() =>
-                              onAdminCorrectAnswer({
-                                question: rawQuestion,
-                                wrongAnswer: turn.text,
-                                attachedTokens,
-                              })
-                            }
-                          />
-                        ) : null}
-                      </HStack>
-
-                      {canRateTurn && turn.userFeedback === 'down' ? (
-                        <HStack gap={1.5} vAlign="center" wrap="wrap">
-                          <Text type="supporting" color="secondary">
-                            What went wrong?
-                          </Text>
-                          <ToggleButtonGroup
-                            label="Select issue with this answer"
-                            type="single"
-                            size="sm"
-                            isDisabled={isRatingBusy}
-                            value={turn.userReasonTag || ''}
-                            onChange={next => {
-                              const cleanTag =
-                                typeof next === 'string' && next
-                                  ? (next as FeedbackReasonTag)
-                                  : ('' as FeedbackReasonTag);
-                              onRateTurn({
-                                messageId: turn.id,
-                                rating: 'down',
-                                reasonTag: cleanTag,
-                              });
-                            }}>
-                            {DISLIKE_REASON_OPTIONS.map(opt => (
+                    const isRatingBusy = Boolean(pendingRatingIds?.has(turn.id));
+                    return (
+                      <VStack gap={1}>
+                        <HStack gap={1} vAlign="center" wrap="wrap">
+                          {canRateTurn ? (
+                            <>
                               <ToggleButton
-                                key={opt.tag}
-                                value={opt.tag}
-                                label={opt.label}
+                                label="Helpful answer"
+                                isIconOnly
+                                size="sm"
+                                isPressed={turn.userFeedback === 'up'}
+                                isDisabled={isRatingBusy}
+                                icon={<Icon icon={HandThumbUpIcon} size="sm" />}
+                                onPressedChange={nextPressed =>
+                                  onRateTurn({
+                                    messageId: turn.id,
+                                    rating: nextPressed ? 'up' : null,
+                                  })
+                                }
+                              />
+                              <ToggleButton
+                                label="Not helpful"
+                                isIconOnly
+                                size="sm"
+                                isPressed={turn.userFeedback === 'down'}
+                                isDisabled={isRatingBusy}
+                                icon={<Icon icon={HandThumbDownIcon} size="sm" />}
+                                onPressedChange={nextPressed =>
+                                  onRateTurn({
+                                    messageId: turn.id,
+                                    rating: nextPressed ? 'down' : null,
+                                  })
+                                }
+                              />
+                            </>
+                          ) : null}
+
+                          {turn.numericGrounding ? (
+                            <Token
+                              label={
+                                turn.numericGrounding.verified
+                                  ? 'Verified from Live Sheet'
+                                  : `Needs Double-Check (${turn.numericGrounding.ungrounded_claims.length})`
+                              }
+                              size="sm"
+                              color={
+                                turn.numericGrounding.verified ? 'teal' : 'orange'
+                              }
+                            />
+                          ) : null}
+
+                          {turn.fastPath || turn.cacheHit ? (
+                            <Token
+                              label={
+                                turn.cacheHit
+                                  ? 'Cached · 0 Tokens'
+                                  : 'Instant · 0 Tokens'
+                              }
+                              size="sm"
+                              color="green"
+                            />
+                          ) : null}
+
+                          {turn.implicitFlagged ? (
+                            <Token
+                              label="Auto-rechecked"
+                              size="sm"
+                              color="orange"
+                            />
+                          ) : null}
+
+                          {turn.numericGrounding &&
+                          !turn.numericGrounding.verified &&
+                          !showAdminTools &&
+                          rawQuestion.trim().length > 0 ? (
+                            <Button
+                              label="Re-verify numbers"
+                              variant="ghost"
+                              size="sm"
+                              icon={<Icon icon={ShieldCheckIcon} size="sm" />}
+                              onClick={() =>
+                                onSubmitPrompt(
+                                  `Please double-check the exact figures for: ${rawQuestion}`,
+                                )
+                              }
+                            />
+                          ) : null}
+
+                          {showAdminTools && onAdminDoubleCheck ? (
+                            <Button
+                              label="Double-check"
+                              variant="ghost"
+                              size="sm"
+                              icon={<Icon icon={ShieldCheckIcon} size="sm" />}
+                              onClick={() =>
+                                onAdminDoubleCheck({
+                                  question: rawQuestion,
+                                  previousAnswer: turn.text,
+                                  attachedTokens,
+                                })
+                              }
+                            />
+                          ) : null}
+                          {showAdminTools && onAdminCorrectAnswer ? (
+                            <Button
+                              label="Correct & Teach"
+                              variant="ghost"
+                              size="sm"
+                              icon={<Icon icon={AcademicCapIcon} size="sm" />}
+                              onClick={() =>
+                                onAdminCorrectAnswer({
+                                  question: rawQuestion,
+                                  wrongAnswer: turn.text,
+                                  attachedTokens,
+                                })
+                              }
+                            />
+                          ) : null}
+                        </HStack>
+
+                        {canRateTurn && turn.userFeedback === 'down' ? (
+                          <HStack gap={1.5} vAlign="center" wrap="wrap">
+                            <Text type="supporting" color="secondary">
+                              What went wrong?
+                            </Text>
+                            <ToggleButtonGroup
+                              label="Select issue with this answer"
+                              type="single"
+                              size="sm"
+                              isDisabled={isRatingBusy}
+                              value={turn.userReasonTag || ''}
+                              onChange={next => {
+                                const cleanTag =
+                                  typeof next === 'string' && next
+                                    ? (next as FeedbackReasonTag)
+                                    : ('' as FeedbackReasonTag);
+                                onRateTurn({
+                                  messageId: turn.id,
+                                  rating: 'down',
+                                  reasonTag: cleanTag,
+                                });
+                              }}>
+                              {DISLIKE_REASON_OPTIONS.map(opt => (
+                                <ToggleButton
+                                  key={opt.tag}
+                                  value={opt.tag}
+                                  label={opt.label}
+                                />
+                              ))}
+                            </ToggleButtonGroup>
+                          </HStack>
+                        ) : null}
+                        {hasFollowUps && turn.followUps ? (
+                          <HStack gap={1.5} vAlign="center" wrap="wrap">
+                            {turn.followUps.map(chip => (
+                              <Button
+                                key={`fu-${turn.id}-${chip}`}
+                                label={chip}
+                                variant="ghost"
+                                size="sm"
+                                icon={<Icon icon={SparklesIcon} size="sm" />}
+                                onClick={() => onSubmitPrompt(chip)}
                               />
                             ))}
-                          </ToggleButtonGroup>
-                        </HStack>
-                      ) : null}
-                    </VStack>
-                  );
-                })()}
+                          </HStack>
+                        ) : null}
+                      </VStack>
+                    );
+                  })()}
 
-                {turn.sheetCitation ? (
-                  <ClickableCard
-                    label={`Open ${turn.sheetCitation.title}`}
-                    variant="muted"
-                    padding={3}
-                    maxWidth={420}
-                    onClick={() =>
-                      onSelectCitation(turn.sheetCitation ?? null)
-                    }>
-                    <HStack gap={3} vAlign="center" width="100%">
-                      <Icon
-                        icon={TableCellsIcon}
-                        size="md"
-                        color="accent"
-                      />
-                      <StackItem size="fill">
-                        <VStack gap={0.5}>
-                          <Text type="label" weight="semibold">
-                            {turn.sheetCitation.title}
-                          </Text>
-                          <Text type="supporting" color="secondary">
-                            {turn.sheetCitation.tabName} ·{' '}
-                            {turn.sheetCitation.rowsCited}
-                          </Text>
-                        </VStack>
-                      </StackItem>
-                      <Icon
-                        icon={ChevronRightIcon}
-                        size="sm"
-                        color="secondary"
-                      />
-                    </HStack>
-                  </ClickableCard>
-                ) : null}
-              </ChatMessage>
+                  {turn.sheetCitation ? (
+                    <ClickableCard
+                      label={`Open ${turn.sheetCitation.title}`}
+                      variant="muted"
+                      padding={3}
+                      maxWidth={420}
+                      onClick={() =>
+                        onSelectCitation(turn.sheetCitation ?? null)
+                      }>
+                      <HStack gap={3} vAlign="center" width="100%">
+                        <Icon
+                          icon={TableCellsIcon}
+                          size="md"
+                          color="accent"
+                        />
+                        <StackItem size="fill">
+                          <VStack gap={0.5}>
+                            <Text type="label" weight="semibold">
+                              {turn.sheetCitation.title}
+                            </Text>
+                            <Text type="supporting" color="secondary">
+                              {turn.sheetCitation.tabName} ·{' '}
+                              {turn.sheetCitation.rowsCited}
+                            </Text>
+                          </VStack>
+                        </StackItem>
+                        <Icon
+                          icon={ChevronRightIcon}
+                          size="sm"
+                          color="secondary"
+                        />
+                      </HStack>
+                    </ClickableCard>
+                  ) : null}
+                </ChatMessage>
               );
             })}
 

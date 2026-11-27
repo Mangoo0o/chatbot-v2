@@ -35,6 +35,7 @@ from app.hamaka_knowledge import (
 )
 from app.knowledge_service import knowledge_service
 from app.ml_feedback_service import ml_feedback_service
+from app.reference_docs_service import reference_docs_service
 from app.query_router import (
     SheetQueryIntent,
     WorkbookSearchIndex,
@@ -159,6 +160,8 @@ _SHEET_INTENT_RE = re.compile(
             "reconcile", "reconciliation", "funnel", "duplicate", "duplicates",
             "correlation", "association", "cramers", "co-occurrence",
             "stockout", "expiring", "burn rate", "extendee", "extendees",
+            "ilan", "ilang", "mano", "lalaki", "lallaki", "babae", "babbai",
+            "pasyente", "kliyente", "tsart", "grap", "grapo", "bilang", "bilangin",
         )
     )
     + r")\b",
@@ -173,7 +176,7 @@ _CHART_INTENT_RE = re.compile(
         for kw in (
             "chart", "graph", "plot", "visualize",
             "visualization", "bar chart", "pie chart", "line chart",
-            "histogram", "diagram", "visual breakdown",
+            "histogram", "diagram", "visual breakdown", "tsart", "grap", "grapo",
         )
     )
     + r")\b"
@@ -945,6 +948,11 @@ class SheetService:
             self._cached_workbooks = copy.deepcopy(workbooks)
             self._cache_version += 1
             self._role_bundle_cache.clear()
+            self._last_sync_epoch = time.time()
+
+    def touch_sync_epoch(self) -> None:
+        """Refreshes the TTL timestamp after an unchanged background sync without invalidating warm caches."""
+        with self._lock:
             self._last_sync_epoch = time.time()
 
     def cache_age_seconds(self) -> float:
@@ -2370,6 +2378,14 @@ class SheetService:
                     for wb in safe_workbooks
                 ) or "none for this role"
                 catalog_line = (f"Connected sheets (mention only if asked): {catalog}",)
+            uploaded_ref_text, uploaded_ref_ids = (
+                reference_docs_service.retrieve_for_role(effective_kb_query, role)
+                if not is_casual
+                else ("", ())
+            )
+            uploaded_ref_lines = (uploaded_ref_text,) if uploaded_ref_text else ()
+            if uploaded_ref_ids:
+                corpus_ids = (*corpus_ids, *uploaded_ref_ids)
             non_sheet_lines = [
                 HAMAKA_IDENTITY_LINE,
                 f"Current Role: {role_label}",
@@ -2384,6 +2400,7 @@ class SheetService:
                 *pinned_lines,
                 "",
                 build_hamaka_knowledge_context(effective_kb_query, detailed=detailed_text),
+                *uploaded_ref_lines,
                 *dynamic_kb_lines,
                 *fb_lines,
                 "",
@@ -2510,6 +2527,13 @@ class SheetService:
             lines.append(
                 build_hamaka_knowledge_context(effective_kb_query, detailed=detailed_ref)
             )
+        uploaded_doc_text, uploaded_doc_ids = reference_docs_service.retrieve_for_role(
+            effective_kb_query, role, max_chunks=1, max_chars_per_chunk=1800
+        )
+        if uploaded_doc_text:
+            lines.append("")
+            lines.append(uploaded_doc_text)
+            matched_corpus_ids = (*matched_corpus_ids, *uploaded_doc_ids)
         lines.append("")
         lines.append(self._build_response_format_directive(query))
         return PromptBuildResult(
