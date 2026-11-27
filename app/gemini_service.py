@@ -35,6 +35,7 @@ from app.python_query_tool import (
 )
 from app.query_router import is_simple_fast_thinking_query
 from app.runtime_telemetry import runtime_telemetry
+from app.slash_commands import parse_slash_command
 from app.sheet_analytics import (
     WorkbookSchema,
     compact_header_label,
@@ -634,9 +635,13 @@ def _build_interaction_input(
     use_previous_id: bool,
 ) -> str | list[dict[str, Any]]:
     """Builds Interactions API input, injecting strictly alternating StepParams when previous_interaction_id is absent."""
-    effective_input = _CONTROL_BIDI_RE.sub(
-        "", _build_repeat_question_input(ctx)
-    ).strip()
+    slash_parsed_inp = parse_slash_command(ctx.prompt)
+    raw_input_text = (
+        slash_parsed_inp.expanded_prompt
+        if slash_parsed_inp is not None
+        else _build_repeat_question_input(ctx)
+    )
+    effective_input = _CONTROL_BIDI_RE.sub("", raw_input_text).strip()
     if use_previous_id or not ctx.recent_history:
         return effective_input
 
@@ -669,9 +674,11 @@ def _resolve_effective_model(
     if req_model not in {"auto", FLASH_LITE_MODEL}:
         return req_model
 
+    parsed_slash = parse_slash_command(ctx.prompt)
     requested_thinking = (ctx.thinking_level or "").strip().lower()
     if (
-        requested_thinking in {"medium", "high"}
+        (parsed_slash is not None and parsed_slash.force_reasoning)
+        or requested_thinking in {"medium", "high"}
         or ctx.implicit_feedback_flagged
         or sheet_service.is_chart_request(ctx.prompt)
         or runtime_telemetry.should_escalate_for_feedback(active_workbook_keys)
@@ -829,7 +836,12 @@ def _count_prior_same_user_prompts(ctx: ChatStreamRequestContext) -> int:
 
 
 def _build_generate_contents(ctx: ChatStreamRequestContext) -> list[dict[str, Any]]:
-    user_text = _build_repeat_question_input(ctx)
+    slash_parsed_gen = parse_slash_command(ctx.prompt)
+    user_text = (
+        slash_parsed_gen.expanded_prompt
+        if slash_parsed_gen is not None
+        else _build_repeat_question_input(ctx)
+    )
     turns = _build_alternating_turns(ctx.recent_history, user_text)
     return [
         {

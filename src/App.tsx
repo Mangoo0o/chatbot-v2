@@ -82,13 +82,25 @@ import {ConfirmDialog} from './components/ConfirmDialog';
 
 const slashCommandTrigger: ChatComposerTrigger = {
   character: '/',
-  searchSource: createStaticSource(SLASH_COMMAND_ITEMS),
-  renderItem: item => (
-    <TypeaheadItem
-      item={item}
-      description={(item.auxiliaryData as {description: string})?.description}
-    />
-  ),
+  menuLabel: 'Available HAMAKA slash commands',
+  searchSource: createStaticSource(SLASH_COMMAND_ITEMS, {
+    keywords: item =>
+      (item.auxiliaryData as {keywords?: string[]; category?: string})
+        ?.keywords ?? [],
+  }),
+  renderItem: item => {
+    const aux = item.auxiliaryData as {category?: string; description?: string};
+    return (
+      <TypeaheadItem
+        item={{...item, label: `/${item.label}`}}
+        description={
+          aux?.category
+            ? `[${aux.category}] ${aux.description ?? ''}`
+            : aux?.description
+        }
+      />
+    );
+  },
   onSelect: item => ({
     value: `/${item.label}`,
     label: `/${item.label}`,

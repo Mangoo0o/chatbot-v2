@@ -35,7 +35,9 @@ from app.hamaka_knowledge import (
 )
 from app.knowledge_service import knowledge_service
 from app.ml_feedback_service import ml_feedback_service
+from dataclasses import replace as dataclass_replace
 from app.reference_docs_service import reference_docs_service
+from app.slash_commands import parse_slash_command
 from app.spell_normalizer import fuzzy_token_matches_any, normalize_domain_spelling
 from app.query_router import (
     SheetQueryIntent,
@@ -2307,6 +2309,10 @@ class SheetService:
         prior_workbook_scopes: Sequence[str] = (),
     ) -> PromptBuildResult:
         """Builds a selective, token-efficient Gemini system prompt and returns immutable matched knowledge metadata."""
+        parsed_slash = parse_slash_command(query or "")
+        if parsed_slash is not None:
+            query = parsed_slash.expanded_prompt
+
         role_label = (role or "user").strip().upper()
         all_safe_workbooks, all_prepared, all_indexes = self._get_role_bundle(role=role)
 
@@ -2471,6 +2477,8 @@ class SheetService:
             is_chart=is_chart,
             has_entity_hit=has_entity_hit,
         )
+        if parsed_slash is not None and parsed_slash.intent_overrides:
+            intent = dataclass_replace(intent, **parsed_slash.intent_overrides)
         static_table_lines, dynamic_table_lines = (
             self._partition_workbooks_table_context(
                 safe_workbooks,

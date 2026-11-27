@@ -301,19 +301,207 @@ export interface ModeSuggestion {
   iconName: 'triage' | 'dosing' | 'sheet' | 'protocol' | 'shield';
 }
 
-export const SLASH_COMMAND_ITEMS = [
+export interface SlashCommandAuxData {
+  category: string;
+  description: string;
+  keywords: string[];
+}
+
+export const SLASH_COMMAND_ITEMS: Array<{
+  id: string;
+  label: string;
+  auxiliaryData: SlashCommandAuxData;
+}> = [
+  // Visuals & Reports (6)
   {
-    id: 'link-sheet',
-    label: 'link-sheet',
+    id: 'dashboard',
+    label: 'dashboard',
     auxiliaryData: {
-      description: 'Open Google Sheet Link Registry to paste a shared URL',
+      category: 'Visuals',
+      description: 'Multi-chart executive dashboard (DOH-TRCLU layout) · e.g. /dashboard @Sheet 2026',
+      keywords: ['graph', 'graphs', 'visual', 'multi', 'executive', 'report'],
     },
   },
   {
-    id: 'sync-sheet',
-    label: 'sync-sheet',
+    id: 'demographics',
+    label: 'demographics',
     auxiliaryData: {
-      description: 'Trigger live sync across all connected Google Sheets',
+      category: 'Visuals',
+      description: '8-panel Demographics Dashboard (COH-IC-010-0: Sex, Age, Civil Status, Education, Religion)',
+      keywords: ['age', 'sex', 'education', 'religion', 'province', 'profile', 'coh-ic-010'],
+    },
+  },
+  {
+    id: 'trends',
+    label: 'trends',
+    auxiliaryData: {
+      category: 'Visuals',
+      description: 'Monthly Statistics Trends with Prior-Year Average benchmark (COH-IC-012-0)',
+      keywords: ['monthly', 'line', 'prior year', 'yoy', 'benchmark', 'coh-ic-012'],
+    },
+  },
+  {
+    id: 'chart',
+    label: 'chart',
+    auxiliaryData: {
+      category: 'Visuals',
+      description: 'Single interactive chart (bar, pie, line, area) · e.g. /chart pie sex @Sheet',
+      keywords: ['graph', 'bar', 'pie', 'line', 'area', 'plot', 'visualize'],
+    },
+  },
+  {
+    id: 'summary',
+    label: 'summary',
+    auxiliaryData: {
+      category: 'Visuals',
+      description: 'Structured sheet overview with active counts, sex split, and key highlights',
+      keywords: ['summarize', 'overview', 'stats', 'totals', 'count'],
+    },
+  },
+  {
+    id: 'table',
+    label: 'table',
+    auxiliaryData: {
+      category: 'Visuals',
+      description: 'Clean formatted markdown table of records or category breakdowns',
+      keywords: ['rows', 'list', 'tabular', 'records'],
+    },
+  },
+  // Statistical & Clinical Analytics (12)
+  {
+    id: 'forecast',
+    label: 'forecast',
+    auxiliaryData: {
+      category: 'Analytics',
+      description: 'Projections, expected graduations/extendees, bed openings, and pharmacy burn rate',
+      keywords: ['predict', 'projection', 'graduation', 'extendee', 'next month'],
+    },
+  },
+  {
+    id: 'risk',
+    label: 'risk',
+    auxiliaryData: {
+      category: 'Analytics',
+      description: 'Patient & client dropout / disengagement watchlist and retention analysis',
+      keywords: ['dropout', 'abscond', 'watchlist', 'retention', 'survival', 'inactive'],
+    },
+  },
+  {
+    id: 'anomaly',
+    label: 'anomaly',
+    auxiliaryData: {
+      category: 'Analytics',
+      description: 'KMG data audit: duplicates, spelling variants, shift gaps, and statistical outliers',
+      keywords: ['audit', 'duplicates', 'outlier', 'discrepancy', 'kmg', 'quality'],
+    },
+  },
+  {
+    id: 'correlate',
+    label: 'correlate',
+    auxiliaryData: {
+      category: 'Analytics',
+      description: "Statistical associations (Cramér's V) and service co-occurrence drivers",
+      keywords: ['correlation', 'association', 'cramer', 'driver', 'relationship'],
+    },
+  },
+  {
+    id: 'reconcile',
+    label: 'reconcile',
+    auxiliaryData: {
+      category: 'Analytics',
+      description: 'Cross-sheet reconciliation and continuum funnel across connected TRC databases',
+      keywords: ['funnel', 'continuum', 'cross-sheet', 'all sheets', 'pipeline'],
+    },
+  },
+  {
+    id: 'compare',
+    label: 'compare',
+    auxiliaryData: {
+      category: 'Analytics',
+      description: 'Exact Python period-over-period or group comparison · e.g. /compare @Sheet 2025 vs 2026',
+      keywords: ['versus', 'vs', 'diff', 'growth', 'kumpara', 'change'],
+    },
+  },
+  {
+    id: 'occupancy',
+    label: 'occupancy',
+    auxiliaryData: {
+      category: 'Clinical',
+      description: 'Residential bed occupancy vs. 106 authorized beds (100 Male / 6 Female) & dorm split',
+      keywords: ['beds', 'capacity', 'dorm', 'dormitory', '106', 'residential'],
+    },
+  },
+  {
+    id: 'pharmacy',
+    label: 'pharmacy',
+    auxiliaryData: {
+      category: 'Clinical',
+      description: 'Expiring medicines (FEFO <=90 days), low-stock alerts, and dispensing categories',
+      keywords: ['medicine', 'drugs', 'stock', 'stockout', 'expiring', 'fefo', 'inventory'],
+    },
+  },
+  {
+    id: 'csm',
+    label: 'csm',
+    auxiliaryData: {
+      category: 'Clinical',
+      description: 'SubCART Client Satisfaction Measurement (SQD0-SQD8, CC1-CC3) & logged concerns',
+      keywords: ['subcart', 'sqd', 'satisfaction', 'survey', 'arta', 'concerns', 'pacd'],
+    },
+  },
+  {
+    id: 'maifip',
+    label: 'maifip',
+    auxiliaryData: {
+      category: 'Clinical',
+      description: 'Social Classification discount tiers (Indigent/C1-C3/A) & MAIFIP financial coverage',
+      keywords: ['social', 'discount', 'indigent', 'billing', 'msws', 'bcos'],
+    },
+  },
+  {
+    id: 'dossier',
+    label: 'dossier',
+    auxiliaryData: {
+      category: 'Clinical',
+      description: 'Individual patient/client lookup, stay length, attendance & missing services',
+      keywords: ['lookup', 'find', 'search', 'person', 'stay', 'attendance'],
+    },
+  },
+  {
+    id: 'pulse',
+    label: 'pulse',
+    auxiliaryData: {
+      category: 'Clinical',
+      description: 'Instant 0-token Daily Clinical Pulse operational alerts across permitted sheets',
+      keywords: ['alerts', 'health', 'daily', 'brief', 'status'],
+    },
+  },
+  // DOH-TRCLU Policy & Reference Knowledge (3)
+  {
+    id: 'pricelist',
+    label: 'pricelist',
+    auxiliaryData: {
+      category: 'Policy',
+      description: 'Official DOH-TRCLU 2026 programs, services, and certificate fees',
+      keywords: ['fee', 'fees', 'price', 'cost', 'magkano', 'bayad', 'rehab'],
+    },
+  },
+  {
+    id: 'terminology',
+    label: 'terminology',
+    auxiliaryData: {
+      category: 'Policy',
+      description: 'Patients vs. Clients, 7 Discharge types (RARA), YAKAP tranches & 14 TRC databases',
+      keywords: ['define', 'rara', 'discharge', 'yakap', 'tranche', 'databases', 'meaning'],
+    },
+  },
+  {
+    id: 'opcr',
+    label: 'opcr',
+    auxiliaryData: {
+      category: 'Policy',
+      description: 'CY 2026 OPCR core & support indicators, targets, formulas, and rating scales',
+      keywords: ['indicators', 'target', 'completion rate', 'budget', 'annex'],
     },
   },
 ];

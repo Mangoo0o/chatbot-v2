@@ -16,6 +16,7 @@ import json
 from app.dashboard_builder import build_deterministic_dashboard_response
 from app.knowledge_service import knowledge_service
 from app.query_router import normalize_bilingual_query
+from app.slash_commands import parse_slash_command
 from app.spell_normalizer import fuzzy_token_matches_any, normalize_domain_spelling
 from app.semantic_rag import char_trigram_similarity
 from app.sheet_analytics import (
@@ -698,6 +699,28 @@ def try_direct_fast_answer(
     cleaned = (prompt or "").strip()
     if not cleaned or verify_mode or implicit_feedback_flagged:
         return None
+
+    parsed_slash = parse_slash_command(cleaned)
+    if parsed_slash is not None:
+        if parsed_slash.direct_pulse:
+            from app.python_query_tool import build_daily_clinical_pulse
+
+            alerts = build_daily_clinical_pulse(svc=svc, role=role)
+            if not alerts:
+                return DirectFastAnswer(
+                    text="Daily Clinical Pulse: All permitted sheets look healthy with no urgent operational alerts right now.",
+                    source="python_pulse",
+                )
+            bullet_lines = [
+                f"- **{a['title']}** — {a['detail']}" for a in alerts
+            ]
+            return DirectFastAnswer(
+                text="### Daily Clinical Pulse (Live · 0 API Tokens)\n\n" + "\n".join(bullet_lines),
+                source="python_pulse",
+            )
+        if parsed_slash.force_reasoning:
+            return None
+        cleaned = parsed_slash.expanded_prompt
 
     # 0. Standard multi-chart dashboard synthesis (supports Turn 1 + multi-turn filter follow-ups; custom ML dashboards fall through to Gemini)
     spelled = normalize_domain_spelling(cleaned)
