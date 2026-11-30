@@ -555,3 +555,132 @@ def test_end_to_end_signup_approval_permissions_and_revocation(monkeypatch) -> N
             conv = db.query(Conversation).filter(Conversation.id == "thread-perm-2").first()
             assert conv is not None
             assert conv.previous_interaction_id is None
+
+
+def test_chatbot_answers_and_followups_adapt_with_zero_loopholes() -> None:
+    """Verifies adaptive greetings, unpermitted @mentions, Names-Only chart blocks, Oracle Guard, and permission-scoped follow-ups."""
+    from app.python_query_tool import (
+        build_daily_clinical_pulse,
+        generate_contextual_followups,
+    )
+
+    svc = SheetService()
+    wbs = _sample_clinical_and_pharmacy_workbooks()
+    svc.set_cached_workbooks(wbs)
+
+    pending_pol = UserSheetAccessPolicy(role="user", approval_status="pending")
+    guest_pol = UserSheetAccessPolicy(role="user", approval_status="approved", is_guest=True)
+    pharmacy_only_pol = UserSheetAccessPolicy(
+        role="user",
+        approval_status="approved",
+        grants=(("sheet-pharmacy", False, True),),
+    )
+    names_only_pol = UserSheetAccessPolicy(
+        role="user",
+        approval_status="approved",
+        grants=(("sheet-form4", True, False),),
+    )
+    other_info_pol = UserSheetAccessPolicy(
+        role="user",
+        approval_status="approved",
+        grants=(("sheet-form4", False, True),),
+    )
+
+    # 1. Adaptive greetings reflect exact access mode
+    greet_pending = try_direct_fast_answer(svc=svc, prompt="hello", role="user", access_policy=pending_pol)
+    assert greet_pending is not None and "pending Admin approval" in greet_pending.text
+    greet_guest = try_direct_fast_answer(svc=svc, prompt="hi", role="user", access_policy=guest_pol)
+    assert greet_guest is not None and "Guest Knowledge-Only" in greet_guest.text
+    greet_other = try_direct_fast_answer(svc=svc, prompt="hello", role="user", access_policy=other_info_pol)
+    assert greet_other is not None and "1 Google Sheet(s)" in greet_other.text and "Other Info Only" in greet_other.text
+
+    # 2. Self-awareness query ("What sheets do I have access to?") lists ONLY permitted sheets + modes
+    acc_ans = try_direct_fast_answer(
+        svc=svc, prompt="What sheets do I have access to?", role="user", access_policy=pharmacy_only_pol
+    )
+    assert acc_ans is not None
+    assert "Pharmacy_Dashboard" in acc_ans.text
+    assert "Form_4_Residential" not in acc_ans.text
+
+    # 3. Unpermitted @mention NEVER falls back to another permitted sheet or leaks hidden data
+    denied_ans = try_direct_fast_answer(
+        svc=svc,
+        prompt="How many patients are in @Form_4_Residential?",
+        role="user",
+        access_policy=pharmacy_only_pol,
+    )
+    assert denied_ans is not None
+    assert denied_ans.source == "access_denied_sheet"
+    assert "@Form_4_Residential" in denied_ans.text
+    assert "@Pharmacy_Dashboard" in denied_ans.text
+    assert "Dela Cruz" not in denied_ans.text
+
+    # 4. Knowledge-Only slash commands (/pulse, /dashboard, /forecast) adapt cleanly
+    for cmd in ("/pulse", "/dashboard", "/forecast"):
+        res = try_direct_fast_answer(svc=svc, prompt=cmd, role="user", access_policy=pending_pol)
+        assert res is not None
+        assert res.source == "access_adapted_knowledge_only"
+        assert "Knowledge-Only" in res.text
+
+    # 5. Names-Only sheet blocks dashboards, charts, non-name python tool filters, and clinical pulse
+    dash_names = try_direct_fast_answer(
+        svc=svc, prompt="Make a dashboard for @Form_4_Residential", role="user", access_policy=names_only_pol
+    )
+    assert dash_names is not None
+    assert dash_names.source == "access_adapted_names_only"
+    assert "Names-Only" in dash_names.text
+    assert "```dashboard" not in dash_names.text
+
+    chart_names = try_direct_fast_answer(
+        svc=svc, prompt="Bar chart of @Form_4_Residential by sex", role="user", access_policy=names_only_pol
+    )
+    assert chart_names is not None
+    assert chart_names.source == "access_adapted_names_only"
+    assert "```chart" not in chart_names.text
+
+    tool_names = run_filtered_sheet_query(
+        svc=svc,
+        role="user",
+        workbook_key="Form_4_Residential",
+        filters={"Province": "La Union"},
+        access_policy=names_only_pol,
+    )
+    assert tool_names["access_mode"] == "names_only"
+    assert tool_names["unique_person_count"] == 2
+    assert build_daily_clinical_pulse(svc=svc, role="user", access_policy=names_only_pol) == []
+
+    # 6. Other-Info-Only prompt includes Membership-Inference Oracle Guard & anti-escalation invariant
+    other_prompt = svc.build_system_instruction(
+        role="user",
+        query="Is Juan Dela Cruz in @Form_4_Residential?",
+        access_policy=other_info_pol,
+    )
+    assert "CRITICAL ORACLE GUARD" in other_prompt
+    assert "ACCESS ADAPTATION INVARIANT" in other_prompt
+    assert "Dela Cruz" not in other_prompt
+
+    # 7. Contextual follow-ups adapt cleanly to Pending, Names-Only, and Other-Info-Only
+    fu_pending = generate_contextual_followups(
+        prompt="hello", role="user", active_workbook_keys=(), svc=svc, access_policy=pending_pol
+    )
+    assert all("dashboard" not in f.lower() and "connected google sheets" not in f.lower() for f in fu_pending)
+
+    fu_names = generate_contextual_followups(
+        prompt="List names in @Form_4_Residential",
+        role="user",
+        active_workbook_keys=("form_4_residential",),
+        svc=svc,
+        access_policy=names_only_pol,
+    )
+    assert all("dashboard" not in f.lower() and "sex" not in f.lower() for f in fu_names)
+    assert any("names" in f.lower() for f in fu_names)
+
+    fu_other = generate_contextual_followups(
+        prompt="Show @Form_4_Residential summary",
+        role="user",
+        active_workbook_keys=("form_4_residential",),
+        svc=svc,
+        access_policy=other_info_pol,
+    )
+    assert all("duplicate" not in f.lower() for f in fu_other)
+

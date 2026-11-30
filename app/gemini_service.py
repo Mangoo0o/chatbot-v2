@@ -373,8 +373,28 @@ def _build_local_sheet_answer(
             if wb.get("mentionKey", "").lower() in requested_targets
             or wb.get("workbookTitle", "").lower() in requested_targets
         ]
-        if matched_wbs or context_tabs:
+        if matched_wbs:
             workbooks = matched_wbs
+        elif context_tabs or inline_mentions:
+            denied = sheet_service.find_unpermitted_requested_targets(
+                prompt or "", context_tabs, workbooks
+            )
+            if denied:
+                denied_fmt = ", ".join(f"**@{t}**" for t in denied[:5])
+                if workbooks:
+                    allowed_fmt = ", ".join(
+                        f"`@{sanitize_cell_label(wb.get('mentionKey', 'Sheet'), 48)}`"
+                        for wb in workbooks[:8]
+                    )
+                    return (
+                        f"You do not have access to {denied_fmt} under your current account permissions. "
+                        f"You currently have access to: {allowed_fmt}. Ask an Admin if you need permissions updated."
+                    )
+                return (
+                    f"You do not have access to {denied_fmt} under your current account permissions "
+                    "(Knowledge-Only mode, 0 Google Sheets)."
+                )
+            workbooks = []
 
     if not workbooks:
         if access_policy is not None and access_policy.is_knowledge_only:
@@ -385,6 +405,15 @@ def _build_local_sheet_answer(
         return (
             "No accessible Google Sheets are connected for your current account permissions."
         )
+
+    if sheet_service.is_dashboard_request(prompt or "") or sheet_service.is_chart_request(prompt or ""):
+        if all(bool(wb.get("_namesOnly")) for wb in workbooks):
+            wb_title = sanitize_cell_label(workbooks[0].get("workbookTitle", "Workbook"), 64) or "Workbook"
+            return (
+                f"Your account has **Names-Only (roster)** access on **{wb_title}**, so demographic, date, "
+                "and status columns are restricted and charts/dashboards aren't available. "
+                "Ask to check a specific name on the roster or count listed names instead."
+            )
 
     if sheet_service.is_dashboard_request(prompt or ""):
         all_safe_wbs, all_prepared, all_indexes = sheet_service._get_role_bundle(
@@ -509,16 +538,22 @@ def _build_local_sheet_answer(
                 sentence += "."
             response_parts.append(sentence)
     elif summary_lines:
+        redacted_note = (
+            " (Note: client/patient names are restricted under your Other Info Only access, "
+            "so individual name lookups cannot be confirmed.)"
+            if any(bool(wb.get("_namesRedacted")) for wb in workbooks)
+            else ""
+        )
         if wants_list:
             response_parts.append("**Workbook Summary:**")
             response_parts.extend(f"- {line}" for line in summary_lines[:5])
             response_parts.append(
-                "\nNo exact row match was found for those terms."
+                f"\nNo exact row match was found for those terms.{redacted_note}"
             )
         else:
             joined = "; ".join(summary_lines[:3])
             response_parts.append(
-                f"No exact row match was found for those terms across {joined}."
+                f"No exact row match was found for those terms across {joined}.{redacted_note}"
             )
     else:
         response_parts.append(

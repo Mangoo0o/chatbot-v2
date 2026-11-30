@@ -380,12 +380,30 @@ export default function App() {
   }, [authChecked, currentUser]);
 
   const composerTriggers = useMemo<ChatComposerTrigger[]>(() => {
+    const getAccessBadge = (wb: GoogleSheetWorkbookConfig): string => {
+      if (role === 'admin') {
+        return 'Full Access';
+      }
+      const names = wb.canViewNames !== false;
+      const other = wb.canViewOtherInfo !== false;
+      if (names && other) {
+        return 'Full Access';
+      }
+      if (other) {
+        return 'Other Info Only';
+      }
+      if (names) {
+        return 'Names Only';
+      }
+      return 'Restricted';
+    };
+
     const mentionItems: SearchableItem<{roleScope: string; rows: string}>[] =
       workbooks.map(wb => ({
         id: wb.mentionKey,
         label: wb.mentionKey,
         auxiliaryData: {
-          roleScope: `${wb.workbookTitle} · ${wb.tabsSummary}`,
+          roleScope: `${wb.workbookTitle} · ${getAccessBadge(wb)} · ${wb.tabsSummary}`,
           rows: `${wb.rowCount} rows`,
         },
       }));
@@ -409,14 +427,107 @@ export default function App() {
     };
 
     return [sheetConnectorTrigger, slashCommandTrigger];
-  }, [workbooks]);
+  }, [workbooks, role]);
 
   const activeThread =
     threads.find(thread => thread.id === activeThreadId) ?? null;
   const isZeroStateLanding =
     activeThread == null || activeThread.messages.length === 0;
 
-  const activeSuggestions = MODE_SUGGESTIONS[clinicalMode];
+  const activeSuggestions = useMemo(() => {
+    if (role === 'admin') {
+      return MODE_SUGGESTIONS[clinicalMode];
+    }
+    if (workbooks.length === 0) {
+      return [
+        {
+          id: 'kb-pricelist',
+          label: 'View the official DOH-TRCLU 2026 pricelist & discount tiers',
+          prompt: 'Show the DOH-TRCLU 2026 official pricelist and MAIFIP discount tiers.',
+          iconName: 'protocol' as const,
+        },
+        {
+          id: 'kb-terminology',
+          label: 'Explain Patients vs. Clients and the 14 TRC institutional databases',
+          prompt: 'Explain the official difference between Patients and Clients in TRC and how the 14 databases connect.',
+          iconName: 'triage' as const,
+        },
+        {
+          id: 'kb-discharge',
+          label: 'List the 7 official TRC discharge classifications and Citizen’s Charter',
+          prompt: 'List the 7 official discharge classifications in TRC.',
+          iconName: 'shield' as const,
+        },
+      ];
+    }
+    const firstMention = `@${workbooks[0].mentionKey}`;
+    const hasOtherInfo = workbooks.some(wb => wb.canViewOtherInfo !== false);
+    const hasNames = workbooks.some(wb => wb.canViewNames !== false);
+    if (!hasOtherInfo && hasNames) {
+      return [
+        {
+          id: 'roster-count',
+          label: `Count total unique names listed in ${firstMention} (Names-Only roster)`,
+          prompt: `How many unique names are listed in ${firstMention}?`,
+          iconName: 'sheet' as const,
+        },
+        {
+          id: 'roster-sample',
+          label: `List the first 10 names on the ${firstMention} roster`,
+          prompt: `List the first 10 names in ${firstMention}.`,
+          iconName: 'triage' as const,
+        },
+        {
+          id: 'my-access',
+          label: 'Check which Google Sheets and permissions are enabled for my account',
+          prompt: 'What sheets do I have access to?',
+          iconName: 'shield' as const,
+        },
+      ];
+    }
+    if (hasOtherInfo && !hasNames) {
+      return [
+        {
+          id: 'anon-dashboard',
+          label: `Generate an aggregate demographics & trends dashboard for ${firstMention}`,
+          prompt: `Make a dashboard for ${firstMention}`,
+          iconName: 'sheet' as const,
+        },
+        {
+          id: 'anon-summary',
+          label: 'Summarize active counts & breakdowns across my permitted sheets (Other Info Only)',
+          prompt: 'Summarize active counts and sex/status breakdowns across my permitted Google Sheets.',
+          iconName: 'triage' as const,
+        },
+        {
+          id: 'my-access',
+          label: 'Check which Google Sheets and permissions are enabled for my account',
+          prompt: 'What sheets do I have access to?',
+          iconName: 'shield' as const,
+        },
+      ];
+    }
+    return [
+      {
+        id: 'user-dashboard',
+        label: `Generate a live dashboard for ${firstMention}`,
+        prompt: `Make a dashboard for ${firstMention}`,
+        iconName: 'sheet' as const,
+      },
+      {
+        id: 'user-summary',
+        label: 'Summarize active counts, tabs, and breakdowns across my permitted sheets',
+        prompt: 'Summarize all my permitted Google Sheets, their tabs, and active counts.',
+        iconName: 'triage' as const,
+      },
+      {
+        id: 'my-access',
+        label: 'Check which Google Sheets and permissions are enabled for my account',
+        prompt: 'What sheets do I have access to?',
+        iconName: 'shield' as const,
+      },
+    ];
+  }, [role, workbooks, clinicalMode]);
   const totalLiveRows = workbooks.reduce(
     (sum, wb) => sum + (Number(wb.rowCount) || 0),
     0,

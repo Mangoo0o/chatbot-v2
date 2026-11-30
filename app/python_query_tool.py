@@ -213,6 +213,31 @@ def run_filtered_sheet_query(
     wb, prep = matched_pair
     schema = prep.schema
     rows = list(prep.active_rows)
+
+    if wb.get("_namesOnly"):
+        has_non_name_request = bool(
+            (isinstance(filters, dict) and filters)
+            or time_filter.strip()
+            or group_by.strip()
+            or numeric_column.strip()
+            or compare_period_a.strip()
+            or compare_period_b.strip()
+        )
+        uniq = len(_collect_scope_clients(rows, schema.primary_name, schema.headers))
+        return {
+            "workbook": sanitize_cell_label(wb.get("workbookTitle", "Workbook"), 64),
+            "mention_key": str(wb.get("mentionKey", "")),
+            "access_mode": "names_only",
+            "row_count": len(rows),
+            "unique_person_count": uniq,
+            "privacy_note": (
+                "Your account has Names-Only (roster) access on this sheet. Demographic, date, "
+                "status, and numeric columns are restricted and cannot be filtered or aggregated."
+                if has_non_name_request
+                else "Names-Only (roster) access: only client/patient names are permitted on this sheet."
+            ),
+        }
+
     applied_filters: dict[str, str] = {}
 
     if isinstance(filters, dict):
@@ -258,13 +283,20 @@ def run_filtered_sheet_query(
         rows, _tf_desc = _filter_rows_by_time(rows, schema.date_cols, tf)
 
     result = _summarize_rows(rows, prep, group_by=group_by, numeric_column=numeric_column)
-    return {
+    out_payload: dict[str, Any] = {
         "workbook": sanitize_cell_label(wb.get("workbookTitle", "Workbook"), 64),
         "mention_key": str(wb.get("mentionKey", "")),
         "applied_filters": applied_filters,
         "time_filter": time_filter.strip() if (tf and tf.is_active) else "All Time",
         **result,
     }
+    if wb.get("_namesRedacted"):
+        out_payload["access_mode"] = "other_info_only"
+        out_payload["privacy_note"] = (
+            "Client/patient names are restricted on this sheet (Other Info Only); "
+            "aggregate counts and non-name breakdowns only."
+        )
+    return out_payload
 
 
 def build_sheet_analytics_tool() -> types.Tool:
@@ -328,52 +360,66 @@ def generate_contextual_followups(
     is_chart: bool = False,
     access_policy: UserSheetAccessPolicy | None = None,
 ) -> list[str]:
-    """Deterministically generates 2-3 high-value 1-click follow-up prompts (0 LLM tokens)."""
+    """Deterministically generates 2-3 high-value 1-click follow-up prompts strictly tailored to permitted access."""
     prompt_low = (prompt or "").lower()
     suggestions: list[str] = []
+    safe_wbs = svc.get_workbooks_for_role(role=role, access_policy=access_policy)
+    has_any_sheets = bool(safe_wbs)
+    has_other_info_sheets = any(not wb.get("_namesOnly") for wb in safe_wbs)
 
-    if active_workbook_keys:
-        safe_wbs = svc.get_workbooks_for_role(role=role, access_policy=access_policy)
+    if active_workbook_keys and safe_wbs:
         target_key = active_workbook_keys[0].lower().lstrip("@")
         matched_wb = next(
             (wb for wb in safe_wbs if str(wb.get("mentionKey", "")).lower() == target_key),
             None,
         )
-        mention = f"@{matched_wb['mentionKey']}" if matched_wb else f"@{active_workbook_keys[0]}"
-        db_spec = (
-            match_institutional_database(
+        if matched_wb is not None:
+            mention = f"@{matched_wb['mentionKey']}"
+            is_names_only = bool(matched_wb.get("_namesOnly"))
+            is_names_redacted = bool(matched_wb.get("_namesRedacted"))
+            db_spec = match_institutional_database(
                 workbook_title=str(matched_wb.get("workbookTitle", "")),
                 mention_key=str(matched_wb.get("mentionKey", "")),
                 headers=matched_wb.get("headers") or (),
                 tab_names=matched_wb.get("tabNames") or (),
             )
-            if matched_wb
-            else None
-        )
-        db_num = db_spec.db_number if db_spec else 0
+            db_num = db_spec.db_number if db_spec else 0
 
-        if not is_dashboard:
-            suggestions.append(f"Make a dashboard for {mention}")
-        if db_num == 6:  # Form 4 Residential
-            if "sex" not in prompt_low and "male" not in prompt_low:
-                suggestions.append(f"Break down {mention} patients by sex and phase")
-            suggestions.append(f"Compare {mention} monthly trends vs. prior year")
-            if "occupancy" not in prompt_low:
-                suggestions.append(f"Check residential occupancy rate and dorm distribution in {mention}")
-        elif db_num == 13:  # Pharmacy
-            suggestions.append(f"Check expiring or low-stock medicines in {mention}")
-            suggestions.append(f"Show top dispensed categories in {mention}")
-        elif db_num == 2:  # SubCART
-            suggestions.append(f"Show CSM SQD ratings and satisfaction breakdown in {mention}")
-            suggestions.append(f"Summarize logged client concerns in {mention}")
-        elif db_num == 10:  # Social Class
-            suggestions.append(f"Show MAIFIP coverage and discount tier breakdown in {mention}")
-        else:
-            if not is_chart:
-                suggestions.append(f"Bar chart of {mention} by sex")
-            suggestions.append(f"Show monthly trend and demographics for {mention}")
-            suggestions.append(f"Check data anomalies or duplicates in {mention}")
-    else:
+            if is_names_only:
+                suggestions.extend(
+                    [
+                        f"How many unique names are listed in {mention}?",
+                        f"List the first 10 names in {mention}",
+                        "What sheets do I have access to?",
+                    ]
+                )
+            else:
+                if not is_dashboard:
+                    suggestions.append(f"Make a dashboard for {mention}")
+                if db_num == 6:  # Form 4 Residential
+                    if "sex" not in prompt_low and "male" not in prompt_low:
+                        suggestions.append(f"Break down {mention} patients by sex and phase")
+                    suggestions.append(f"Compare {mention} monthly trends vs. prior year")
+                    if "occupancy" not in prompt_low:
+                        suggestions.append(f"Check residential occupancy rate and dorm distribution in {mention}")
+                elif db_num == 13:  # Pharmacy
+                    suggestions.append(f"Check expiring or low-stock medicines in {mention}")
+                    suggestions.append(f"Show top dispensed categories in {mention}")
+                elif db_num == 2:  # SubCART
+                    suggestions.append(f"Show CSM SQD ratings and satisfaction breakdown in {mention}")
+                    suggestions.append(f"Summarize logged client concerns in {mention}")
+                elif db_num == 10:  # Social Class
+                    suggestions.append(f"Show MAIFIP coverage and discount tier breakdown in {mention}")
+                else:
+                    if not is_chart:
+                        suggestions.append(f"Bar chart of {mention} by sex")
+                    suggestions.append(f"Show monthly trend and demographics for {mention}")
+                    if not is_names_redacted:
+                        suggestions.append(f"Check data anomalies or duplicates in {mention}")
+                    else:
+                        suggestions.append(f"Show aggregate status breakdown for {mention}")
+
+    if not suggestions:
         if any(kw in prompt_low for kw in ("fee", "price", "cost", "magkano", "bayad")):
             suggestions.extend(
                 [
@@ -388,10 +434,27 @@ def generate_contextual_followups(
                     "Explain how the 14 TRC institutional databases connect",
                 ]
             )
+        elif not has_any_sheets:
+            suggestions.extend(
+                [
+                    "Show DOH-TRCLU 2026 official pricelist",
+                    "Explain the difference between Patients and Clients in TRC",
+                    "List the 7 official discharge classifications in TRC",
+                ]
+            )
+        elif not has_other_info_sheets:
+            first_mention = f"@{safe_wbs[0]['mentionKey']}"
+            suggestions.extend(
+                [
+                    f"How many unique names are listed in {first_mention}?",
+                    "What sheets do I have access to?",
+                    "Show DOH-TRCLU 2026 official pricelist",
+                ]
+            )
         else:
             suggestions.extend(
                 [
-                    "Summarize all connected Google Sheets and active counts",
+                    "Summarize all permitted Google Sheets and active counts",
                     "Make a demographics dashboard",
                     "Show DOH-TRCLU 2026 official pricelist",
                 ]
@@ -439,6 +502,8 @@ def build_daily_clinical_pulse(
     now = datetime.now(timezone.utc)
 
     for wb, prep in zip(safe_wbs, prepared_wbs):
+        if wb.get("_namesOnly"):
+            continue
         mention_key = str(wb.get("mentionKey", ""))
         wb_title = sanitize_cell_label(wb.get("workbookTitle", mention_key), 60)
         rows = prep.active_rows

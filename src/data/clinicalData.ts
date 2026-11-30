@@ -80,6 +80,8 @@ export interface GoogleSheetWorkbookConfig extends Record<string, unknown> {
   connectionState: 'Connected' | 'Sync Error';
   accessScope?: UserRole;
   lastSyncedAt: string;
+  canViewNames?: boolean;
+  canViewOtherInfo?: boolean;
 }
 
 export interface VerifiedKnowledgeEntry extends Record<string, unknown> {

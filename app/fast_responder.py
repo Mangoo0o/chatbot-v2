@@ -16,7 +16,7 @@ import json
 from app.dashboard_builder import build_deterministic_dashboard_response
 from app.knowledge_service import knowledge_service
 from app.query_router import normalize_bilingual_query
-from app.slash_commands import parse_slash_command
+from app.slash_commands import SLASH_COMMAND_SPECS, parse_slash_command
 from app.spell_normalizer import fuzzy_token_matches_any, normalize_domain_spelling
 from app.semantic_rag import char_trigram_similarity
 from app.sheet_analytics import (
@@ -45,6 +45,11 @@ _PURE_GREETING_RE = re.compile(
 )
 _PURE_THANKS_RE = re.compile(
     r"^\s*(?:thanks|thank\s+you|salamat|maraming\s+salamat|ty)[!., ]*$",
+    re.IGNORECASE,
+)
+_ACCESS_INQUIRY_RE = re.compile(
+    r"^\s*(?:what|which)\s+(?:google\s+)?(?:sheets?|workbooks?|databases?)\s+(?:can\s+i|do\s+i\s+have)\s+(?:access|see|view|use)"
+    r"|^\s*(?:what\s+(?:are|is)\s+my|show\s+my|check\s+my)\s+(?:sheet\s+)?(?:access|permissions?|access\s+level)\b",
     re.IGNORECASE,
 )
 
@@ -554,6 +559,21 @@ def _try_deterministic_dashboard_answer(
     if is_pure_knowledge or not scoped_wbs or not scoped_prepared:
         return None
 
+    if all(bool(wb.get("_namesOnly")) for wb in scoped_wbs):
+        wb = scoped_wbs[0]
+        prep = scoped_prepared[0]
+        wb_title = sanitize_prompt_label(wb.get("workbookTitle", "Workbook"), 64)
+        uniq = len(_collect_scope_clients(prep.active_rows, prep.schema.primary_name, prep.schema.headers))
+        return DirectFastAnswer(
+            text=(
+                f"Your account has **Names-Only (roster)** access on **{wb_title}**, so demographic, date, "
+                f"and status columns are restricted and a dashboard cannot be generated. "
+                f"I can still check if a specific name is on the roster or summarize the {uniq:,} unique name(s) listed."
+            ),
+            source="access_adapted_names_only",
+            active_workbook_keys=(str(wb.get("mentionKey", "")).lower(),) if wb.get("mentionKey") else (),
+        )
+
     allow_history = bool(
         is_followup and (not switched_workbook or svc.has_same_period_cue(prompt))
     )
@@ -627,6 +647,20 @@ def _try_deterministic_single_chart_answer(
     )
     if is_pure_knowledge or len(scoped_wbs) != 1 or len(scoped_prepared) != 1:
         return None
+    if scoped_wbs[0].get("_namesOnly"):
+        wb = scoped_wbs[0]
+        prep = scoped_prepared[0]
+        wb_title = sanitize_prompt_label(wb.get("workbookTitle", "Workbook"), 64)
+        uniq = len(_collect_scope_clients(prep.active_rows, prep.schema.primary_name, prep.schema.headers))
+        return DirectFastAnswer(
+            text=(
+                f"Your account has **Names-Only (roster)** access on **{wb_title}**, so demographic and trend "
+                f"columns are restricted and charts aren't available. I can still check specific names on the roster "
+                f"({uniq:,} unique name(s) listed)."
+            ),
+            source="access_adapted_names_only",
+            active_workbook_keys=(str(wb.get("mentionKey", "")).lower(),) if wb.get("mentionKey") else (),
+        )
     wb_key = str(scoped_wbs[0].get("mentionKey", "")).lower()
     if wb_key and _has_blocking_pinned_rule(role, frozenset({wb_key}), is_count_query=True):
         return None
@@ -696,6 +730,118 @@ def _try_deterministic_single_chart_answer(
     )
 
 
+def _build_knowledge_only_notice(access_policy: UserSheetAccessPolicy) -> str:
+    if access_policy.is_guest:
+        return (
+            "You are currently browsing in **Guest Knowledge-Only mode** (0 Google Sheets permitted). "
+            "Sign in with an approved account for Google Sheet access — meanwhile, ask me about DOH-TRCLU "
+            "programs, policies, 2026 fees, or the Citizen's Charter."
+        )
+    if (access_policy.approval_status or "").strip().lower() != "approved":
+        return (
+            "Your account is currently **pending Admin approval** (**Knowledge-Only mode**, 0 Google Sheets). "
+            "Once an Admin approves your account and assigns sheet permissions, live sheet analytics will unlock — "
+            "meanwhile, ask me about DOH-TRCLU programs, policies, 2026 fees, or terminologies."
+        )
+    return (
+        "Your account currently has **0 Google Sheets assigned** (**Knowledge-Only mode**). "
+        "Ask an Admin to enable per-sheet permissions if you need live sheet data — meanwhile, I can answer "
+        "DOH-TRCLU policy, fee, and program questions."
+    )
+
+
+def _build_adaptive_greeting(
+    svc: SheetService,
+    role: str,
+    access_policy: UserSheetAccessPolicy | None,
+) -> str:
+    if access_policy is None or access_policy.is_admin:
+        return (
+            "Hello! I'm HAMAKA, the DOH-TRCLU AI assistant — ask me about "
+            "TRC programs, policies, fees, or connected census sheets."
+        )
+    if access_policy.is_knowledge_only:
+        state_lbl = (
+            "browsing in **Guest Knowledge-Only mode**"
+            if access_policy.is_guest
+            else "**pending Admin approval** (**Knowledge-Only mode**)"
+        )
+        return (
+            f"Hello! I'm HAMAKA, the DOH-TRCLU AI assistant. You are currently {state_lbl} "
+            "(0 Google Sheets) — ask me about TRC programs, policies, 2026 fees, or the Citizen's Charter."
+        )
+    safe_wbs, _, _ = svc._get_role_bundle(role=role, access_policy=access_policy)
+    if not safe_wbs:
+        return (
+            "Hello! I'm HAMAKA, the DOH-TRCLU AI assistant. You currently have **Knowledge-Only access** "
+            "(0 Google Sheets assigned) — ask me about TRC programs, policies, or fees, or ask an Admin for sheet access."
+        )
+    full_cnt = sum(1 for wb in safe_wbs if not wb.get("_namesRedacted") and not wb.get("_namesOnly"))
+    info_cnt = sum(1 for wb in safe_wbs if wb.get("_namesRedacted"))
+    names_cnt = sum(1 for wb in safe_wbs if wb.get("_namesOnly"))
+    mode_parts = []
+    if full_cnt:
+        mode_parts.append(f"{full_cnt} Full Access")
+    if info_cnt:
+        mode_parts.append(f"{info_cnt} Other Info Only")
+    if names_cnt:
+        mode_parts.append(f"{names_cnt} Names Only")
+    mode_str = f" ({', '.join(mode_parts)})" if mode_parts else ""
+    return (
+        f"Hello! I'm HAMAKA, the DOH-TRCLU AI assistant. You currently have access to "
+        f"**{len(safe_wbs)} Google Sheet(s)**{mode_str} — ask me about your permitted sheets or DOH-TRCLU policies."
+    )
+
+
+def _build_access_summary_answer(
+    svc: SheetService,
+    role: str,
+    access_policy: UserSheetAccessPolicy | None,
+) -> str:
+    if access_policy is not None and access_policy.is_knowledge_only:
+        return _build_knowledge_only_notice(access_policy)
+    safe_wbs, _, _ = svc._get_role_bundle(role=role, access_policy=access_policy)
+    if not safe_wbs:
+        if access_policy is not None and not access_policy.is_admin:
+            return _build_knowledge_only_notice(access_policy)
+        return "No Google Sheets are currently connected."
+    role_prefix = (
+        "As an **Admin**, you have **Full Access (Client Names + Other Info)** to all "
+        f"**{len(safe_wbs)}** connected Google Sheet(s):"
+        if (access_policy is None and (role or "").lower() == "admin")
+        or (access_policy is not None and access_policy.is_admin)
+        else f"You currently have access to **{len(safe_wbs)}** Google Sheet(s):"
+    )
+    items = [
+        f"- **@{sanitize_prompt_label(wb.get('mentionKey', 'Sheet'), 48)}** "
+        f"({sanitize_prompt_label(wb.get('workbookTitle', 'Workbook'), 56)}) — "
+        f"{svc.describe_workbook_access_mode(wb)}"
+        for wb in safe_wbs
+    ]
+    return "\n".join([role_prefix, *items])
+
+
+def _build_unpermitted_target_answer(
+    denied_targets: Sequence[str],
+    safe_wbs: Sequence[dict[str, Any]],
+    access_policy: UserSheetAccessPolicy,
+) -> str:
+    denied_fmt = ", ".join(f"**@{t}**" for t in denied_targets[:5])
+    if access_policy.is_knowledge_only or not safe_wbs:
+        return (
+            f"You do not have access to {denied_fmt} under your current account permissions. "
+            + _build_knowledge_only_notice(access_policy)
+        )
+    allowed_fmt = ", ".join(
+        f"`@{sanitize_prompt_label(wb.get('mentionKey', 'Sheet'), 48)}`"
+        for wb in safe_wbs[:8]
+    )
+    return (
+        f"You do not have access to {denied_fmt} under your current account permissions. "
+        f"You currently have access to: {allowed_fmt}. Ask an Admin if you need permissions updated."
+    )
+
+
 def try_direct_fast_answer(
     *,
     svc: SheetService,
@@ -713,9 +859,30 @@ def try_direct_fast_answer(
     if not cleaned or verify_mode or implicit_feedback_flagged:
         return None
 
+    # Pre-check explicit unpermitted @mentions / context_tabs (fail-closed, zero loopholes)
+    if access_policy is not None and not access_policy.is_admin:
+        permitted_wbs, _, _ = svc._get_role_bundle(role=role, access_policy=access_policy)
+        denied_targets = svc.find_unpermitted_requested_targets(
+            cleaned, context_tabs, permitted_wbs
+        )
+        if denied_targets:
+            return DirectFastAnswer(
+                text=_build_unpermitted_target_answer(
+                    denied_targets, permitted_wbs, access_policy
+                ),
+                source="access_denied_sheet",
+            )
+    else:
+        permitted_wbs = None
+
     parsed_slash = parse_slash_command(cleaned)
     if parsed_slash is not None:
         if parsed_slash.direct_pulse:
+            if access_policy is not None and not access_policy.is_admin and not permitted_wbs:
+                return DirectFastAnswer(
+                    text=_build_knowledge_only_notice(access_policy),
+                    source="access_adapted_knowledge_only",
+                )
             from app.python_query_tool import build_daily_clinical_pulse
 
             alerts = build_daily_clinical_pulse(
@@ -733,6 +900,18 @@ def try_direct_fast_answer(
                 text="### Daily Clinical Pulse (Live · 0 API Tokens)\n\n" + "\n".join(bullet_lines),
                 source="python_pulse",
             )
+        slash_spec = SLASH_COMMAND_SPECS.get(parsed_slash.command)
+        slash_category = slash_spec.category if slash_spec is not None else ""
+        if (
+            access_policy is not None
+            and not access_policy.is_admin
+            and not permitted_wbs
+            and slash_category != "DOH-TRCLU Policy & Reference"
+        ):
+            return DirectFastAnswer(
+                text=_build_knowledge_only_notice(access_policy),
+                source="access_adapted_knowledge_only",
+            )
         if parsed_slash.force_reasoning:
             return None
         cleaned = parsed_slash.expanded_prompt
@@ -740,6 +919,11 @@ def try_direct_fast_answer(
     # 0. Standard multi-chart dashboard synthesis (supports Turn 1 + multi-turn filter follow-ups; custom ML dashboards fall through to Gemini)
     spelled = normalize_domain_spelling(cleaned)
     if svc.is_dashboard_request(spelled):
+        if access_policy is not None and not access_policy.is_admin and not permitted_wbs:
+            return DirectFastAnswer(
+                text=_build_knowledge_only_notice(access_policy),
+                source="access_adapted_knowledge_only",
+            )
         return _try_deterministic_dashboard_answer(
             svc=svc,
             role=role,
@@ -753,6 +937,11 @@ def try_direct_fast_answer(
     # 0b. Deterministic single-chart fast path (0 tokens, <10ms) for standard sex/age/trend/status/demographics charts
     bilingual_clean = normalize_bilingual_query(cleaned)
     if svc.is_chart_request(bilingual_clean) and not svc.is_dashboard_request(bilingual_clean):
+        if access_policy is not None and not access_policy.is_admin and not permitted_wbs:
+            return DirectFastAnswer(
+                text=_build_knowledge_only_notice(access_policy),
+                source="access_adapted_knowledge_only",
+            )
         single_chart_hit = _try_deterministic_single_chart_answer(
             svc=svc,
             role=role,
@@ -766,16 +955,20 @@ def try_direct_fast_answer(
             return single_chart_hit
         return None
 
+    # 0c. Direct permission self-awareness query ("What sheets can I access?")
+    if _ACCESS_INQUIRY_RE.search(cleaned):
+        return DirectFastAnswer(
+            text=_build_access_summary_answer(svc, role, access_policy),
+            source="access_profile_fast_path",
+        )
+
     if recent_history or svc.wants_expanded_format(bilingual_clean):
         return None
 
-    # 1. Pure casual greetings & acknowledgments
+    # 1. Pure casual greetings & acknowledgments (adapted to user's actual sheet access)
     if _PURE_GREETING_RE.match(cleaned):
         return DirectFastAnswer(
-            text=(
-                "Hello! I'm HAMAKA, the DOH-TRCLU AI assistant — ask me about "
-                "TRC programs, policies, fees, or connected census sheets."
-            ),
+            text=_build_adaptive_greeting(svc, role, access_policy),
             source="greeting_fast_path",
         )
     if _PURE_THANKS_RE.match(cleaned):
@@ -784,13 +977,16 @@ def try_direct_fast_answer(
             source="greeting_fast_path",
         )
 
-    # 2. Exact Admin-Verified Q&A match (respects RBAC, pinned rules, and explicit context_tabs/@mention scope)
+    # 2. Exact Admin-Verified Q&A match (respects RBAC, pinned rules, and excludes Names-Only sheets)
+    safe_wbs_for_vk = (
+        permitted_wbs
+        if permitted_wbs is not None
+        else svc._get_role_bundle(role=role, access_policy=access_policy)[0]
+    )
     permitted_keys = frozenset(
-        m_key.lower()
-        for m_key, _title in svc.get_workbook_metadata_for_role(
-            role=role, access_policy=access_policy
-        )
-        if m_key
+        str(wb.get("mentionKey", "")).strip().lower()
+        for wb in safe_wbs_for_vk
+        if wb.get("mentionKey") and not wb.get("_namesOnly")
     )
     explicit_keys = frozenset(
         t.strip().lstrip("@").lower()

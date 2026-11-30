@@ -886,6 +886,8 @@ class MLFeedbackService:
         query: str,
         role: str,
         active_workbook_keys: set[str] | frozenset[str] | None = None,
+        *,
+        allow_exemplars: bool = True,
     ) -> list[str]:
         """Builds RBAC-filtered pitfall guardrails and Admin-liked exemplars for the dynamic suffix."""
         clean_q = sanitize_cell_label(query, _MAX_QUERY_CHARS)
@@ -905,6 +907,8 @@ class MLFeedbackService:
         pitfalls, exemplar = self._collect_matching_feedback_signals(
             clean_q, norm_role, allowed_roles, wb_keys, entries
         )
+        if not allow_exemplars:
+            exemplar = None
         if not pitfalls and exemplar is None:
             return []
 
