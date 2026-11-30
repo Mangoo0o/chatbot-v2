@@ -1367,3 +1367,129 @@ def test_security_audit_log_account_suspension_and_approved_only_ref_docs(monkey
         assert login_ok.status_code == 200
 
 
+def test_advanced_query_recognition_eight_upgrades() -> None:
+    """Verifies all 8 NLU upgrades: short TRC codes, negation, numeric predicates, rolling/open dates, fuzzy values, OR/vs, paraphrases, and multi-part + safe Did-You-Mean."""
+    from datetime import date
+    from app.query_router import SheetQueryIntent, TRC_SHORT_DOMAIN_CODES
+    from app.sheet_analytics import (
+        WorkbookSchema,
+        _build_query_value_filter_lines,
+        _parse_single_time_filter,
+    )
+
+    # 1. Short TRC domain code allowlist (ER, OPD, MOA, OJT)
+    for code in ("er", "opd", "moa", "ojt", "dde", "phu", "ccf", "dfw", "acp", "f4"):
+        assert code in TRC_SHORT_DOMAIN_CODES
+
+    rows = [
+        {"Name": "Dela Cruz, Juan", "Sex": "Male", "Age": "16", "Province": "La Union", "Program": "ER", "Dorm Stay": "7M 5D", "MAIFIP": "Yes", "Medicine": "Paracetamol 500mg", "Stock": "10"},
+        {"Name": "Santos, Maria", "Sex": "Female", "Age": "22", "Province": "La Union", "Program": "OPD", "Dorm Stay": "2M 10D", "MAIFIP": "", "Medicine": "Paracetamol 500mg", "Stock": "50"},
+        {"Name": "Reyes, Pedro", "Sex": "Male", "Age": "35", "Province": "Pangasinan", "Program": "ER", "Dorm Stay": "8M 0D", "MAIFIP": "Yes", "Medicine": "Amoxicillin 500mg", "Stock": "15"},
+        {"Name": "Garcia, Jose", "Sex": "Male", "Age": "41", "Province": "Pangasinan", "Program": "MOA", "Dorm Stay": "1M 2D", "MAIFIP": "", "Medicine": "Metformin 500mg", "Stock": "120"},
+        {"Name": "Mendoza, Ana", "Sex": "Female", "Age": "64", "Province": "Ilocos Sur", "Program": "OPD", "Dorm Stay": "3M 15D", "MAIFIP": "Yes", "Medicine": "Losartan 50mg", "Stock": "8"},
+        {"Name": "Bautista, Luis", "Sex": "Male", "Age": "29", "Province": "La Union", "Program": "OPD", "Dorm Stay": "4M 0D", "MAIFIP": "Yes", "Medicine": "Paracetamol 500mg", "Stock": "90"},
+    ]
+    schema = WorkbookSchema.from_headers(list(rows[0].keys()))
+    redacted_headers = [h for h in rows[0].keys() if h != "Name"]
+    redacted_rows = [{k: v for k, v in r.items() if k != "Name"} for r in rows]
+    redacted_schema = WorkbookSchema.from_headers(redacted_headers)
+
+    er_lines = "\n".join(_build_query_value_filter_lines(rows, schema, "Show ER cases"))
+    assert "Program == 'ER'" in er_lines
+    assert "2 matching rows" in er_lines
+
+    # 2. Negation & exclusion ("not from La Union", "without MAIFIP")
+    neg_lines = "\n".join(_build_query_value_filter_lines(rows, schema, "Patients not from La Union"))
+    assert "!= 'La Union' (EXCLUDED)" in neg_lines
+    assert "3 matching rows" in neg_lines
+
+    wo_lines = "\n".join(_build_query_value_filter_lines(rows, schema, "Clients without MAIFIP"))
+    assert "MAIFIP is BLANK / NO (WITHOUT)" in wo_lines
+    assert "2 matching rows" in wo_lines
+
+    # 3. Numeric & clinical age-group predicates + RA 10173 <5 suppression on Other Info Only
+    minor_lines = "\n".join(_build_query_value_filter_lines(rows, schema, "How many minors?"))
+    assert "< 18 (Minors)" in minor_lines and "1 matching rows" in minor_lines
+
+    minor_k_lines = "\n".join(
+        _build_query_value_filter_lines(redacted_rows, redacted_schema, "How many minors?", enforce_k=True)
+    )
+    assert "< 5 (suppressed)" in minor_k_lines
+    assert "1 matching rows" not in minor_k_lines
+
+    stay_lines = "\n".join(_build_query_value_filter_lines(rows, schema, "Patients staying over 6 months"))
+    assert "> 6 months (~180d)" in stay_lines and "2 matching rows" in stay_lines
+
+    stock_lines = "\n".join(_build_query_value_filter_lines(rows, schema, "Medicines with stock below 20"))
+    assert "< 20" in stock_lines and "3 matching rows" in stock_lines
+
+    # 4. Rolling & open-ended date ranges
+    ref = date(2026, 3, 20)
+    tf_past7 = _parse_single_time_filter("admissions in the last 7 days", today=ref)
+    assert tf_past7.date_start == date(2026, 3, 13) and tf_past7.date_end == ref
+
+    tf_next30 = _parse_single_time_filter("expiring within 30 days", today=ref)
+    assert tf_next30.date_start == ref and tf_next30.date_end == date(2026, 4, 19)
+
+    tf_rng = _parse_single_time_filter("from Jan 15 to Feb 10, 2026", today=ref)
+    assert tf_rng.date_start == date(2026, 1, 15) and tf_rng.date_end == date(2026, 2, 10)
+
+    tf_since = _parse_single_time_filter("admissions since January 2026", today=ref)
+    assert tf_since.date_start == date(2026, 1, 1) and tf_since.date_end is None
+
+    tf_before = _parse_single_time_filter("admissions before March 2026", today=ref)
+    assert tf_before.date_start is None and tf_before.date_end == date(2026, 2, 28)
+
+    # 5. Typo-tolerant & phonetic cell value matching (and zero name leakage on redacted sheet)
+    typo_prov = "\n".join(_build_query_value_filter_lines(rows, schema, "Patients from Pangsinan"))
+    assert "≈ 'Pangasinan'" in typo_prov and "2 matching rows" in typo_prov
+
+    typo_med = "\n".join(_build_query_value_filter_lines(rows, schema, "Check Paracetmol inventory"))
+    assert "≈ 'Paracetamol 500mg'" in typo_med and "3 matching rows" in typo_med
+
+    phonetic_name = "\n".join(_build_query_value_filter_lines(rows, schema, "Find patient Mendosa"))
+    assert "Mendoza, Ana" in phonetic_name
+
+    redacted_probe = "\n".join(
+        _build_query_value_filter_lines(redacted_rows, redacted_schema, "Find patient Mendosa", enforce_k=True)
+    )
+    assert "Mendoza" not in redacted_probe
+
+    # 6. Same-column OR union & side-by-side A vs B comparison
+    vs_lines = "\n".join(
+        _build_query_value_filter_lines(rows, schema, "Compare La Union vs Pangasinan patients")
+    )
+    assert "[Same-Column Comparison & OR Union — Province]:" in vs_lines
+    assert "Head-to-Head Delta:" in vs_lines
+    assert "Combined OR Union" in vs_lines and "5 rows" in vs_lines
+
+    # 7. Conversational / paraphrased intent detection
+    assert SheetQueryIntent.from_query("Are our dorms almost full?").needs_forecast is True
+    assert SheetQueryIntent.from_query("Any medicines about to go bad?").needs_forecast is True
+    assert SheetQueryIntent.from_query("Anyone nearing 6 months in the dorm?").needs_forecast is True
+    assert SheetQueryIntent.from_query("Who hasn't been seen lately?").needs_risk is True
+    assert SheetQueryIntent.from_query("Did everyone get social class assigned?").needs_cross_wb is True
+
+    # 8. Multi-part sheet+policy detection + safe non-name "Did You Mean?" recovery
+    svc = SheetService()
+    svc.set_cached_workbooks([_sample_k_safe_residential_workbook()])
+    full_pol = UserSheetAccessPolicy(
+        role="user", approval_status="approved", grants=(("sheet-form4-k", True, True),)
+    )
+    combo_prompt = svc.build_system_instruction(
+        role="user",
+        query="How many patients in @Form_4_Residential and how much is the DDE fee?",
+        access_policy=full_pol,
+    )
+    assert "Form 4 v2 - Residential" in combo_prompt
+    assert "OFFICIAL DOH-TRCLU REFERENCE KNOWLEDGE" in combo_prompt
+
+    dym_lines = "\n".join(
+        _build_query_value_filter_lines(rows, schema, "Patients from Pangasn")
+    )
+    assert "[Near-Miss Value Suggestions (Did You Mean?)]:" in dym_lines
+    assert "Pangasinan" in dym_lines
+    assert "Mendoza" not in dym_lines
+
+
+

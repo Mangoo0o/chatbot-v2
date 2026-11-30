@@ -75,7 +75,9 @@ _FAST_PATH_DISQUALIFY_RE = re.compile(
     r"risk|dropout|anomal|outlier|correlat|reconcil|summarize|summary|overview|"
     r"recommend|diagnos|treatment|symptom|dosage|medication|withdrawal|side\s+effects?|"
     r"percentage|percent|ratio|rate|average|avg|median|mean|sum|duration|stay|"
-    r"except|excluding|without|between|after|before|since|until|during|"
+    r"not|hindi|maliban|walang|except|excluding|without|between|after|before|since|until|during|"
+    r"minors?|underage|youth|seniors?|elderly|older|younger|over|under|below|above|"
+    r"stock|stocks|expiring|fee|fees|cost|price|pricelist|magkano|requirements?|policy|steps|"
     r"phase|province|municipality|city|barangay|address|dorm|dormitory|tab|age|status|service|services|"
     r"referral|enlist|enlisted|tranche|disposition|category|type|class|reason|remarks?|notes?|"
     r"who|which|what\s+is(?!\s+the\s+total\b)|list|show|find|lookup|search|chart|graph|plot|table|report|breakdown|"
@@ -482,9 +484,9 @@ def _try_exact_single_workbook_count(
     if not cleaned_no_mentions or _FAST_PATH_DISQUALIFY_RE.search(cleaned_no_mentions):
         return None
     time_filter = extract_query_time_filter(cleaned_no_mentions)
-    # Strip recognized explicit and relative time phrases from the tail so _SIMPLE_COUNT_QUERY_RE cleanly matches
+    # Strip recognized explicit, rolling, and relative time phrases from the tail so _SIMPLE_COUNT_QUERY_RE cleanly matches
     cleaned_for_count = re.sub(
-        r"\b(?:in|for|during|of|as\s+of)?\s*(?:q[1-4]\s+20\d{2}|(?:january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)\s+20\d{2}|20\d{2}|today|yesterday|this\s+week|last\s+week|previous\s+week|this\s+month|last\s+month|previous\s+month|this\s+quarter|last\s+quarter|ytd|year[\s-]+to[\s-]+date|this\s+year|last\s+year)\b",
+        r"\b(?:in|for|during|of|as\s+of)?\s*(?:(?:last|past|previous|next|within)\s+\d{1,3}\s+(?:days?|weeks?|months?)|q[1-4]\s+20\d{2}|(?:january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)\s+20\d{2}|20\d{2}|today|yesterday|this\s+week|last\s+week|previous\s+week|this\s+month|last\s+month|previous\s+month|this\s+quarter|last\s+quarter|ytd|year[\s-]+to[\s-]+date|this\s+year|last\s+year)\b",
         "",
         cleaned_no_mentions,
         flags=re.IGNORECASE,

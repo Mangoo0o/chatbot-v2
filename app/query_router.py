@@ -20,6 +20,15 @@ _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 _ALNUM_CODE_RE = re.compile(r"^(?:[a-z]\d|\d[a-z]|er|cm|cc|id|no)$", re.IGNORECASE)
 _INDEX_MAX_POSTINGS = 2000
 
+# Official 2-3 char DOH-TRCLU clinical/database codes never dropped by len>=4 filters
+TRC_SHORT_DOMAIN_CODES: frozenset[str] = frozenset(
+    {
+        "er", "opd", "acp", "ccf", "dfw", "phu", "dde", "moa", "ojt", "fpe",
+        "ctc", "sud", "csm", "sqd", "cc1", "cc2", "cc3", "rfm", "kmg", "mss",
+        "f1", "f2", "f3", "f4", "f5", "f6", "vip", "mdx", "rx", "ytd",
+    }
+)
+
 # Grammar stopwords excluded from column-matching query_terms (keeps real schema words like status/service/duty/province)
 _COLUMN_QUERY_STOPWORDS: frozenset[str] = frozenset(
     {
@@ -56,18 +65,23 @@ _FULL_SUMMARY_RE = re.compile(
 _FORECAST_INTENT_RE = re.compile(
     r"\b(?:forecast|forecasts|predict|prediction|projected|projection|trend|trends|"
     r"graduat(?:ion|ions|ing|e|es)|extendees?|bed(?:\s+openings?)?|stock[\s-]*out|stockouts?|"
-    r"expir(?:ing|ed|ation)|waste|fefo|burn\s+rate|reorder|rop|next\s+(?:month|quarter|year))\b",
+    r"expir(?:ing|ed|ation)|waste|fefo|burn\s+rate|reorder|rop|next\s+(?:month|quarter|year|\d+\s+days?)|"
+    r"about\s+to\s+(?:go\s+bad|expire)|going\s+bad|almost\s+(?:expired|out|empty|done)|"
+    r"running\s+(?:out|low)|nearing\s+6\s+months?|turning\s+6\s+months?|ready\s+to\s+graduate)\b",
     re.IGNORECASE,
 )
 _RISK_INTENT_RE = re.compile(
     r"\b(?:risk|at[\s-]risk|dropout|drop[\s-]out|disengag(?:ed|ement)|retention|"
-    r"survival|kaplan|inactive|abscond|early[\s-]warning|watchlist)\b",
+    r"survival|kaplan|inactive|abscond|early[\s-]warning|watchlist|"
+    r"hasn'?t\s+been\s+seen|haven'?t\s+been\s+seen|stopped\s+coming|not\s+showing\s+up|"
+    r"missing\s+follow[\s-]*ups?|lost\s+to\s+follow[\s-]*up)\b",
     re.IGNORECASE,
 )
 _ANOMALY_INTENT_RE = re.compile(
     r"\b(?:anomal(?:y|ies)|outlier|outliers|discrepanc(?:y|ies)|audit|kmg|"
     r"chronolog(?:y|ical)|duplicate|duplicates|spelling\s+variant|shift\s+(?:gap|encoding)|"
-    r"concern|concerns|sentiment|complaint|complaints|data\s+quality)\b",
+    r"concern|concerns|sentiment|complaint|complaints|data\s+quality|"
+    r"didn'?t\s+get\s+encoded|not\s+encoded|unreconciled)\b",
     re.IGNORECASE,
 )
 _CORRELATION_INTENT_RE = re.compile(
@@ -76,9 +90,10 @@ _CORRELATION_INTENT_RE = re.compile(
     re.IGNORECASE,
 )
 _CROSS_WB_INTENT_RE = re.compile(
-    r"\b(?:reconcil(?:e|iation)|continuum|funnel|across\s+(?:all|connected|databases|sheets|workbooks)|"
+    r"\b(?:reconcil(?:e|iation)|unreconciled|continuum|funnel|across\s+(?:all|connected|databases|sheets|workbooks)|"
     r"all\s+(?:sheets|workbooks|databases)|every\s+sheet|compare\s+sheets|connected\s+(?:sheets|databases)|"
-    r"missing\s+from|pipeline|cross[\s-]*sheet|cross[\s-]*workbook|interconnect)\b",
+    r"missing\s+from|pipeline|cross[\s-]*sheet|cross[\s-]*workbook|interconnect|"
+    r"everyone\s+got\s+(?:their\s+)?social\s+class)\b",
     re.IGNORECASE,
 )
 _TERMINOLOGY_INTENT_RE = re.compile(
@@ -89,7 +104,8 @@ _TERMINOLOGY_INTENT_RE = re.compile(
     re.IGNORECASE,
 )
 _DB_SPECIFIC_INTENT_RE = re.compile(
-    r"\b(?:occupancy|bed\s+capacity|csm|sqd[0-8]?|cc[123]|fpe|first\s+patient\s+encounter|"
+    r"\b(?:occupancy|bed\s+capacity|almost\s+full|full\s+capacity|how\s+full|bed\s+space|"
+    r"csm|sqd[0-8]?|cc[123]|fpe|first\s+patient\s+encounter|"
     r"follow[\s-]*up|tranche|capitation|enlistment|yakap|disposition|meddetox|er\s+case|"
     r"dfw|remote\s+collection|collection\s+schemes?|drug\s+test|maifip|indigent|discount|"
     r"social\s+class|ccf|turnaround|cabinet|hims|decking|caseload|equity|gini|"
@@ -362,12 +378,15 @@ class WorkbookSearchIndex:
     def has_distinctive_entity_hit(self, terms: Sequence[str]) -> bool:
         """Returns True if query terms hit a specific cell value (name, code, note) rather than generic headers."""
         for term in terms:
-            if term in _INDEX_STOPWORDS or len(term) < 4:
+            if term in _INDEX_STOPWORDS or (len(term) < 4 and term not in TRC_SHORT_DOMAIN_CODES):
                 continue
             if term in self.value_tokens:
                 return True
             if "_" in term:
-                parts = [p for p in term.split("_") if len(p) >= 4 and p not in _INDEX_STOPWORDS]
+                parts = [
+                    p for p in term.split("_")
+                    if (len(p) >= 4 or p in TRC_SHORT_DOMAIN_CODES) and p not in _INDEX_STOPWORDS
+                ]
                 if parts and any(p in self.value_tokens for p in parts):
                     return True
             skel = phonetic_name_skeleton(term)

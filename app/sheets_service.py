@@ -43,6 +43,7 @@ from app.slash_commands import parse_slash_command
 from app.spell_normalizer import fuzzy_token_matches_any, normalize_domain_spelling
 from app.query_router import (
     SheetQueryIntent,
+    TRC_SHORT_DOMAIN_CODES,
     WorkbookSearchIndex,
     build_workbook_search_index,
     select_relevant_columns_for_query,
@@ -177,6 +178,10 @@ _SHEET_INTENT_RE = re.compile(
             "reconcile", "reconciliation", "funnel", "duplicate", "duplicates",
             "correlation", "association", "cramers", "co-occurrence",
             "stockout", "expiring", "burn rate", "extendee", "extendees",
+            "almost full", "full capacity", "going bad", "running out", "running low",
+            "nearing 6 months", "hasn't been seen", "stopped coming", "not showing up",
+            "minors", "seniors", "under 18", "over 60", "ytd", "today", "yesterday",
+            "last 7 days", "past 30 days", "next 30 days", "this week", "last week",
             "ilan", "ilang", "mano", "lalaki", "lallaki", "babae", "babbai",
             "pasyente", "kliyente", "tsart", "grap", "grapo", "bilang", "bilangin",
         )
@@ -238,12 +243,25 @@ _PURE_KNOWLEDGE_INTENT_RE = re.compile(
 )
 
 _DATA_OPERATION_INTENT_RE = re.compile(
-    r"\b(?:how\s+many|count|total|compute|calculate|summarize|summary|list|show|find|which\s+(?:patients?|clients?)|in\s+form\s*[1-6]|did\s+form\s*[1-6]|in\s+the\s+sheet|availed|chart|graph|plot|visualize|table|2024|2025|2026|male|female|average|median|dorm\s+stay|duration|forecast|predict|projection|risk|dropout|anomaly|outlier|reconcile|reconciliation|funnel|correlation|stockout|expiring)\b",
+    r"\b(?:how\s+many|count|total|compute|calculate|summarize|summary|list|show|find|which\s+(?:patients?|clients?)|"
+    r"in\s+form\s*[1-6]|did\s+form\s*[1-6]|in\s+the\s+sheet|availed|chart|graph|plot|visualize|table|"
+    r"2024|2025|2026|today|yesterday|this\s+week|last\s+week|this\s+month|last\s+month|ytd|"
+    r"(?:last|past|next)\s+\d+\s+(?:days?|weeks?|months?)|male|female|average|median|dorm\s+stay|duration|"
+    r"forecast|predict|projection|risk|dropout|anomaly|outlier|reconcile|reconciliation|funnel|correlation|"
+    r"stockout|expiring|almost\s+full|full\s+capacity|going\s+bad|running\s+(?:out|low)|minors?|seniors?|under\s+\d+|over\s+\d+)\b",
     re.IGNORECASE,
 )
 
 _EXPLICIT_POLICY_IN_SHEET_RE = re.compile(
-    r"\b(?:hamaka|objective|objectives|rationale|pricelist|fee|fees|how\s+much|opcr|charter|manual|book\s+ii|kmg|arta|workflow|interconnect(?:ion|ions|ed)?|ccf\s+prefix(?:es)?|registry\s+(?:no|number)|primary\s+trd|cabinet\s+locator|(?:opd|acp|res)_rfm|discount\s+tiers?|access\s+permissions?|request\s+protocol|who\s+has\s+access|acronyms?|mandate|vision|mission|terminolog(?:y|ies)|rara|early\s+release|escape|non[\s-]+compliance|discharged?|occupancy|bed\s+capacity|authorized\s+beds?|tranche|capitation|fpe|first\s+patient\s+encounter|follow[\s-]*up|yakap|empanelment|enlistment|for\s+enrollment|for\s+transfer|disposition|intra[\s-]+referral|inter[\s-]+referral|remote\s+collection|non[\s-]+dfw|moa|indigent|cc[123]|sqd[0-8]?|csm|likert)\b",
+    r"\b(?:hamaka|objective|objectives|rationale|pricelist|fee|fees|how\s+much|magkano|bayad|presyo|"
+    r"requirements?|steps|how\s+to\s+(?:apply|avail|admit|request)|certificate|clinical\s+abstract|ctc|ambulance|"
+    r"opcr|charter|manual|book\s+ii|kmg|arta|workflow|interconnect(?:ion|ions|ed)?|ccf\s+prefix(?:es)?|"
+    r"registry\s+(?:no|number)|primary\s+trd|cabinet\s+locator|(?:opd|acp|res)_rfm|discount\s+tiers?|maifip|"
+    r"access\s+permissions?|request\s+protocol|who\s+has\s+access|acronyms?|mandate|vision|mission|"
+    r"terminolog(?:y|ies)|rara|early\s+release|escape|non[\s-]+compliance|discharged?|occupancy|bed\s+capacity|"
+    r"authorized\s+beds?|tranche|capitation|fpe|first\s+patient\s+encounter|follow[\s-]*up|yakap|empanelment|"
+    r"enlistment|for\s+enrollment|for\s+transfer|disposition|intra[\s-]+referral|inter[\s-]+referral|"
+    r"remote\s+collection|non[\s-]+dfw|moa|indigent|cc[123]|sqd[0-8]?|csm|likert)\b",
     re.IGNORECASE,
 )
 
@@ -2567,8 +2585,12 @@ class SheetService:
         workbooks: list[dict[str, Any]],
         search_indexes: list[WorkbookSearchIndex] | None = None,
     ) -> list[dict[str, Any]]:
-        """Scopes multiple workbooks to the subset whose row values match query terms (O(1) via index when available)."""
-        q_terms = [t for t in cls._extract_query_terms(text) if len(t) >= 4]
+        """Scopes multiple workbooks to the subset whose row values match query terms (including 2-3 char TRC codes)."""
+        q_terms = [
+            t
+            for t in cls._extract_query_terms(text)
+            if len(t) >= 4 or t in TRC_SHORT_DOMAIN_CODES
+        ]
         if not q_terms:
             return []
         if search_indexes is not None and len(search_indexes) == len(workbooks):

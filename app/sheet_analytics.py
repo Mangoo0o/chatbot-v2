@@ -46,8 +46,19 @@ from app.ml_pipeline_stats import (
 )
 from app.ml_stats_math import wilson_score_ci
 from app.ml_types import SheetAnalyticsAdapters, sanitize_cell_label
-from app.query_router import SheetQueryIntent, normalize_column_stem
-from app.security_guard import K_ANONYMITY_THRESHOLD, format_k_safe_count, is_small_cell_suppressed
+from app.query_router import (
+    SheetQueryIntent,
+    TRC_SHORT_DOMAIN_CODES,
+    normalize_column_stem,
+)
+from app.security_guard import (
+    K_ANONYMITY_THRESHOLD,
+    format_k_safe_count,
+    is_filtered_count_suppressed,
+    is_small_cell_suppressed,
+)
+from app.semantic_rag import phonetic_name_skeleton
+from app.spell_normalizer import damerau_levenshtein
 from app.trc_db_analytics import build_subcart_cc_lines
 from app.trc_terminologies import (
     SUBCART_SQD_TERMINOLOGIES,
@@ -1031,6 +1042,93 @@ _REL_LAST_QUARTER_RE = re.compile(r"\b(?:last\s+quarter|previous\s+quarter|prior
 _REL_YTD_RE = re.compile(r"\b(?:ytd|year[\s-]+to[\s-]+date)\b", re.IGNORECASE)
 _REL_THIS_YEAR_RE = re.compile(r"\b(?:this\s+year|current\s+year|ngayong\s+taon|nitong\s+taon)\b", re.IGNORECASE)
 _REL_LAST_YEAR_RE = re.compile(r"\b(?:last\s+year|previous\s+year|prior\s+year|nakaraang\s+taon)\b", re.IGNORECASE)
+_REL_ROLLING_PAST_RE = re.compile(
+    r"\b(?:last|past|previous|nakaraang)\s+(\d{1,3})\s+(days?|weeks?|months?|araw|linggo|buwan)\b",
+    re.IGNORECASE,
+)
+_REL_ROLLING_NEXT_RE = re.compile(
+    r"\b(?:next|within|in\s+the\s+next|susunod\s+na)\s+(\d{1,3})\s+(days?|weeks?|months?|araw|linggo|buwan)\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_DATE_RANGE_RE = re.compile(
+    r"\b(?:from\s+)?("
+    r"20\d{2}[/-]\d{1,2}[/-]\d{1,2}"
+    r"|(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2}(?:,?\s*20\d{2})?"
+    r")\s+(?:to|through|thru|until|-|–|—)\s+("
+    r"20\d{2}[/-]\d{1,2}[/-]\d{1,2}"
+    r"|(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2}(?:,?\s*20\d{2})?"
+    r")\b",
+    re.IGNORECASE,
+)
+_OPEN_SINCE_RE = re.compile(
+    r"\b(?:since|after|starting)\s+("
+    r"20\d{2}[/-]\d{1,2}[/-]\d{1,2}"
+    r"|(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?:\s+\d{1,2})?(?:,?\s*20\d{2})"
+    r"|20\d{2}"
+    r")\b",
+    re.IGNORECASE,
+)
+_OPEN_BEFORE_RE = re.compile(
+    r"\b(?:before|until|prior\s+to)\s+("
+    r"20\d{2}[/-]\d{1,2}[/-]\d{1,2}"
+    r"|(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?:\s+\d{1,2})?(?:,?\s*20\d{2})"
+    r"|20\d{2}"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _subtract_calendar_months(ref: date, months: int) -> date:
+    """Safely rolls a calendar date back by N months clamping day to month length."""
+    total_mo = (ref.year * 12 + (ref.month - 1)) - max(1, months)
+    yr, mo0 = divmod(total_mo, 12)
+    mo = mo0 + 1
+    max_day = 28 if mo == 2 else (30 if mo in {4, 6, 9, 11} else 31)
+    return date(yr, mo, min(ref.day, max_day))
+
+
+def _add_calendar_months(ref: date, months: int) -> date:
+    """Safely advances a calendar date forward by N months clamping day to month length."""
+    total_mo = (ref.year * 12 + (ref.month - 1)) + max(1, months)
+    yr, mo0 = divmod(total_mo, 12)
+    mo = mo0 + 1
+    max_day = 28 if mo == 2 else (30 if mo in {4, 6, 9, 11} else 31)
+    return date(yr, mo, min(ref.day, max_day))
+
+
+def _parse_bound_date(raw: str, *, default_year: int, is_upper_exclusive: bool = False) -> date | None:
+    """Parses a date bound like '2026-02-01', 'Jan 15, 2026', 'Jan 15', 'March 2026', or '2026'."""
+    s = (raw or "").strip()
+    if not s:
+        return None
+    full = parse_full_date(s)
+    if full is not None:
+        return (full - timedelta(days=1)) if is_upper_exclusive else full
+    # Handle "Jan 15" (no year) using default_year
+    m_md = re.match(
+        r"^(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|"
+        r"aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+(\d{1,2})$",
+        s,
+        re.IGNORECASE,
+    )
+    if m_md:
+        mo = _MONTH_NAME_TO_NUM.get(m_md.group(1).lower())
+        dy = int(m_md.group(2))
+        if mo:
+            try:
+                dt = date(default_year, mo, dy)
+                return (dt - timedelta(days=1)) if is_upper_exclusive else dt
+            except ValueError:
+                return None
+    yr_s, mo_i = parse_year_month(s)
+    if yr_s:
+        yr_i = int(yr_s)
+        if mo_i:
+            first_of_mo = date(yr_i, mo_i, 1)
+            return (first_of_mo - timedelta(days=1)) if is_upper_exclusive else first_of_mo
+        first_of_yr = date(yr_i, 1, 1)
+        return (first_of_yr - timedelta(days=1)) if is_upper_exclusive else first_of_yr
+    return None
 
 
 def find_latest_encoded_date(
@@ -1056,10 +1154,36 @@ def find_latest_encoded_date(
 
 
 def _parse_single_time_filter(text: str, *, today: date | None = None) -> TimeFilter:
-    """Parses explicit Year/Quarter/Month/Exact Date OR live Asia/Manila relative date phrases."""
+    """Parses explicit Year/Quarter/Month/Date Ranges, Open Bounds (since/before), and live Asia/Manila rolling/relative dates."""
     lowered = (text or "").lower()
     if not lowered:
         return TimeFilter()
+
+    ref_today = today if today is not None else get_manila_today()
+
+    # 1. Explicit date range: "from Jan 15 to Feb 10, 2026" or "2026-01-15 to 2026-02-10"
+    m_range_dt = _EXPLICIT_DATE_RANGE_RE.search(lowered)
+    if m_range_dt:
+        yrs_in_range = _YEAR_RE.findall(m_range_dt.group(0))
+        range_yr = int(yrs_in_range[-1]) if yrs_in_range else ref_today.year
+        d_lo = _parse_bound_date(m_range_dt.group(1), default_year=range_yr)
+        d_hi = _parse_bound_date(m_range_dt.group(2), default_year=range_yr)
+        if d_lo is not None and d_hi is not None and d_lo <= d_hi:
+            return TimeFilter(date_start=d_lo, date_end=d_hi)
+
+    # 2. Open-ended bounds: "since January 2026", "after 2026-02-01", "before March 2026"
+    m_since = _OPEN_SINCE_RE.search(lowered)
+    m_before = _OPEN_BEFORE_RE.search(lowered)
+    if m_since or m_before:
+        d_lo = _parse_bound_date(m_since.group(1), default_year=ref_today.year) if m_since else None
+        is_excl = bool(m_before and m_before.group(0).lower().startswith(("before", "prior")))
+        d_hi = (
+            _parse_bound_date(m_before.group(1), default_year=ref_today.year, is_upper_exclusive=is_excl)
+            if m_before
+            else None
+        )
+        if d_lo is not None or d_hi is not None:
+            return TimeFilter(date_start=d_lo, date_end=d_hi)
 
     exact_dt = _extract_explicit_query_date(lowered)
     if exact_dt is not None:
@@ -1099,8 +1223,28 @@ def _parse_single_time_filter(text: str, *, today: date | None = None) -> TimeFi
             months=multi_months,
         )
 
-    # Resolve live Philippine Time (Asia/Manila) relative date phrases when no explicit date/year/month was stated
-    ref_today = today if today is not None else get_manila_today()
+    # 3. Rolling windows: "last 7 days", "past 30 days", "last 3 months", "next 30 days"
+    m_past = _REL_ROLLING_PAST_RE.search(lowered)
+    if m_past:
+        n_val = max(1, min(int(m_past.group(1)), 365))
+        unit = m_past.group(2).lower()
+        if unit.startswith(("day", "araw")):
+            return TimeFilter(date_start=ref_today - timedelta(days=n_val), date_end=ref_today)
+        if unit.startswith(("week", "linggo")):
+            return TimeFilter(date_start=ref_today - timedelta(days=n_val * 7), date_end=ref_today)
+        return TimeFilter(date_start=_subtract_calendar_months(ref_today, n_val), date_end=ref_today)
+
+    m_next = _REL_ROLLING_NEXT_RE.search(lowered)
+    if m_next:
+        n_val = max(1, min(int(m_next.group(1)), 365))
+        unit = m_next.group(2).lower()
+        if unit.startswith(("day", "araw")):
+            return TimeFilter(date_start=ref_today, date_end=ref_today + timedelta(days=n_val))
+        if unit.startswith(("week", "linggo")):
+            return TimeFilter(date_start=ref_today, date_end=ref_today + timedelta(days=n_val * 7))
+        return TimeFilter(date_start=ref_today, date_end=_add_calendar_months(ref_today, n_val))
+
+    # 4. Relative calendar windows (Philippine Time Asia/Manila)
     if _REL_TODAY_RE.search(lowered):
         return TimeFilter(
             year=f"{ref_today.year:04d}",
@@ -1776,6 +1920,323 @@ def _build_executive_rankings(
     return ["  [Executive Rankings & Extremes]:", *(f"    - {h}" for h in highlights)]
 
 
+_NEGATION_PREFIX_RE = re.compile(
+    r"(?:\b(?:not|except|excluding|exclude|without|hindi|maliban\s+sa|walang|wala\s+sa)\b|\bnon-)"
+    r"(?:\s+(?:from|in|sa|taga|ang|mga|of|the|at|with|by))*\s*$",
+    re.IGNORECASE,
+)
+_WITHOUT_COL_RE = re.compile(
+    r"\b(?:without|walang|missing)\s+([a-z0-9][a-z0-9\s_-]{1,28}?)"
+    r"(?=\s+(?:in|from|on|for|during|this|last|next|and|or|vs|versus|patients?|clients?|rows?|records?)\b|$|[?,.;])",
+    re.IGNORECASE,
+)
+_STOCK_HEADER_RE = re.compile(
+    r"\b(stock|balance|qty|quantity|on[\s_-]*hand|remaining|inventory)\b",
+    re.IGNORECASE,
+)
+_NEAR_MISS_PREPOSITION_RE = re.compile(
+    r"\b(?:from|in|taga|province|municipality|city|barangay|phase|medicine|drug|med)\s+([a-z][a-z0-9-]{3,28})\b",
+    re.IGNORECASE,
+)
+_NEAR_MISS_SKIP_COL_HINTS = (
+    "remark",
+    "note",
+    "comment",
+    "concern",
+    "reason",
+    "description",
+    "address",
+    "contact",
+    "phone",
+    "mobile",
+    "email",
+    "birth",
+    "bday",
+    "dob",
+    "philhealth",
+    "pin",
+    "registry",
+    "registration",
+    "ccf",
+)
+
+
+def _is_value_negated_in_query(cleaned_q: str, phrase: str) -> bool:
+    """Returns True when a matched filter phrase is immediately preceded by a negation/exclusion cue."""
+    if not cleaned_q or not phrase:
+        return False
+    m = re.search(rf"\b{re.escape(phrase)}\b", cleaned_q)
+    start = m.start() if m is not None else cleaned_q.find(phrase)
+    if start <= 0:
+        return False
+    prefix = cleaned_q[max(0, start - 36) : start]
+    return bool(_NEGATION_PREFIX_RE.search(prefix))
+
+
+def _build_numeric_predicate_filter_lines(
+    rows: list[dict[str, str]],
+    schema: WorkbookSchema,
+    cleaned_q: str,
+) -> list[tuple[str, str, list[dict[str, str]]]]:
+    """Extracts deterministic Age, Dorm Stay, and Stock/Quantity numeric predicates from natural-language queries."""
+    predicates: list[tuple[str, str, list[dict[str, str]]]] = []
+    if not rows or not cleaned_q:
+        return predicates
+
+    # 1. Age predicates & clinical age-group shortcuts
+    age_col = next((h for h in schema.headers if _AGE_HEADER_RE.search(h)), None)
+    if age_col:
+        age_pairs: list[tuple[dict[str, str], float]] = []
+        for r in rows:
+            val = _try_parse_float(sanitize_prompt_label(r.get(age_col, ""), 32))
+            if val is not None and 0 <= val <= 120:
+                age_pairs.append((r, val))
+
+        if age_pairs:
+            age_rules: list[tuple[str, list[dict[str, str]]]] = []
+            if re.search(r"\b(?:minors?|underage|under\s+18|below\s+18)\b", cleaned_q):
+                age_rules.append(
+                    ("< 18 (Minors)", [r for r, v in age_pairs if v < 18])
+                )
+            if re.search(r"\b(?:youth|young\s+adults?)\b", cleaned_q):
+                age_rules.append(
+                    ("18-24 (Youth)", [r for r, v in age_pairs if 18 <= v <= 24])
+                )
+            if re.search(
+                r"\b(?:seniors?|elderly|60\+|60\s+and\s+(?:above|older|over))\b",
+                cleaned_q,
+            ):
+                age_rules.append(
+                    (">= 60 (Seniors)", [r for r, v in age_pairs if v >= 60])
+                )
+
+            m_age_rng = re.search(
+                r"\bage(?:d|s)?\s+(?:between\s+)?(\d{1,3})\s*(?:to|and|-|–)\s*(\d{1,3})\b",
+                cleaned_q,
+            )
+            if m_age_rng:
+                lo, hi = float(m_age_rng.group(1)), float(m_age_rng.group(2))
+                if lo > hi:
+                    lo, hi = hi, lo
+                age_rules.append(
+                    (f"between {lo:g} and {hi:g}", [r for r, v in age_pairs if lo <= v <= hi])
+                )
+            else:
+                m_age_ge = re.search(
+                    r"\bage(?:d|s)?\s*(?:>=|at\s+least)\s*(\d{1,3})\b",
+                    cleaned_q,
+                )
+                if m_age_ge:
+                    n = float(m_age_ge.group(1))
+                    age_rules.append((f">= {n:g}", [r for r, v in age_pairs if v >= n]))
+                m_age_le = re.search(
+                    r"\bage(?:d|s)?\s*(?:<=|at\s+most)\s*(\d{1,3})\b",
+                    cleaned_q,
+                )
+                if m_age_le:
+                    n = float(m_age_le.group(1))
+                    age_rules.append((f"<= {n:g}", [r for r, v in age_pairs if v <= n]))
+                m_age_gt = re.search(
+                    r"\b(?:age(?:d|s)?\s*(?:>|over|above|older\s+than|more\s+than)|older\s+than)\s*(\d{1,3})\b",
+                    cleaned_q,
+                )
+                if m_age_gt:
+                    n = float(m_age_gt.group(1))
+                    age_rules.append((f"> {n:g}", [r for r, v in age_pairs if v > n]))
+                m_age_lt = re.search(
+                    r"\b(?:age(?:d|s)?\s*(?:<|under|below|younger\s+than|less\s+than)|younger\s+than)\s*(\d{1,3})\b",
+                    cleaned_q,
+                )
+                if m_age_lt:
+                    n = float(m_age_lt.group(1))
+                    if not (n == 18 and any(lbl.startswith("< 18") for lbl, _ in age_rules)):
+                        age_rules.append((f"< {n:g}", [r for r, v in age_pairs if v < n]))
+
+            seen_age_lbls: set[str] = set()
+            for lbl, sub in age_rules:
+                if lbl not in seen_age_lbls:
+                    seen_age_lbls.add(lbl)
+                    predicates.append((age_col, lbl, sub))
+
+    # 2. Dorm Stay / Duration numeric predicates (days or months * 30)
+    if schema.stay_col:
+        stay_pairs: list[tuple[dict[str, str], float]] = []
+        for r in rows:
+            days, _ = _parse_stay_days(str(r.get(schema.stay_col, "")))
+            if days is not None:
+                stay_pairs.append((r, days))
+
+        if stay_pairs:
+            m_stay_gt = re.search(
+                r"\b(?:stay|staying|stayed|dorm|duration)\s+(?:for\s+)?(over|above|more\s+than|longer\s+than|>=?|at\s+least)\s*(\d{1,4})\s*(days?|months?|mos?|araw|buwan)\b",
+                cleaned_q,
+            )
+            if m_stay_gt:
+                op_raw, num_s, unit = m_stay_gt.group(1), m_stay_gt.group(2), m_stay_gt.group(3).lower()
+                n = float(num_s)
+                is_mo = unit.startswith(("m", "buwan"))
+                thresh = n * 30.0 if is_mo else n
+                inclusive = op_raw in {">=", "at least"}
+                sub = [r for r, d in stay_pairs if (d >= thresh if inclusive else d > thresh)]
+                op_sym = ">=" if inclusive else ">"
+                unit_lbl = f"{n:g} months (~{thresh:g}d)" if is_mo else f"{n:g} days"
+                predicates.append((schema.stay_col, f"{op_sym} {unit_lbl}", sub))
+
+            m_stay_lt = re.search(
+                r"\b(?:stay|staying|stayed|dorm|duration)\s+(?:for\s+)?(under|below|less\s+than|shorter\s+than|<=?|at\s+most)\s*(\d{1,4})\s*(days?|months?|mos?|araw|buwan)\b",
+                cleaned_q,
+            )
+            if m_stay_lt:
+                op_raw, num_s, unit = m_stay_lt.group(1), m_stay_lt.group(2), m_stay_lt.group(3).lower()
+                n = float(num_s)
+                is_mo = unit.startswith(("m", "buwan"))
+                thresh = n * 30.0 if is_mo else n
+                inclusive = op_raw in {"<=", "at most"}
+                sub = [r for r, d in stay_pairs if (d <= thresh if inclusive else d < thresh)]
+                op_sym = "<=" if inclusive else "<"
+                unit_lbl = f"{n:g} months (~{thresh:g}d)" if is_mo else f"{n:g} days"
+                predicates.append((schema.stay_col, f"{op_sym} {unit_lbl}", sub))
+
+    # 3. Stock / Balance / Quantity numeric predicates
+    stock_col = next(
+        (
+            h
+            for h in schema.headers
+            if _STOCK_HEADER_RE.search(h)
+            and h not in schema.date_cols
+            and h not in schema.name_cols
+        ),
+        None,
+    )
+    if stock_col:
+        stock_pairs: list[tuple[dict[str, str], float]] = []
+        for r in rows:
+            val = _try_parse_float(sanitize_prompt_label(r.get(stock_col, ""), 32))
+            if val is not None:
+                stock_pairs.append((r, val))
+
+        if stock_pairs:
+            m_st_lt = re.search(
+                r"\b(?:stock|stocks|balance|qty|quantity|inventory|remaining|on[\s_-]*hand)\s*(below|under|less\s+than|<=?|at\s+most)\s*(\d+(?:\.\d+)?)\b",
+                cleaned_q,
+            )
+            if m_st_lt:
+                op_raw, n = m_st_lt.group(1), float(m_st_lt.group(2))
+                inclusive = op_raw in {"<=", "at most"}
+                sub = [r for r, v in stock_pairs if (v <= n if inclusive else v < n)]
+                predicates.append((stock_col, f"{'<=' if inclusive else '<'} {n:g}", sub))
+
+            m_st_gt = re.search(
+                r"\b(?:stock|stocks|balance|qty|quantity|inventory|remaining|on[\s_-]*hand)\s*(over|above|more\s+than|>=?|at\s+least)\s*(\d+(?:\.\d+)?)\b",
+                cleaned_q,
+            )
+            if m_st_gt:
+                op_raw, n = m_st_gt.group(1), float(m_st_gt.group(2))
+                inclusive = op_raw in {">=", "at least"}
+                sub = [r for r, v in stock_pairs if (v >= n if inclusive else v > n)]
+                predicates.append((stock_col, f"{'>=' if inclusive else '>'} {n:g}", sub))
+
+    return predicates
+
+
+def _build_near_miss_suggestions_lines(
+    rows: list[dict[str, str]],
+    schema: WorkbookSchema,
+    cleaned_q: str,
+    query_tokens: list[str],
+    matched_filters: list[tuple[str, str, list[dict[str, str]]]],
+    *,
+    enforce_k: bool = False,
+) -> list[str]:
+    """Suggests closest encoded values strictly on permitted non-name columns when a user filter term misses."""
+    explicit_terms = [
+        m.group(1).lower()
+        for m in _NEAR_MISS_PREPOSITION_RE.finditer(cleaned_q)
+        if m.group(1).lower() not in _IGNORE_QUERY_TERMS
+    ]
+    candidate_terms: list[str] = list(dict.fromkeys(explicit_terms))
+    if not candidate_terms and not matched_filters:
+        candidate_terms = [
+            t for t in query_tokens if len(t) >= 5 and t not in _IGNORE_QUERY_TERMS
+        ][:4]
+    if not candidate_terms:
+        return []
+
+    matched_terms_blob = " ".join(pred.lower() for _, pred, _ in matched_filters)
+    unmatched_terms = [t for t in candidate_terms if t not in matched_terms_blob]
+    if not unmatched_terms:
+        return []
+
+    # Build a strict non-name, non-PII categorical vocabulary from permitted columns only
+    vocab: list[tuple[str, str, str, tuple[str, ...]]] = []
+    for col in schema.headers:
+        if (
+            col == "_Tab"
+            or col == schema.sex_col
+            or col in schema.date_cols
+            or col in schema.name_cols
+            or _is_formula_helper_column(col)
+        ):
+            continue
+        col_low = col.lower()
+        if any(h in col_low for h in _NAME_COL_HINTS) or any(
+            h in col_low for h in _NEAR_MISS_SKIP_COL_HINTS
+        ):
+            continue
+        counts: Counter[str] = Counter()
+        display_map: dict[str, str] = {}
+        for r in rows:
+            raw_v = sanitize_prompt_label(r.get(col, ""), 64)
+            if not is_non_empty_entry(raw_v) or len(raw_v) < 3:
+                continue
+            low_v = raw_v.lower()
+            counts[low_v] += 1
+            display_map.setdefault(low_v, raw_v)
+        if len(counts) > 120:
+            continue
+        short_col = compact_header_label(col, 28)
+        for low_v, cnt in counts.most_common(60):
+            if enforce_k and is_small_cell_suppressed(cnt, enforce_k=True):
+                continue
+            v_toks = tuple(t for t in _NON_ALNUM_RE.split(low_v) if len(t) >= 4)
+            vocab.append((short_col, display_map[low_v], low_v, v_toks))
+
+    if not vocab:
+        return []
+
+    suggestions_out: list[str] = []
+    for term in unmatched_terms[:2]:
+        scored: list[tuple[int, str, str]] = []
+        max_d = 2 if len(term) >= 6 else 1
+        seen_vals: set[tuple[str, str]] = set()
+        for short_col, disp, low_v, v_toks in vocab:
+            if term == low_v or term in v_toks:
+                scored = []
+                break
+            best_d = max_d + 1
+            for vt in (low_v, *v_toks):
+                d = damerau_levenshtein(term, vt, max_dist=max_d)
+                if d < best_d:
+                    best_d = d
+                elif len(term) >= 5 and len(vt) >= 5 and term[:4] == vt[:4]:
+                    best_d = min(best_d, max_d)
+            if best_d <= max_d and (short_col, disp) not in seen_vals:
+                seen_vals.add((short_col, disp))
+                scored.append((best_d, short_col, disp))
+        if scored:
+            scored.sort(key=lambda item: (item[0], item[2]))
+            top_str = ", ".join(f"{c}='{v}'" for _, c, v in scored[:3])
+            suggestions_out.append(
+                f"    - Query term '{term}' matched 0 encoded rows cleanly. "
+                f"Closest encoded values in permitted columns: {top_str}. "
+                "Politely ask if the user meant one of these."
+            )
+
+    if not suggestions_out:
+        return []
+    return ["\n  [Near-Miss Value Suggestions (Did You Mean?)]:", *suggestions_out]
+
+
 def _build_query_value_filter_lines(
     rows: list[dict[str, str]],
     schema: WorkbookSchema,
@@ -1787,17 +2248,22 @@ def _build_query_value_filter_lines(
     intent: SheetQueryIntent | None = None,
     enforce_k: bool = False,
 ) -> list[str]:
-    """Detects exact cell values, partial phrases, and multi-column AND intersections from the user's query."""
+    """Detects exact/fuzzy cell values, short TRC codes, negations, numeric ranges, same-column OR/vs comparisons, and AND intersections."""
     cleaned_q = _MENTION_RE.sub("", (query or "")).strip().lower()
-    if len(cleaned_q) < 3 or not rows:
+    if len(cleaned_q) < 2 or not rows:
         return []
 
-    query_word_set = frozenset(t for t in _NON_ALNUM_RE.split(cleaned_q) if len(t) >= 4)
+    query_word_set = frozenset(
+        t
+        for t in _NON_ALNUM_RE.split(cleaned_q)
+        if len(t) >= 4 or t in TRC_SHORT_DOMAIN_CODES
+    )
     query_tokens = list(
         dict.fromkeys(
             t
             for t in _NON_ALNUM_RE.split(cleaned_q)
-            if len(t) >= 4 and t not in _IGNORE_QUERY_TERMS
+            if (len(t) >= 4 or t in TRC_SHORT_DOMAIN_CODES)
+            and t not in _IGNORE_QUERY_TERMS
         )
     )[:20]
     compiled_query_tokens = tuple(
@@ -1808,8 +2274,42 @@ def _build_query_value_filter_lines(
     matched_filters: list[tuple[str, str, list[dict[str, str]]]] = []
     seen_col_filters: set[tuple[str, str]] = set()
 
+    # 1. Numeric predicates (Age, clinical age shortcuts, Dorm Stay, Stock/Quantity)
+    numeric_preds = _build_numeric_predicate_filter_lines(rows, schema, cleaned_q)
+    for col, pred_label, subset in numeric_preds:
+        seen_col_filters.add((col, pred_label.lower()))
+        matched_filters.append((col, pred_label, subset))
+
+    # 2. "without <column>" / "walang <column>" blank-cell exclusion filters
+    for m_wo in _WITHOUT_COL_RE.finditer(cleaned_q):
+        target_phrase = _WHITESPACE_RE.sub(" ", m_wo.group(1)).strip().lower()
+        if not target_phrase or target_phrase in _IGNORE_QUERY_TERMS:
+            continue
+        for col in schema.headers:
+            if col == "_Tab" or (enforce_k and col in schema.name_cols):
+                continue
+            col_short_low = compact_header_label(col, 48).lower()
+            col_toks = {
+                t
+                for t in _NON_ALNUM_RE.split(col.lower())
+                if len(t) >= 4 or t in TRC_SHORT_DOMAIN_CODES
+            }
+            if target_phrase == col_short_low or target_phrase in col_toks:
+                blank_rows = [
+                    r
+                    for r in rows
+                    if not is_non_empty_entry(sanitize_prompt_label(r.get(col, ""), 120))
+                ]
+                if 0 < len(blank_rows) < len(rows) and (col, f"without:{target_phrase}") not in seen_col_filters:
+                    seen_col_filters.add((col, f"without:{target_phrase}"))
+                    matched_filters.append((col, "is BLANK / NO (WITHOUT)", blank_rows))
+                    break
+
+    # 3. Exact, short-code, token-contains, negation, and typo/phonetic live cell matching
     for col in schema.headers:
         if col == "_Tab" or col == schema.sex_col or col in schema.date_cols:
+            continue
+        if enforce_k and col in schema.name_cols:
             continue
         if chat_mode and _is_formula_helper_column(col):
             continue
@@ -1824,9 +2324,14 @@ def _build_query_value_filter_lines(
             display_val.setdefault(low_v, raw_v)
 
         for low_v, bucket in val_buckets.items():
-            if low_v in _IGNORE_QUERY_TERMS or len(low_v) < 3:
+            if low_v in _IGNORE_QUERY_TERMS:
                 continue
-            matched = len(low_v) <= 64 and low_v in cleaned_q
+            if len(low_v) < 3 and low_v not in TRC_SHORT_DOMAIN_CODES:
+                continue
+            if len(low_v) <= 3:
+                matched = bool(re.search(rf"\b{re.escape(low_v)}\b", cleaned_q))
+            else:
+                matched = len(low_v) <= 64 and low_v in cleaned_q
             if not matched and col in schema.name_cols:
                 matched = any(
                     tok in query_word_set
@@ -1835,7 +2340,15 @@ def _build_query_value_filter_lines(
                 )
             if matched and 0 < len(bucket) < len(rows):
                 seen_col_filters.add((col, low_v))
-                matched_filters.append((col, f"== '{display_val[low_v]}'", bucket))
+                if _is_value_negated_in_query(cleaned_q, low_v):
+                    b_ids = {id(r) for r in bucket}
+                    inv_rows = [r for r in rows if id(r) not in b_ids]
+                    if 0 < len(inv_rows) < len(rows):
+                        matched_filters.append(
+                            (col, f"!= '{display_val[low_v]}' (EXCLUDED)", inv_rows)
+                        )
+                else:
+                    matched_filters.append((col, f"== '{display_val[low_v]}'", bucket))
 
         for q_tok, tok_re in compiled_query_tokens:
             if any(col == c and q_tok in lv for c, lv in seen_col_filters):
@@ -1848,21 +2361,84 @@ def _build_query_value_filter_lines(
             ]
             if 0 < len(sub_rows) < len(rows):
                 seen_col_filters.add((col, q_tok))
-                matched_filters.append((col, f"contains '{q_tok}'", sub_rows))
+                if _is_value_negated_in_query(cleaned_q, q_tok):
+                    s_ids = {id(r) for r in sub_rows}
+                    inv_rows = [r for r in rows if id(r) not in s_ids]
+                    if 0 < len(inv_rows) < len(rows):
+                        matched_filters.append(
+                            (col, f"not contains '{q_tok}' (EXCLUDED)", inv_rows)
+                        )
+                else:
+                    matched_filters.append((col, f"contains '{q_tok}'", sub_rows))
+                continue
+
+            # Typo-tolerant & phonetic matching against live encoded values on permitted columns
+            if len(q_tok) < 5 or len(val_buckets) > 400:
+                continue
+            max_d = 1 if len(q_tok) <= 6 else 2
+            q_skel = phonetic_name_skeleton(q_tok) if col in schema.name_cols else ""
+            best_dist = max_d + 1
+            best_low_vals: list[str] = []
+            for low_v in val_buckets:
+                v_toks = [t for t in _NON_ALNUM_RE.split(low_v) if len(t) >= 4]
+                for vt in v_toks:
+                    if len(q_tok) <= 6 and q_tok[0] != vt[0]:
+                        continue
+                    d = damerau_levenshtein(q_tok, vt, max_dist=max_d)
+                    if (
+                        d > max_d
+                        and q_skel
+                        and len(q_skel) >= 3
+                        and phonetic_name_skeleton(vt) == q_skel
+                    ):
+                        d = max_d
+                    if d < best_dist:
+                        best_dist = d
+                        best_low_vals = [low_v]
+                    elif d == best_dist and d <= max_d and low_v not in best_low_vals:
+                        best_low_vals.append(low_v)
+            if best_low_vals and len(best_low_vals) <= 3:
+                fuzzy_rows = [
+                    r for lv in best_low_vals for r in val_buckets[lv]
+                ]
+                if 0 < len(fuzzy_rows) < len(rows):
+                    disp_lbl = display_val[best_low_vals[0]]
+                    seen_col_filters.add((col, q_tok))
+                    seen_col_filters.add((col, best_low_vals[0]))
+                    if _is_value_negated_in_query(cleaned_q, q_tok):
+                        f_ids = {id(r) for r in fuzzy_rows}
+                        inv_rows = [r for r in rows if id(r) not in f_ids]
+                        if 0 < len(inv_rows) < len(rows):
+                            matched_filters.append(
+                                (col, f"!= '{disp_lbl}' (fuzzy EXCLUDED for '{q_tok}')", inv_rows)
+                            )
+                    else:
+                        matched_filters.append(
+                            (col, f"≈ '{disp_lbl}' (fuzzy match for '{q_tok}')", fuzzy_rows)
+                        )
+
+    near_miss_lines = _build_near_miss_suggestions_lines(
+        rows,
+        schema,
+        cleaned_q,
+        query_tokens,
+        matched_filters,
+        enforce_k=enforce_k,
+    )
 
     if not matched_filters:
-        return []
+        return near_miss_lines
 
     matched_filters.sort(key=lambda item: len(item[2]))
     out: list[str] = [
         "\n  [Query-Matched Subset Analytics (100% of rows matching query terms)]:"
     ]
-    for col, pred_label, subset in matched_filters[:3]:
+    for col, pred_label, subset in matched_filters[:4]:
         short_col = compact_header_label(col, 32)
-        if is_small_cell_suppressed(len(subset), enforce_k=enforce_k):
+        if is_filtered_count_suppressed(len(subset), enforce_k=enforce_k):
             out.append(
                 f"    * Filter `{short_col} {pred_label}`: "
-                f"{format_k_safe_count(len(subset), enforce_k=True)} matching rows "
+                f"< {K_ANONYMITY_THRESHOLD} (suppressed) matching rows "
                 "(details suppressed for RA 10173 k-anonymity)"
             )
             continue
@@ -1871,17 +2447,76 @@ def _build_query_value_filter_lines(
             f"{format_k_safe_count(len(subset), enforce_k=enforce_k)} matching rows "
             f"(out of {format_k_safe_count(len(rows), enforce_k=enforce_k)})"
         )
-        if chat_mode:
-            out.extend(
-                _build_compact_subset_profile(
-                    subset, schema, db_spec=db_spec, intent=intent, enforce_k=enforce_k
+        if subset:
+            if chat_mode:
+                out.extend(
+                    _build_compact_subset_profile(
+                        subset, schema, db_spec=db_spec, intent=intent, enforce_k=enforce_k
+                    )
                 )
+            else:
+                out.extend(
+                    _profile_all_columns(
+                        subset, schema, db_spec=db_spec, enforce_k=enforce_k
+                    )
+                )
+
+    # 4. Same-Column OR Union & Side-by-Side Comparison (e.g., "La Union vs Pangasinan", "Phase 1 or Phase 2")
+    same_col_positive: dict[str, list[tuple[str, list[dict[str, str]]]]] = defaultdict(list)
+    for col, pred_label, subset in matched_filters:
+        if "EXCLUDED" in pred_label or "WITHOUT" in pred_label:
+            continue
+        sub_sig = frozenset(id(r) for r in subset)
+        if any(frozenset(id(r) for r in prev_sub) == sub_sig for _, prev_sub in same_col_positive[col]):
+            continue
+        same_col_positive[col].append((pred_label, subset))
+
+    same_col_unions: dict[str, tuple[str, list[dict[str, str]]]] = {}
+    for col, items in same_col_positive.items():
+        if len(items) < 2:
+            continue
+        short_col = compact_header_label(col, 32)
+        union_ids: set[int] = set()
+        for _, sub in items[:4]:
+            union_ids.update(id(r) for r in sub)
+        union_rows = [r for r in rows if id(r) in union_ids]
+        union_desc = " OR ".join(lbl for lbl, _ in items[:4])
+        same_col_unions[col] = (f"({union_desc})", union_rows)
+
+        out.append(f"\n  [Same-Column Comparison & OR Union — {short_col}]:")
+        for lbl, sub in items[:4]:
+            if is_filtered_count_suppressed(len(sub), enforce_k=enforce_k):
+                out.append(
+                    f"    - {lbl}: < {K_ANONYMITY_THRESHOLD} (suppressed) rows"
+                )
+            else:
+                pct = (len(sub) / len(rows) * 100.0) if rows else 0.0
+                out.append(
+                    f"    - {lbl}: {format_k_safe_count(len(sub), enforce_k=enforce_k)} rows ({pct:.1f}%)"
+                )
+        if len(items) == 2:
+            lbl_a, sub_a = items[0]
+            lbl_b, sub_b = items[1]
+            if not is_filtered_count_suppressed(len(sub_a), enforce_k=enforce_k) and not is_filtered_count_suppressed(
+                len(sub_b), enforce_k=enforce_k
+            ):
+                diff = len(sub_a) - len(sub_b)
+                if diff == 0:
+                    delta_txt = "tied (0 difference)"
+                elif diff > 0:
+                    delta_txt = f"{lbl_a} leads by +{diff:,} rows"
+                else:
+                    delta_txt = f"{lbl_b} leads by +{-diff:,} rows"
+                out.append(f"    - Head-to-Head Delta: {delta_txt}")
+        if is_filtered_count_suppressed(len(union_rows), enforce_k=enforce_k):
+            out.append(
+                f"    - Combined OR Union ({union_desc}): < {K_ANONYMITY_THRESHOLD} (suppressed) rows"
             )
         else:
-            out.extend(
-                _profile_all_columns(
-                    subset, schema, db_spec=db_spec, enforce_k=enforce_k
-                )
+            u_pct = (len(union_rows) / len(rows) * 100.0) if rows else 0.0
+            out.append(
+                f"    - Combined OR Union ({union_desc}): "
+                f"{format_k_safe_count(len(union_rows), enforce_k=enforce_k)} rows ({u_pct:.1f}%)"
             )
 
     distinct_col_filters: list[tuple[str, str, list[dict[str, str]]]] = []
@@ -1889,22 +2524,37 @@ def _build_query_value_filter_lines(
     for col, pred_label, subset in matched_filters:
         if col not in used_cols:
             used_cols.add(col)
-            distinct_col_filters.append((col, pred_label, subset))
+            if col in same_col_unions:
+                u_lbl, u_rows = same_col_unions[col]
+                distinct_col_filters.append((col, u_lbl, u_rows))
+            else:
+                distinct_col_filters.append((col, pred_label, subset))
 
     if schema.sex_col:
-        has_male = bool(re.search(r"\b(male|men|boy)\b", cleaned_q))
-        has_female = bool(re.search(r"\b(female|women|girl)\b", cleaned_q))
+        m_male = re.search(r"\b(male|men|boy|lalaki|lallaki)\b", cleaned_q)
+        m_female = re.search(r"\b(female|women|girl|babae|babbai)\b", cleaned_q)
+        has_male = bool(m_male)
+        has_female = bool(m_female)
         if has_male ^ has_female:
-            target_sex = "Male" if has_male else "Female"
-            sex_subset = [
-                r
-                for r in rows
-                if _normalize_sex(str(r.get(schema.sex_col, ""))) == target_sex
-            ]
+            matched_word = (m_male.group(1) if m_male else m_female.group(1)) if (m_male or m_female) else ""
+            base_sex = "Male" if has_male else "Female"
+            negated_sex = _is_value_negated_in_query(cleaned_q, matched_word)
+            if negated_sex:
+                sex_subset = [
+                    r
+                    for r in rows
+                    if _normalize_sex(str(r.get(schema.sex_col, ""))) != base_sex
+                ]
+                sex_pred = f"!= '{base_sex}' (EXCLUDED)"
+            else:
+                sex_subset = [
+                    r
+                    for r in rows
+                    if _normalize_sex(str(r.get(schema.sex_col, ""))) == base_sex
+                ]
+                sex_pred = f"== '{base_sex}'"
             if 0 < len(sex_subset) < len(rows):
-                distinct_col_filters.append(
-                    (schema.sex_col, f"== '{target_sex}'", sex_subset)
-                )
+                distinct_col_filters.append((schema.sex_col, sex_pred, sex_subset))
 
     if time_filter and time_filter.is_active and schema.date_cols:
         t_rows, _ = _filter_rows_by_time(rows, schema.date_cols, time_filter)
@@ -1922,10 +2572,10 @@ def _build_query_value_filter_lines(
             f"{compact_header_label(c, 24)} {p}"
             for c, p, _ in distinct_col_filters[:4]
         )
-        if is_small_cell_suppressed(len(compound_rows), enforce_k=enforce_k):
+        if is_filtered_count_suppressed(len(compound_rows), enforce_k=enforce_k):
             out.append(
                 f"\n    * Compound AND Filter (`{compound_desc}`): "
-                f"{format_k_safe_count(len(compound_rows), enforce_k=True)} matching rows "
+                f"< {K_ANONYMITY_THRESHOLD} (suppressed) matching rows "
                 "(details suppressed for RA 10173 k-anonymity)"
             )
         else:
@@ -1954,6 +2604,9 @@ def _build_query_value_filter_lines(
                             enforce_k=enforce_k,
                         )
                     )
+
+    if near_miss_lines:
+        out.extend(near_miss_lines)
 
     return out
 
