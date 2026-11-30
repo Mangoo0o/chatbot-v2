@@ -33,6 +33,7 @@ import {
   UserCircleIcon,
 } from '@heroicons/react/24/outline';
 import type {UserRole} from '../data/clinicalData';
+import {ConfirmDialog} from './ConfirmDialog';
 import type {ManagedUserAccount} from './UserManagementView';
 
 export interface UserSheetPermissionRow extends Record<string, unknown> {
@@ -123,6 +124,9 @@ export function UserPermissionsDialog({
   const [isSaving, setIsSaving] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
+  const [pendingConfirm, setPendingConfirm] = useState<
+    null | 'save' | 'discard_back' | 'discard_close'
+  >(null);
 
   const loadPermissions = useCallback(
     async (targetUser: ManagedUserAccount) => {
@@ -166,6 +170,7 @@ export function UserPermissionsDialog({
     if (user) {
       setMode('profile');
       setSavedNotice(null);
+      setPendingConfirm(null);
       void loadPermissions(user);
     } else {
       setMode('profile');
@@ -173,6 +178,7 @@ export function UserPermissionsDialog({
       setSavedSheetsSnapshot([]);
       setErrorMsg(null);
       setSavedNotice(null);
+      setPendingConfirm(null);
     }
     // Reload only when opening a different user account
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -188,6 +194,59 @@ export function UserPermissionsDialog({
   const isCurrentAdmin = user?.role === 'admin';
   const isPending = user?.approval_status === 'pending';
   const isSuspended = user?.approval_status === 'suspended';
+
+  const roleChanged = user != null && selectedRole !== user.role;
+  const savedMap = new Map(
+    savedSheetsSnapshot.map(s => [s.sheet_link_id, s] as const),
+  );
+  const changedSheets = isAdminSelected
+    ? []
+    : sheets.filter(row => {
+        const orig = savedMap.get(row.sheet_link_id);
+        if (!orig) return false;
+        return (
+          Boolean(row.can_view_names) !== Boolean(orig.can_view_names) ||
+          Boolean(row.can_view_other_info) !== Boolean(orig.can_view_other_info)
+        );
+      });
+  const hasUnsavedChanges = roleChanged || changedSheets.length > 0;
+
+  const buildChangeSummary = (): string => {
+    if (!user) return '';
+    const parts: string[] = [];
+    if (isPending) {
+      parts.push('Account status: Pending → Approved');
+    }
+    if (roleChanged) {
+      parts.push(
+        `User level: ${getRoleSecurityMeta(user.role).label} → ${getRoleSecurityMeta(selectedRole).label}`,
+      );
+    }
+    if (isAdminSelected && roleChanged) {
+      parts.push(
+        'Admins automatically receive Full Access (Client Names + Other Info) to all connected Google Sheets and Admin management tools.',
+      );
+    } else if (changedSheets.length > 0) {
+      const shown = changedSheets.slice(0, 4).map(row => {
+        const orig = savedMap.get(row.sheet_link_id);
+        const beforeLbl = getEffectiveSheetAccessMeta(
+          Boolean(orig?.can_view_names),
+          Boolean(orig?.can_view_other_info),
+        ).label;
+        const afterLbl = getEffectiveSheetAccessMeta(
+          Boolean(row.can_view_names),
+          Boolean(row.can_view_other_info),
+        ).label;
+        return `${row.workbook_title}: ${beforeLbl} → ${afterLbl}`;
+      });
+      const extra =
+        changedSheets.length > 4
+          ? ` (+${changedSheets.length - 4} more sheet${changedSheets.length - 4 === 1 ? '' : 's'})`
+          : '';
+      parts.push(`Sheet access changes: ${shown.join('; ')}${extra}`);
+    }
+    return parts.join('. ');
+  };
 
   const allNamesChecked =
     sheets.length > 0 && sheets.every(s => s.can_view_names);
@@ -233,7 +292,25 @@ export function UserPermissionsDialog({
       setSelectedRole(user.role);
     }
     setErrorMsg(null);
+    setPendingConfirm(null);
     setMode('profile');
+  };
+
+  const handleRequestBack = () => {
+    if (hasUnsavedChanges) {
+      setPendingConfirm('discard_back');
+      return;
+    }
+    handleCancelEdit();
+  };
+
+  const handleRequestClose = () => {
+    if (mode === 'edit' && hasUnsavedChanges) {
+      setPendingConfirm('discard_close');
+      return;
+    }
+    setPendingConfirm(null);
+    onClose();
   };
 
   const handleSave = async () => {
@@ -457,11 +534,12 @@ export function UserPermissionsDialog({
       : 'Approved';
 
   return (
+    <>
     <Dialog
       isOpen={user != null}
       onOpenChange={open => {
         if (!open && !isSaving) {
-          onClose();
+          handleRequestClose();
         }
       }}
       width={780}
@@ -487,7 +565,7 @@ export function UserPermissionsDialog({
               }
               onOpenChange={open => {
                 if (!open && !isSaving) {
-                  onClose();
+                  handleRequestClose();
                 }
               }}
             />
@@ -960,7 +1038,7 @@ export function UserPermissionsDialog({
                       size="md"
                       isDisabled={isSaving}
                       icon={<Icon icon={ArrowLeftIcon} size="sm" />}
-                      onClick={handleCancelEdit}
+                      onClick={handleRequestBack}
                     />
                     <Button
                       label={
@@ -968,10 +1046,11 @@ export function UserPermissionsDialog({
                       }
                       variant="primary"
                       size="md"
+                      isDisabled={!hasUnsavedChanges && !isPending}
                       isLoading={isSaving}
                       icon={<Icon icon={CheckIcon} size="sm" />}
                       onClick={() => {
-                        void handleSave();
+                        setPendingConfirm('save');
                       }}
                     />
                   </HStack>
@@ -982,5 +1061,51 @@ export function UserPermissionsDialog({
         />
       ) : null}
     </Dialog>
+
+    <ConfirmDialog
+      isOpen={pendingConfirm != null}
+      onOpenChange={open => {
+        if (!open && !isSaving) {
+          setPendingConfirm(null);
+        }
+      }}
+      title={
+        pendingConfirm === 'save'
+          ? isAdminSelected && roleChanged
+            ? 'Confirm Admin Promotion & Access?'
+            : isPending
+              ? 'Approve Account & Apply Access?'
+              : 'Confirm Access Changes?'
+          : 'Discard unsaved access changes?'
+      }
+      subtitle={user?.email}
+      description={
+        pendingConfirm === 'save'
+          ? `Apply these updates for ${user?.email ?? 'this account'}? ${buildChangeSummary()}`
+          : 'You have unsaved role or Google Sheet permission changes. Leaving now will discard them.'
+      }
+      confirmLabel={
+        pendingConfirm === 'save'
+          ? isPending
+            ? 'Approve & Save'
+            : 'Confirm & Save'
+          : 'Discard Changes'
+      }
+      cancelLabel={pendingConfirm === 'save' ? 'Cancel' : 'Keep Editing'}
+      isDestructive={pendingConfirm !== 'save'}
+      isLoading={pendingConfirm === 'save' && isSaving}
+      onConfirm={async () => {
+        if (pendingConfirm === 'save') {
+          await handleSave();
+          setPendingConfirm(null);
+        } else if (pendingConfirm === 'discard_back') {
+          handleCancelEdit();
+        } else if (pendingConfirm === 'discard_close') {
+          handleCancelEdit();
+          onClose();
+        }
+      }}
+    />
+    </>
   );
 }
