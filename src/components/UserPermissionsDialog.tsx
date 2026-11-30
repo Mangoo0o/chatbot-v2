@@ -6,7 +6,6 @@ import {
   LayoutFooter,
   VStack,
   HStack,
-  StackItem,
 } from '@astryxdesign/core/Layout';
 import {Card} from '@astryxdesign/core/Card';
 import {Banner} from '@astryxdesign/core/Banner';
@@ -882,9 +881,8 @@ export function UserPermissionsDialog({
                   gap={2}
                   vAlign="center"
                   hAlign="between"
-                  wrap="wrap"
                   width="100%">
-                  <HStack gap={2} vAlign="center" wrap="wrap">
+                  <HStack gap={1.5} vAlign="center">
                     {!isSelf && isSuspended && onRequestReactivate ? (
                       <Button
                         label="Reactivate Account"
@@ -920,7 +918,7 @@ export function UserPermissionsDialog({
                     ) : null}
                   </HStack>
 
-                  <HStack gap={2} vAlign="center">
+                  <HStack gap={2} vAlign="center" hAlign="end">
                     <Button
                       label="Close"
                       variant="ghost"
@@ -946,20 +944,16 @@ export function UserPermissionsDialog({
                   </HStack>
                 </HStack>
               ) : (
-                <HStack
-                  gap={2}
-                  vAlign="center"
-                  hAlign="between"
-                  wrap="wrap"
-                  width="100%">
-                  <StackItem size="fill">
-                    <Text type="supporting" color="secondary">
-                      Unchecked Client Names are stripped in Python before AI
-                      processing while preserving anonymous unique client
-                      counts.
-                    </Text>
-                  </StackItem>
-                  <HStack gap={2} vAlign="center">
+                <VStack gap={2} width="100%">
+                  <Text type="supporting" color="secondary">
+                    Unchecked Client Names are stripped in Python before AI
+                    processing while preserving anonymous unique client counts.
+                  </Text>
+                  <HStack
+                    gap={2}
+                    vAlign="center"
+                    hAlign="between"
+                    width="100%">
                     <Button
                       label="Back to Profile"
                       variant="ghost"
@@ -981,7 +975,7 @@ export function UserPermissionsDialog({
                       }}
                     />
                   </HStack>
-                </HStack>
+                </VStack>
               )}
             </LayoutFooter>
           }
