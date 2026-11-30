@@ -17,12 +17,17 @@ import {
   KeyIcon,
   ArrowRightOnRectangleIcon,
   ShieldCheckIcon,
+  UserIcon,
+  BuildingOffice2Icon,
+  ArrowPathIcon,
 } from '@heroicons/react/24/outline';
 import type {UserRole} from '../data/clinicalData';
 
 export interface AuthSessionUser {
   id: string;
   email: string;
+  full_name?: string;
+  department?: string;
   role: UserRole;
   approval_status?: 'approved' | 'pending';
 }
@@ -55,9 +60,12 @@ export function AuthDialog({
   const [mode, setMode] = useState<'login' | 'signup'>('login');
   const [email, setEmail] = useState<string>('');
   const [password, setPassword] = useState<string>('');
+  const [fullName, setFullName] = useState<string>('');
+  const [department, setDepartment] = useState<string>('');
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
+  const [isCheckingStatus, setIsCheckingStatus] = useState<boolean>(false);
   const [statusBanner, setStatusBanner] = useState<
-    {type: 'error' | 'success'; message: string} | undefined
+    {type: 'error' | 'success' | 'info'; message: string} | undefined
   >(undefined);
 
   const isGuestSession =
@@ -98,13 +106,57 @@ export function AuthDialog({
     }
   };
 
+  const handleCheckApprovalStatus = async () => {
+    if (isCheckingStatus) return;
+    setIsCheckingStatus(true);
+    setStatusBanner(undefined);
+    try {
+      const response = await fetch('/api/auth/me', {
+        credentials: 'include',
+      });
+      if (!response.ok) {
+        setStatusBanner({
+          type: 'error',
+          message: 'Could not refresh your approval status.',
+        });
+        return;
+      }
+      const profile = (await response.json()) as AuthSessionUser;
+      onAuthSuccess(profile);
+      setStatusBanner({
+        type: profile.approval_status === 'approved' ? 'success' : 'info',
+        message:
+          profile.approval_status === 'approved'
+            ? 'Your account has been approved! Your permitted Google Sheets are now active.'
+            : 'Still pending Admin approval. You currently have Knowledge-Only access.',
+      });
+    } catch {
+      setStatusBanner({
+        type: 'error',
+        message: 'Could not reach authentication server.',
+      });
+    } finally {
+      setIsCheckingStatus(false);
+    }
+  };
+
   const handleSubmit = async () => {
     if (isSubmitting) return;
     const cleanEmail = email.trim().toLowerCase();
+    const cleanFullName = fullName.trim();
+    const cleanDepartment = department.trim();
     if (!cleanEmail || password.length < 8) {
       setStatusBanner({
         type: 'error',
         message: 'Enter a valid email and a password of at least 8 characters.',
+      });
+      return;
+    }
+    if (mode === 'signup' && (!cleanFullName || !cleanDepartment)) {
+      setStatusBanner({
+        type: 'error',
+        message:
+          'Please enter your Full Name and Department / Section so an Admin can verify your request.',
       });
       return;
     }
@@ -114,11 +166,20 @@ export function AuthDialog({
     try {
       const endpoint =
         mode === 'login' ? '/api/auth/login' : '/api/auth/signup';
+      const bodyPayload =
+        mode === 'signup'
+          ? {
+              email: cleanEmail,
+              password,
+              full_name: cleanFullName,
+              department: cleanDepartment,
+            }
+          : {email: cleanEmail, password};
       const response = await fetch(endpoint, {
         method: 'POST',
         credentials: 'include',
         headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({email: cleanEmail, password}),
+        body: JSON.stringify(bodyPayload),
       });
       const payload = (await response.json().catch(() => ({}))) as {
         detail?: string;
@@ -135,6 +196,8 @@ export function AuthDialog({
       }
 
       setPassword('');
+      setFullName('');
+      setDepartment('');
       onAuthSuccess(payload.user);
       onOpenChange(false);
     } catch {
@@ -167,10 +230,16 @@ export function AuthDialog({
                 <Icon icon={ShieldCheckIcon} size="md" color="accent" />
                 <VStack gap={0.5}>
                   <Text type="label" weight="semibold">
-                    {currentUser.email}
+                    {currentUser.full_name || currentUser.email}
                   </Text>
                   <Text type="supporting" color="secondary">
-                    {getRoleLevelLabel(currentUser.role)}
+                    {[
+                      currentUser.full_name ? currentUser.email : null,
+                      currentUser.department || null,
+                      getRoleLevelLabel(currentUser.role),
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
                   </Text>
                 </VStack>
               </HStack>
@@ -190,30 +259,58 @@ export function AuthDialog({
                 />
                 <Text type="supporting" color="secondary">
                   {currentUser.approval_status === 'pending'
-                    ? 'Pending Admin Approval'
+                    ? 'Pending Admin Approval · Knowledge-Only Mode (0 Google Sheets)'
                     : 'Active & Verified Session'}
                 </Text>
               </HStack>
             </VStack>
           </Card>
 
-          <HStack gap={2} hAlign="end" vAlign="center" width="100%">
-            <Button
-              label="Close"
-              variant="ghost"
-              size="md"
-              onClick={() => onOpenChange(false)}
+          {statusBanner ? (
+            <Banner
+              status={statusBanner.type}
+              title={statusBanner.message}
+              isDismissable
+              collapsible={false}
+              onDismiss={() => setStatusBanner(undefined)}
             />
-            <Button
-              label="Sign Out"
-              variant="secondary"
-              size="md"
-              icon={<Icon icon={ArrowRightOnRectangleIcon} size="sm" />}
-              onClick={() => {
-                onOpenChange(false);
-                onRequestLogout();
-              }}
-            />
+          ) : null}
+
+          <HStack gap={2} hAlign="between" vAlign="center" width="100%">
+            {currentUser.approval_status === 'pending' ? (
+              <Button
+                label="Check Approval Status"
+                variant="secondary"
+                size="sm"
+                isLoading={isCheckingStatus}
+                icon={<Icon icon={ArrowPathIcon} size="sm" />}
+                onClick={() => {
+                  void handleCheckApprovalStatus();
+                }}
+              />
+            ) : (
+              <Text type="supporting" color="secondary">
+                Sheet permissions managed by Admin
+              </Text>
+            )}
+            <HStack gap={2} vAlign="center">
+              <Button
+                label="Close"
+                variant="ghost"
+                size="md"
+                onClick={() => onOpenChange(false)}
+              />
+              <Button
+                label="Sign Out"
+                variant="secondary"
+                size="md"
+                icon={<Icon icon={ArrowRightOnRectangleIcon} size="sm" />}
+                onClick={() => {
+                  onOpenChange(false);
+                  onRequestLogout();
+                }}
+              />
+            </HStack>
           </HStack>
         </VStack>
       ) : (
@@ -250,6 +347,32 @@ export function AuthDialog({
               void handleSubmit();
             }}>
             <VStack gap={3}>
+              {mode === 'signup' ? (
+                <>
+                  <TextInput
+                    type="text"
+                    label="Full Name"
+                    value={fullName}
+                    onChange={setFullName}
+                    placeholder="e.g., Juan Dela Cruz"
+                    startIcon={UserIcon}
+                    autoComplete="name"
+                    isRequired
+                    width="100%"
+                  />
+                  <TextInput
+                    type="text"
+                    label="Department / Section"
+                    value={department}
+                    onChange={setDepartment}
+                    placeholder="e.g., OPD, Residential, Pharmacy, Medical Records"
+                    startIcon={BuildingOffice2Icon}
+                    autoComplete="organization"
+                    isRequired
+                    width="100%"
+                  />
+                </>
+              ) : null}
               <TextInput
                 type="email"
                 label="Work Email"
@@ -274,6 +397,14 @@ export function AuthDialog({
                 isRequired
                 width="100%"
               />
+
+              {mode === 'signup' && !statusBanner ? (
+                <Banner
+                  status="info"
+                  title="New accounts start in Knowledge-Only mode (0 Google Sheets) until an Admin approves your account and assigns per-sheet permissions."
+                  collapsible={false}
+                />
+              ) : null}
 
               {statusBanner ? (
                 <Banner

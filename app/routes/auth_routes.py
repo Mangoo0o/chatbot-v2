@@ -69,10 +69,17 @@ def _enforce_rate_limit(
 
 
 class AuthCredentialsRequest(BaseModel):
-    """Credentials payload for user signup and login."""
+    """Credentials payload for user login."""
 
     email: str = Field(..., min_length=3, max_length=255, pattern=EMAIL_PATTERN)
     password: str = Field(..., min_length=8, max_length=72)
+
+
+class AuthSignupRequest(AuthCredentialsRequest):
+    """Registration payload with optional Full Name and Department/Section for Admin approval."""
+
+    full_name: str = Field(default="", max_length=120)
+    department: str = Field(default="", max_length=120)
 
 
 class UserProfileResponse(BaseModel):
@@ -80,6 +87,8 @@ class UserProfileResponse(BaseModel):
 
     id: str
     email: str
+    full_name: str = ""
+    department: str = ""
     role: str
     approval_status: str = "approved"
 
@@ -113,14 +122,26 @@ def _set_auth_cookie(request: Request, response: Response, token: str) -> None:
     )
 
 
+def _serialize_profile(user: User, effective_role: str | None = None) -> UserProfileResponse:
+    role_val = effective_role if effective_role is not None else get_effective_role(user)
+    return UserProfileResponse(
+        id=user.id,
+        email=user.email,
+        full_name=(getattr(user, "full_name", "") or "").strip(),
+        department=(getattr(user, "department", "") or "").strip(),
+        role=role_val,
+        approval_status=getattr(user, "approval_status", "approved") or "approved",
+    )
+
+
 @router.post("/signup", response_model=AuthTokenResponse, status_code=status.HTTP_201_CREATED)
 def signup(
-    payload: AuthCredentialsRequest,
+    payload: AuthSignupRequest,
     request: Request,
     response: Response,
     db: Session = Depends(get_db),
 ) -> AuthTokenResponse:
-    """Registers a new standard user account (`role='user'`)."""
+    """Registers a new user account (`role='user'`, `approval_status='pending'`, 0 Google Sheets until approved)."""
     _enforce_rate_limit(request, "signup", max_attempts=10)
     normalized_email = payload.email.strip().lower()
     existing = db.query(User).filter(User.email == normalized_email).first()
@@ -130,9 +151,13 @@ def signup(
             detail="An account with this email already exists.",
         )
 
+    clean_full_name = " ".join((payload.full_name or "").split())[:120]
+    clean_department = " ".join((payload.department or "").split())[:120]
     user = User(
         email=normalized_email,
         password_hash=hash_password(payload.password),
+        full_name=clean_full_name,
+        department=clean_department,
         role="user",
         approval_status="pending",
     )
@@ -151,12 +176,7 @@ def signup(
     _set_auth_cookie(request, response, token)
     return AuthTokenResponse(
         access_token=token,
-        user=UserProfileResponse(
-            id=user.id,
-            email=user.email,
-            role=user.role,
-            approval_status=getattr(user, "approval_status", "pending"),
-        ),
+        user=_serialize_profile(user, effective_role="user"),
     )
 
 
@@ -188,12 +208,7 @@ def login(
     _set_auth_cookie(request, response, token)
     return AuthTokenResponse(
         access_token=token,
-        user=UserProfileResponse(
-            id=user.id,
-            email=user.email,
-            role=effective_role,
-            approval_status=getattr(user, "approval_status", "approved"),
-        ),
+        user=_serialize_profile(user, effective_role=effective_role),
     )
 
 
@@ -213,12 +228,7 @@ def resolve_session(
     _set_auth_cookie(request, response, token)
     return AuthTokenResponse(
         access_token=token,
-        user=UserProfileResponse(
-            id=user.id,
-            email=user.email,
-            role=effective_role,
-            approval_status=getattr(user, "approval_status", "approved"),
-        ),
+        user=_serialize_profile(user, effective_role=effective_role),
     )
 
 
@@ -287,9 +297,4 @@ def logout(response: Response) -> LogoutResponse:
 @router.get("/me", response_model=UserProfileResponse)
 def get_me(current_user: User = Depends(get_current_user)) -> UserProfileResponse:
     """Returns the currently authenticated user profile."""
-    return UserProfileResponse(
-        id=current_user.id,
-        email=current_user.email,
-        role=get_effective_role(current_user),
-        approval_status=getattr(current_user, "approval_status", "approved"),
-    )
+    return _serialize_profile(current_user)

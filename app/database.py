@@ -75,6 +75,21 @@ def ensure_schema_migrations(target_engine: Engine) -> None:
                     "ALTER TABLE users ADD COLUMN approval_status VARCHAR(32) NOT NULL DEFAULT 'approved'"
                 )
             )
+        user_additions = (
+            ("full_name", "ALTER TABLE users ADD COLUMN full_name VARCHAR(120) NOT NULL DEFAULT ''"),
+            ("department", "ALTER TABLE users ADD COLUMN department VARCHAR(120) NOT NULL DEFAULT ''"),
+            ("permissions_version", "ALTER TABLE users ADD COLUMN permissions_version INTEGER NOT NULL DEFAULT 1"),
+            ("approved_by", "ALTER TABLE users ADD COLUMN approved_by VARCHAR(255) NOT NULL DEFAULT ''"),
+            ("approved_at", "ALTER TABLE users ADD COLUMN approved_at TIMESTAMP NULL"),
+        )
+        for col_name, ddl in user_additions:
+            if col_name not in existing_cols:
+                logger.info("Migrating users table: adding %s column.", col_name)
+                try:
+                    with conn.begin_nested():
+                        conn.execute(text(ddl))
+                except (OperationalError, ProgrammingError):
+                    logger.debug("%s column already migrated by concurrent worker.", col_name)
         conn.execute(
             text(
                 "UPDATE users SET approval_status = 'approved' "
@@ -101,6 +116,23 @@ def ensure_schema_migrations(target_engine: Engine) -> None:
                         "ALTER TABLE messages ADD COLUMN trace_metadata_json TEXT NOT NULL DEFAULT '{}'"
                     )
                 )
+            if "perm_fingerprint" not in msg_cols:
+                try:
+                    with conn.begin_nested():
+                        conn.execute(
+                            text(
+                                "ALTER TABLE messages ADD COLUMN perm_fingerprint VARCHAR(64) NOT NULL DEFAULT ''"
+                            )
+                        )
+                except (OperationalError, ProgrammingError):
+                    logger.debug("perm_fingerprint column already migrated by concurrent worker.")
+        if inspector.has_table("user_sheet_permissions"):
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_user_sheet_permissions_user_sheet "
+                    "ON user_sheet_permissions (user_id, sheet_link_id)"
+                )
+            )
         if inspector.has_table("verified_knowledge"):
             conn.execute(
                 text(

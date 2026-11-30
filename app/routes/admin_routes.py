@@ -13,10 +13,10 @@ from pydantic import BaseModel, Field
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.auth import require_admin
+from app.auth import is_guest_email, require_admin
 from app.config import settings
 from app.database import get_db
-from app.models import Conversation, SheetLink, User
+from app.models import Conversation, SheetLink, User, UserSheetPermission
 from app.sheets_service import (
     extract_google_spreadsheet_id,
     is_placeholder_workbook_title,
@@ -67,6 +67,8 @@ class SheetLinkOut(BaseModel):
     connectionState: str
     accessScope: str
     lastSyncedAt: str
+    canViewNames: bool = True
+    canViewOtherInfo: bool = True
 
 
 class SheetLinksResponse(BaseModel):
@@ -84,14 +86,61 @@ class DeleteLinkResponse(BaseModel):
 
 
 class UserAccountOut(BaseModel):
-    """Serialized user account summary for Admin RBAC management."""
+    """Serialized user account summary for Admin RBAC and per-sheet permission management."""
 
     id: str
     email: str
+    full_name: str = ""
+    department: str = ""
     role: str
     user_level: int = 1
     approval_status: str = "approved"
+    approved_by: str = ""
+    approved_at: str | None = None
+    permissions_version: int = 1
+    permitted_sheet_count: int = 0
+    permitted_names_count: int = 0
+    permitted_other_info_count: int = 0
+    total_sheet_count: int = 0
     created_at: str
+
+
+class SheetPermissionInput(BaseModel):
+    """Per-sheet checkbox state submitted by an Admin."""
+
+    sheet_link_id: str = Field(..., min_length=1, max_length=64)
+    can_view_names: bool = False
+    can_view_other_info: bool = False
+
+
+class UpdateUserSheetPermissionsRequest(BaseModel):
+    """Atomic update of per-sheet checkboxes, with optional approval and user level update."""
+
+    permissions: list[SheetPermissionInput] = Field(default_factory=list, max_length=200)
+    approve_user: bool | None = None
+    role: Literal["admin", "staff", "user"] | None = None
+
+
+class UserSheetPermissionItem(BaseModel):
+    """Serialized per-sheet permission checkbox row for a single user."""
+
+    sheet_link_id: str
+    workbook_title: str
+    mention_key: str
+    tabs_summary: str
+    row_count: int
+    can_view_names: bool = False
+    can_view_other_info: bool = False
+    updated_by: str = ""
+    updated_at: str | None = None
+
+
+class UserSheetPermissionsResponse(BaseModel):
+    """Full per-sheet permission matrix for one user account."""
+
+    user: UserAccountOut
+    is_admin_full_access: bool = False
+    sheets: list[UserSheetPermissionItem]
 
 
 class DeleteUserResponse(BaseModel):
@@ -460,16 +509,73 @@ def _role_to_level(role: str) -> int:
     return 1
 
 
-def _serialize_user_account(u: User) -> UserAccountOut:
+def _serialize_user_account(
+    u: User,
+    *,
+    perm_stats: dict[str, tuple[int, int, int]] | None = None,
+    total_sheets: int = 0,
+) -> UserAccountOut:
     status_val = getattr(u, "approval_status", "approved") or "approved"
+    is_approved_admin = (u.role == "admin" and status_val == "approved")
+    if is_approved_admin:
+        permitted_sheets = total_sheets
+        permitted_names = total_sheets
+        permitted_other = total_sheets
+    elif status_val != "approved":
+        permitted_sheets = 0
+        permitted_names = 0
+        permitted_other = 0
+    else:
+        permitted_sheets, permitted_names, permitted_other = (
+            perm_stats.get(u.id, (0, 0, 0)) if perm_stats is not None else (0, 0, 0)
+        )
+    approved_at_dt = getattr(u, "approved_at", None)
     return UserAccountOut(
         id=u.id,
         email=u.email,
+        full_name=(getattr(u, "full_name", "") or "").strip(),
+        department=(getattr(u, "department", "") or "").strip(),
         role=u.role,
         user_level=_role_to_level(u.role),
         approval_status=status_val,
+        approved_by=(getattr(u, "approved_by", "") or "").strip(),
+        approved_at=approved_at_dt.isoformat() if approved_at_dt is not None else None,
+        permissions_version=int(getattr(u, "permissions_version", 1) or 1),
+        permitted_sheet_count=permitted_sheets,
+        permitted_names_count=permitted_names,
+        permitted_other_info_count=permitted_other,
+        total_sheet_count=total_sheets,
         created_at=u.created_at.isoformat(),
     )
+
+
+def _compute_permission_stats(
+    db: Session,
+    user_ids: list[str],
+) -> tuple[dict[str, tuple[int, int, int]], int]:
+    """Batch-loads per-user sheet permission counts and total connected sheet count in O(1) queries."""
+    sheet_ids = {row[0] for row in db.query(SheetLink.id).all()}
+    total_sheets = len(sheet_ids)
+    stats: dict[str, list[int]] = {uid: [0, 0, 0] for uid in user_ids}
+    if user_ids and sheet_ids:
+        perm_rows = (
+            db.query(UserSheetPermission)
+            .filter(UserSheetPermission.user_id.in_(user_ids))
+            .all()
+        )
+        for perm in perm_rows:
+            if perm.sheet_link_id not in sheet_ids:
+                continue
+            bucket = stats.get(perm.user_id)
+            if bucket is None:
+                continue
+            if perm.can_view_names or perm.can_view_other_info:
+                bucket[0] += 1
+            if perm.can_view_names:
+                bucket[1] += 1
+            if perm.can_view_other_info:
+                bucket[2] += 1
+    return {uid: (b[0], b[1], b[2]) for uid, b in stats.items()}, total_sheets
 
 
 @router.get("/users", response_model=UserListResponse)
@@ -477,7 +583,7 @@ def list_users(
     include_guests: bool = False,
     db: Session = Depends(get_db),
 ) -> UserListResponse:
-    """Lists registered user accounts, their approval status, and their RBAC user levels."""
+    """Lists registered user accounts, approval status, user levels, and per-sheet permission summaries."""
     query = db.query(User)
     if not include_guests:
         query = query.filter(
@@ -485,7 +591,11 @@ def list_users(
             ~User.email.like("guest_%@guest.medaxis.local"),
         )
     users = query.order_by(User.created_at.desc()).all()
-    serialized = [_serialize_user_account(u) for u in users]
+    perm_stats, total_sheets = _compute_permission_stats(db, [u.id for u in users])
+    serialized = [
+        _serialize_user_account(u, perm_stats=perm_stats, total_sheets=total_sheets)
+        for u in users
+    ]
     serialized.sort(
         key=lambda item: (0 if item.approval_status == "pending" else 1)
     )
@@ -493,11 +603,7 @@ def list_users(
 
 
 def _is_guest_email(email: str) -> bool:
-    normalized = (email or "").strip().lower()
-    return normalized.startswith("guest_") and (
-        normalized.endswith("@guest.hamaka.local")
-        or normalized.endswith("@guest.medaxis.local")
-    )
+    return is_guest_email(email)
 
 
 def _count_approved_admins(db: Session) -> int:
@@ -509,6 +615,51 @@ def _count_approved_admins(db: Session) -> int:
         )
         .count()
     )
+
+
+def _validate_admin_role_change_guards(
+    db: Session,
+    target_user: User,
+    current_user: User,
+    *,
+    next_role: str | None,
+    next_approval: str | None,
+) -> None:
+    """Enforces self-demotion, primary-admin, guest, and last-admin safety guards."""
+    if _is_guest_email(target_user.email):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Ephemeral guest sessions cannot be modified or promoted.",
+        )
+    if target_user.id == current_user.id:
+        if (next_role is not None and next_role != "admin") or (
+            next_approval == "pending"
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cannot demote or unapprove your own active admin account.",
+            )
+    is_target_approved_admin = (
+        target_user.role == "admin"
+        and getattr(target_user, "approval_status", "approved") == "approved"
+    )
+    will_lose_admin = (next_role is not None and next_role != "admin") or (
+        next_approval == "pending"
+    )
+    if is_target_approved_admin and will_lose_admin:
+        if (
+            settings.admin_email
+            and target_user.email.lower() == settings.admin_email.lower()
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cannot demote or unapprove the primary system admin account.",
+            )
+        if _count_approved_admins(db) <= 1:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cannot demote the last remaining approved admin account.",
+            )
 
 
 @router.patch("/users/{user_id}/role", response_model=UserAccountOut)
@@ -530,41 +681,15 @@ def update_user_role(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="User not found.",
         )
-    if _is_guest_email(user.email):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Ephemeral guest sessions cannot be modified or promoted.",
-        )
-    if user.id == current_user.id:
-        if (payload.role is not None and payload.role != "admin") or (
-            payload.approval_status == "pending"
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Cannot demote or unapprove your own active admin account.",
-            )
-    is_target_approved_admin = (
-        user.role == "admin"
-        and getattr(user, "approval_status", "approved") == "approved"
+    _validate_admin_role_change_guards(
+        db,
+        user,
+        current_user,
+        next_role=payload.role,
+        next_approval=payload.approval_status,
     )
-    will_lose_admin = (payload.role is not None and payload.role != "admin") or (
-        payload.approval_status == "pending"
-    )
-    if is_target_approved_admin and will_lose_admin:
-        if (
-            settings.admin_email
-            and user.email.lower() == settings.admin_email.lower()
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Cannot demote or unapprove the primary system admin account.",
-            )
-        if _count_approved_admins(db) <= 1:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Cannot demote the last remaining approved admin account.",
-            )
 
+    was_approved = getattr(user, "approval_status", "approved") == "approved"
     if payload.role is not None:
         user.role = payload.role
     if payload.approval_status is not None:
@@ -574,6 +699,11 @@ def update_user_role(
         and getattr(user, "approval_status", "approved") == "pending"
     ):
         user.approval_status = "approved"
+
+    if user.approval_status == "approved" and not was_approved:
+        user.approved_by = current_user.email
+        user.approved_at = datetime.now(timezone.utc)
+    user.permissions_version = int(getattr(user, "permissions_version", 1) or 1) + 1
 
     try:
         db.commit()
@@ -585,7 +715,166 @@ def update_user_role(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Database error while updating user account.",
         ) from exc
-    return _serialize_user_account(user)
+    perm_stats, total_sheets = _compute_permission_stats(db, [user.id])
+    return _serialize_user_account(
+        user, perm_stats=perm_stats, total_sheets=total_sheets
+    )
+
+
+def _build_user_permissions_response(
+    db: Session,
+    user: User,
+) -> UserSheetPermissionsResponse:
+    links = db.query(SheetLink).order_by(SheetLink.created_at.asc()).all()
+    existing_perms = {
+        p.sheet_link_id: p
+        for p in db.query(UserSheetPermission)
+        .filter(UserSheetPermission.user_id == user.id)
+        .all()
+    }
+    is_admin_full = (
+        user.role == "admin"
+        and getattr(user, "approval_status", "approved") == "approved"
+    )
+    items: list[UserSheetPermissionItem] = []
+    for link in links:
+        perm = existing_perms.get(link.id)
+        items.append(
+            UserSheetPermissionItem(
+                sheet_link_id=link.id,
+                workbook_title=link.workbook_title,
+                mention_key=link.mention_key,
+                tabs_summary=link.tabs_summary,
+                row_count=link.row_count,
+                can_view_names=True if is_admin_full else bool(perm and perm.can_view_names),
+                can_view_other_info=True if is_admin_full else bool(perm and perm.can_view_other_info),
+                updated_by=(perm.updated_by if perm else ""),
+                updated_at=(
+                    perm.updated_at.isoformat()
+                    if (perm is not None and perm.updated_at is not None)
+                    else None
+                ),
+            )
+        )
+    perm_stats, total_sheets = _compute_permission_stats(db, [user.id])
+    return UserSheetPermissionsResponse(
+        user=_serialize_user_account(
+            user, perm_stats=perm_stats, total_sheets=total_sheets
+        ),
+        is_admin_full_access=is_admin_full,
+        sheets=items,
+    )
+
+
+@router.get(
+    "/users/{user_id}/permissions",
+    response_model=UserSheetPermissionsResponse,
+)
+def get_user_sheet_permissions(
+    user_id: str,
+    db: Session = Depends(get_db),
+) -> UserSheetPermissionsResponse:
+    """Returns the per-sheet Names & Other Info checkbox matrix for a specific user."""
+    user = db.query(User).filter(User.id == user_id).first()
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="User not found.",
+        )
+    if _is_guest_email(user.email):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Ephemeral guest sessions cannot have sheet permissions configured.",
+        )
+    return _build_user_permissions_response(db, user)
+
+
+@router.put(
+    "/users/{user_id}/permissions",
+    response_model=UserSheetPermissionsResponse,
+)
+def update_user_sheet_permissions(
+    user_id: str,
+    payload: UpdateUserSheetPermissionsRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_admin),
+) -> UserSheetPermissionsResponse:
+    """Atomically updates a user's per-sheet Names / Other Info checkboxes, optional approval, and optional role."""
+    user = db.query(User).filter(User.id == user_id).first()
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="User not found.",
+        )
+
+    next_approval = (
+        "approved"
+        if payload.approve_user is True
+        else ("pending" if payload.approve_user is False else None)
+    )
+    _validate_admin_role_change_guards(
+        db,
+        user,
+        current_user,
+        next_role=payload.role,
+        next_approval=next_approval,
+    )
+
+    valid_sheet_ids = {row[0] for row in db.query(SheetLink.id).all()}
+    existing_map = {
+        p.sheet_link_id: p
+        for p in db.query(UserSheetPermission)
+        .filter(UserSheetPermission.user_id == user.id)
+        .all()
+    }
+    now = datetime.now(timezone.utc)
+
+    for entry in payload.permissions:
+        sid = entry.sheet_link_id.strip()
+        if sid not in valid_sheet_ids:
+            continue
+        existing = existing_map.get(sid)
+        if existing is not None:
+            existing.can_view_names = bool(entry.can_view_names)
+            existing.can_view_other_info = bool(entry.can_view_other_info)
+            existing.updated_by = current_user.email
+            existing.updated_at = now
+        elif entry.can_view_names or entry.can_view_other_info:
+            db.add(
+                UserSheetPermission(
+                    user_id=user.id,
+                    sheet_link_id=sid,
+                    can_view_names=bool(entry.can_view_names),
+                    can_view_other_info=bool(entry.can_view_other_info),
+                    updated_by=current_user.email,
+                    updated_at=now,
+                )
+            )
+
+    was_approved = getattr(user, "approval_status", "approved") == "approved"
+    if payload.role is not None:
+        user.role = payload.role
+    if next_approval is not None:
+        user.approval_status = next_approval
+    if user.approval_status == "approved" and not was_approved:
+        user.approved_by = current_user.email
+        user.approved_at = now
+    user.permissions_version = int(getattr(user, "permissions_version", 1) or 1) + 1
+
+    try:
+        db.commit()
+        db.refresh(user)
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.error(
+            "Database error updating sheet permissions for user %s: %s", user_id, exc
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Database error while saving user sheet permissions.",
+        ) from exc
+
+    return _build_user_permissions_response(db, user)
 
 
 @router.delete("/users/{user_id}", response_model=DeleteUserResponse)

@@ -44,7 +44,7 @@ from app.sheet_analytics import (
     is_unencoded_template_row,
     prepare_workbooks,
 )
-from app.sheets_service import sheet_service
+from app.sheets_service import UserSheetAccessPolicy, sheet_service
 
 logger = logging.getLogger(__name__)
 
@@ -102,6 +102,7 @@ class ChatStreamRequestContext:
     implicit_feedback_flagged: bool = False
     implicit_self_audit_hint: str = ""
     active_workbook_keys: tuple[str, ...] = ()
+    access_policy: UserSheetAccessPolicy | None = None
     on_knowledge_used: Callable[[list[str]], None] | None = None
     on_retrieval_trace: OnRetrievalTrace | None = None
     on_complete: OnStreamComplete | None = None
@@ -335,9 +336,12 @@ def _build_local_sheet_answer(
     context_tabs: Sequence[str] | None = None,
     recent_history: tuple[tuple[str, str], ...] = (),
     prior_workbook_scopes: Sequence[str] = (),
+    access_policy: UserSheetAccessPolicy | None = None,
 ) -> str:
     """Synthesizes a concise, clean response from RBAC-filtered Google Sheet rows when offline (never dumping raw prompt analytics)."""
-    workbooks = sheet_service.get_workbooks_for_role(role=role)
+    workbooks = sheet_service.get_workbooks_for_role(
+        role=role, access_policy=access_policy
+    )
     prior_user_turns = [
         text for sender, text in recent_history if sender == "user" and text.strip()
     ]
@@ -373,17 +377,22 @@ def _build_local_sheet_answer(
             workbooks = matched_wbs
 
     if not workbooks:
+        if access_policy is not None and access_policy.is_knowledge_only:
+            return (
+                "Your account currently has Knowledge-Only access (0 connected Google Sheets) while awaiting Admin approval. "
+                "You can still ask general DOH-TRCLU policy, fee, program, or medical questions."
+            )
         return (
-            "No accessible Google Sheets are connected for your current role. "
-            "Open **Connect Google Sheets** to paste a shared Google Sheet link (`https://docs.google.com/spreadsheets/d/...`)."
+            "No accessible Google Sheets are connected for your current account permissions."
         )
 
     if sheet_service.is_dashboard_request(prompt or ""):
-        all_safe_wbs, all_prepared, all_indexes = sheet_service._get_role_bundle(role=role)
+        all_safe_wbs, all_prepared, all_indexes = sheet_service._get_role_bundle(
+            role=role, access_policy=access_policy
+        )
         if not all_safe_wbs:
             return (
-                "No accessible Google Sheets are connected for your current role. "
-                "Open **Connect Google Sheets** to paste a shared Google Sheet link (`https://docs.google.com/spreadsheets/d/...`)."
+                "No accessible Google Sheets are connected for your current account permissions."
             )
         (
             scoped_wbs,
@@ -454,7 +463,9 @@ def _build_local_sheet_answer(
         wb_matches = 0
         for idx, row in enumerate(rows):
             haystack = " ".join(
-                f"{k} {v}".lower() for k, v in row.items() if str(v).strip()
+                f"{k} {v}".lower()
+                for k, v in row.items()
+                if str(v).strip() and k != "_Anon_Person_Id"
             )
             score = (
                 sum(1 for term in terms if term in haystack)
@@ -468,7 +479,7 @@ def _build_local_sheet_answer(
                     pairs = [
                         f"**{compact_header_label(k, 28)}**: {safe_v}"
                         for k, v in row.items()
-                        if (safe_v := sanitize_cell_label(v, 60))
+                        if k != "_Anon_Person_Id" and (safe_v := sanitize_cell_label(v, 60))
                     ][:8]
                     detail_text = " · ".join(pairs) if pairs else "Matched row"
                     matched_entries.append(
@@ -969,6 +980,7 @@ def _stream_fast_generate_content(
                 numeric_column=str(args.get("numeric_column", "") or ""),
                 compare_period_a=str(args.get("compare_period_a", "") or ""),
                 compare_period_b=str(args.get("compare_period_b", "") or ""),
+                access_policy=ctx.access_policy,
             )
             if tool_call_counter is not None:
                 tool_call_counter[0] += 1
@@ -1254,6 +1266,7 @@ def _finalize_sse_done_event(
         svc=sheet_service,
         is_dashboard=("```dashboard" in full_text.lower()),
         is_chart=("```chart" in full_text.lower()),
+        access_policy=resolved.access_policy,
     )
     if follow_ups:
         done_payload["follow_ups"] = follow_ups
@@ -1325,6 +1338,7 @@ def generate_chat_sse_stream(
             prior_workbook_scopes=resolved.prior_workbook_scopes,
             verify_mode=resolved.verify_mode,
             implicit_feedback_flagged=resolved.implicit_feedback_flagged,
+            access_policy=resolved.access_policy,
         )
         if direct_hit is not None:
             yield format_sse_event({"type": "text", "content": direct_hit.text})
@@ -1352,6 +1366,7 @@ def generate_chat_sse_stream(
         query=resolved.prompt,
         recent_history=resolved.recent_history,
         prior_workbook_scopes=resolved.prior_workbook_scopes,
+        access_policy=resolved.access_policy,
     )
     system_instruction = prompt_result.prompt
     matched_knowledge_ids = list(prompt_result.matched_knowledge_ids)
@@ -1392,6 +1407,11 @@ def generate_chat_sse_stream(
             eff_model,
             fast_api=eff_model in {FLASH_LITE_MODEL, FLASH_REASONING_MODEL},
         )
+        perm_fp = (
+            resolved.access_policy.fingerprint()
+            if resolved.access_policy is not None
+            else (resolved.role or "user").strip().lower()
+        )
         cache_key = ResponseCacheKey(
             role=(resolved.role or "user").strip().lower(),
             sheet_cache_version=sheet_ver_before,
@@ -1402,6 +1422,7 @@ def generate_chat_sse_stream(
             active_workbook_keys=prompt_result.active_workbook_keys,
             wants_expanded=sheet_service.wants_expanded_format(resolved.prompt),
             api_key_fingerprint=fingerprint_api_key(api_key),
+            permission_fingerprint=perm_fp,
         )
         cached_entry = exact_response_cache.get_semantic(cache_key)
         if cached_entry is not None:
@@ -1461,6 +1482,7 @@ def generate_chat_sse_stream(
                     context_tabs=resolved.context_tabs,
                     recent_history=resolved.recent_history,
                     prior_workbook_scopes=resolved.prior_workbook_scopes,
+                    access_policy=resolved.access_policy,
                 )
                 fallback_text = (
                     local_ans
@@ -1483,6 +1505,7 @@ def generate_chat_sse_stream(
             context_tabs=resolved.context_tabs,
             recent_history=resolved.recent_history,
             prior_workbook_scopes=resolved.prior_workbook_scopes,
+            access_policy=resolved.access_policy,
         )
         accumulated_text.append(fallback_text)
         yield format_sse_event({"type": "text", "content": fallback_text})

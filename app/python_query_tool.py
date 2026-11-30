@@ -20,11 +20,12 @@ from app.sheet_analytics import (
     _normalize_sex,
     compact_header_label,
     extract_query_time_filter,
+    has_person_identity_for_rows,
     is_non_empty_entry,
     match_institutional_database,
     resolve_split_name_columns,
 )
-from app.sheets_service import SheetService
+from app.sheets_service import SheetService, UserSheetAccessPolicy
 from app.spell_normalizer import damerau_levenshtein
 
 _AUTHORIZED_RESIDENTIAL_BEDS = 106
@@ -120,9 +121,9 @@ def _summarize_rows(
     numeric_column: str = "",
 ) -> dict[str, Any]:
     schema = prep.schema
-    has_name = bool(schema.primary_name or resolve_split_name_columns(schema.headers) is not None)
+    has_name = has_person_identity_for_rows(rows, schema)
     unique_count = (
-        len(_collect_scope_clients(rows, schema.primary_name, schema.headers))
+        len(_collect_scope_clients(list(rows), schema.primary_name, schema.headers))
         if (has_name and rows)
         else 0
     )
@@ -185,9 +186,12 @@ def run_filtered_sheet_query(
     numeric_column: str = "",
     compare_period_a: str = "",
     compare_period_b: str = "",
+    access_policy: UserSheetAccessPolicy | None = None,
 ) -> dict[str, Any]:
     """Executes an RBAC-safe, read-only multi-filter & comparison query strictly over permitted PreparedWorkbooks."""
-    safe_wbs, prepared_wbs, _ = svc._get_role_bundle(role=role)
+    safe_wbs, prepared_wbs, _ = svc._get_role_bundle(
+        role=role, access_policy=access_policy
+    )
     if not safe_wbs:
         return {"error": "No workbooks permitted for this user role."}
 
@@ -322,13 +326,14 @@ def generate_contextual_followups(
     svc: SheetService,
     is_dashboard: bool = False,
     is_chart: bool = False,
+    access_policy: UserSheetAccessPolicy | None = None,
 ) -> list[str]:
     """Deterministically generates 2-3 high-value 1-click follow-up prompts (0 LLM tokens)."""
     prompt_low = (prompt or "").lower()
     suggestions: list[str] = []
 
     if active_workbook_keys:
-        safe_wbs = svc.get_workbooks_for_role(role=role)
+        safe_wbs = svc.get_workbooks_for_role(role=role, access_policy=access_policy)
         target_key = active_workbook_keys[0].lower().lstrip("@")
         matched_wb = next(
             (wb for wb in safe_wbs if str(wb.get("mentionKey", "")).lower() == target_key),
@@ -424,9 +429,12 @@ def build_daily_clinical_pulse(
     *,
     svc: SheetService,
     role: str,
+    access_policy: UserSheetAccessPolicy | None = None,
 ) -> list[dict[str, Any]]:
     """Computes live RBAC-filtered operational alerts across connected sheets in <20ms (0 LLM tokens)."""
-    safe_wbs, prepared_wbs, _ = svc._get_role_bundle(role=role)
+    safe_wbs, prepared_wbs, _ = svc._get_role_bundle(
+        role=role, access_policy=access_policy
+    )
     alerts: list[dict[str, Any]] = []
     now = datetime.now(timezone.utc)
 
@@ -448,7 +456,7 @@ def build_daily_clinical_pulse(
 
         # 1. Residential Bed Occupancy check (106 authorized beds: 100M / 6F)
         if db_num == 6:
-            has_name = bool(schema.primary_name or resolve_split_name_columns(schema.headers))
+            has_name = has_person_identity_for_rows(rows, schema)
             active_patients = (
                 len(_collect_scope_clients(rows, schema.primary_name, schema.headers))
                 if has_name
@@ -495,7 +503,7 @@ def build_daily_clinical_pulse(
                 )
 
         # 3. Duplicate name / multi-entry ratio check (for person registries)
-        has_name = bool(schema.primary_name or resolve_split_name_columns(schema.headers))
+        has_name = has_person_identity_for_rows(rows, schema)
         if has_name and len(rows) >= 5 and db_num in {1, 4, 6, 11, 12}:
             uniq = len(_collect_scope_clients(rows, schema.primary_name, schema.headers))
             dup_gap = len(rows) - uniq
@@ -506,7 +514,11 @@ def build_daily_clinical_pulse(
                         "severity": "info",
                         "title": f"{wb_title}: {uniq:,} unique individuals across {len(rows):,} rows",
                         "detail": f"{dup_gap:,} repeat/multi-visit entries detected in @{mention_key}.",
-                        "suggested_prompt": f"Check duplicate or repeat entries in @{mention_key}",
+                        "suggested_prompt": (
+                            f"Summarize repeat entry counts in @{mention_key}"
+                            if wb.get("_namesRedacted")
+                            else f"Check duplicate or repeat entries in @{mention_key}"
+                        ),
                         "workbook_scope": mention_key,
                     }
                 )

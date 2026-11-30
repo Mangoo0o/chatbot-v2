@@ -18,7 +18,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, selectinload
 
-from app.auth import get_current_user, get_effective_role
+from app.auth import build_user_sheet_access_policy, get_current_user, get_effective_role
 from app.database import get_db
 from app.gemini_service import ChatStreamRequestContext, generate_chat_sse_stream
 from app.knowledge_service import knowledge_service
@@ -35,7 +35,7 @@ from app.routes.admin_routes import (
     refresh_sheet_links_from_google,
     sync_memory_cache_from_db,
 )
-from app.sheets_service import sheet_service
+from app.sheets_service import UserSheetAccessPolicy, sheet_service
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/chat", tags=["chat"])
@@ -169,12 +169,15 @@ def list_permitted_sheets(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> SheetLinksResponse:
-    """Lists RBAC-filtered Google Sheet metadata permitted for the authenticated user."""
+    """Lists RBAC- and per-user-permission-filtered Google Sheet metadata permitted for the authenticated user."""
     if sheet_service.get_cached_workbook_count() == 0:
         sync_memory_cache_from_db(db)
     effective_role = get_effective_role(current_user)
-    workbooks = sheet_service.get_workbooks_for_role(role=effective_role)
-    if effective_role != "admin":
+    policy = build_user_sheet_access_policy(db, current_user)
+    workbooks = sheet_service.get_workbooks_for_role(
+        role=effective_role, access_policy=policy
+    )
+    if not policy.is_admin:
         workbooks = [
             {
                 **wb,
@@ -215,13 +218,35 @@ def _load_thread_feedback_maps(
     return explicit_map, reason_map, implicit_set
 
 
+def _is_message_visible_for_policy(
+    msg: Message,
+    caller_rank: int,
+    policy: UserSheetAccessPolicy,
+    current_perm_fp: str,
+) -> bool:
+    if policy.is_admin:
+        return True
+    if _ROLE_PRIVILEGE_RANK.get(msg.role_at_turn, 3) > caller_rank:
+        return False
+    msg_fp = (getattr(msg, "perm_fingerprint", "") or "").strip()
+    if msg_fp == "admin":
+        return False
+    if policy.is_knowledge_only:
+        return msg_fp in {"", "knowledge_only"}
+    if msg_fp and msg_fp not in {current_perm_fp, "knowledge_only"}:
+        return False
+    return True
+
+
 @router.get("/threads", response_model=ThreadListResponse)
 def list_threads(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> ThreadListResponse:
-    """Lists saved conversations strictly owned by and role-permitted for the authenticated user."""
+    """Lists saved conversations strictly owned by and permission-permitted for the authenticated user."""
     effective_role = get_effective_role(current_user)
+    policy = build_user_sheet_access_policy(db, current_user)
+    perm_fp = policy.fingerprint()
     caller_rank = _ROLE_PRIVILEGE_RANK.get(effective_role, 1)
     conversations = (
         db.query(Conversation)
@@ -254,7 +279,7 @@ def list_threads(
                     implicitFlagged=(msg.id in implicit_set),
                 )
                 for msg in conv.messages
-                if _ROLE_PRIVILEGE_RANK.get(msg.role_at_turn, 3) <= caller_rank
+                if _is_message_visible_for_policy(msg, caller_rank, policy, perm_fp)
             ],
         )
         for conv in conversations
@@ -302,6 +327,7 @@ def _persist_assistant_turn(
     new_interaction_id: str | None,
     trace: TurnRetrievalTrace,
     user_created_at: datetime | None = None,
+    perm_fingerprint: str = "",
 ) -> str | None:
     """Persists the completed assistant reply and retrieval trace safely."""
     if not full_text.strip():
@@ -324,6 +350,7 @@ def _persist_assistant_turn(
                 sender="assistant",
                 text=full_text,
                 role_at_turn=effective_role,
+                perm_fingerprint=perm_fingerprint,
                 trace_metadata_json=trace.to_json(),
                 created_at=assistant_ts,
             )
@@ -372,9 +399,10 @@ def _fetch_recent_conversation_messages(
     conv_id: str,
     effective_role: str,
     *,
+    perm_fingerprint: str = "",
     limit: int = 12,
 ) -> tuple[list[Message], bool]:
-    """Loads only the latest `limit` messages plus an O(1) cross-role existence check (avoids unbounded thread loads)."""
+    """Loads only the latest `limit` messages plus an O(1) cross-role/permission-change existence check."""
     recent_desc = (
         db.query(Message)
         .filter(Message.conversation_id == conv_id)
@@ -383,24 +411,37 @@ def _fetch_recent_conversation_messages(
         .all()
     )
     prior_msgs = list(reversed(recent_desc))
-    role_changed = any(msg.role_at_turn != effective_role for msg in prior_msgs)
-    if not role_changed and len(prior_msgs) == limit:
-        role_changed = (
+
+    def _msg_perm_mismatch(msg: Message) -> bool:
+        if msg.role_at_turn != effective_role:
+            return True
+        msg_fp = (getattr(msg, "perm_fingerprint", "") or "").strip()
+        return bool(perm_fingerprint and msg_fp and msg_fp != perm_fingerprint)
+
+    role_or_perm_changed = any(_msg_perm_mismatch(msg) for msg in prior_msgs)
+    if not role_or_perm_changed and len(prior_msgs) == limit:
+        role_or_perm_changed = (
             db.query(Message.id)
             .filter(
                 Message.conversation_id == conv_id,
-                Message.role_at_turn != effective_role,
+                (Message.role_at_turn != effective_role)
+                | (
+                    (Message.perm_fingerprint != "")
+                    & (Message.perm_fingerprint != perm_fingerprint)
+                ),
             )
             .first()
             is not None
         )
-    return prior_msgs, role_changed
+    return prior_msgs, role_or_perm_changed
 
 
 def _resolve_connected_target_keys(
     message: str,
     context_tabs: list[str],
     role: str,
+    *,
+    access_policy: UserSheetAccessPolicy | None = None,
 ) -> set[str]:
     """Resolves @mentions and context_tabs strictly to canonical workbook `mentionKey`s."""
     inline_mentions = re.findall(r"(?<![\w.])@([a-zA-Z0-9_-]+)", message or "")
@@ -412,7 +453,9 @@ def _resolve_connected_target_keys(
     if not raw_targets:
         return set()
     resolved: set[str] = set()
-    for m_key, w_title in sheet_service.get_workbook_metadata_for_role(role=role):
+    for m_key, w_title in sheet_service.get_workbook_metadata_for_role(
+        role=role, access_policy=access_policy
+    ):
         if m_key and (
             m_key.lower() in raw_targets
             or (w_title and w_title.lower() in raw_targets)
@@ -538,6 +581,8 @@ def _prepare_chat_caches_and_sheets(
     context_tabs: list[str],
     effective_role: str,
     is_admin_force_sync: bool,
+    *,
+    access_policy: UserSheetAccessPolicy | None = None,
 ) -> set[str]:
     if sheet_service.get_cached_workbook_count() == 0:
         sync_memory_cache_from_db(db)
@@ -549,7 +594,7 @@ def _prepare_chat_caches_and_sheets(
         reference_docs_service.sync_from_db(db)
 
     mentioned_sheets = _resolve_connected_target_keys(
-        message, context_tabs, effective_role
+        message, context_tabs, effective_role, access_policy=access_policy
     )
     if is_admin_force_sync:
         refresh_sheet_links_from_google(db, target_keys=mentioned_sheets or None)
@@ -561,9 +606,20 @@ def _prepare_chat_caches_and_sheets(
 def _extract_prior_workbook_scopes(
     prior_msgs: list[Message],
     effective_role: str,
+    *,
+    perm_fingerprint: str = "",
 ) -> tuple[str, ...]:
-    """Recovers the immediately preceding role-safe turn's active workbook scope from persisted trace metadata."""
-    role_msgs = [msg for msg in prior_msgs if msg.role_at_turn == effective_role]
+    """Recovers the immediately preceding permission-safe turn's active workbook scope from persisted trace metadata."""
+    role_msgs = [
+        msg
+        for msg in prior_msgs
+        if msg.role_at_turn == effective_role
+        and (
+            not perm_fingerprint
+            or not (getattr(msg, "perm_fingerprint", "") or "").strip()
+            or msg.perm_fingerprint == perm_fingerprint
+        )
+    ]
     if not role_msgs:
         return ()
     last_msg = role_msgs[-1]
@@ -588,15 +644,22 @@ def stream_chat(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> StreamingResponse:
-    """Streams a Gemini 3.8 Flash response over SSE with hidden thinking and RBAC filtering."""
+    """Streams a Gemini 3.8 Flash response over SSE with hidden thinking and per-user RBAC filtering."""
     _enforce_stream_rate_limit(current_user.id)
     effective_role = get_effective_role(current_user)
-    is_admin_verify = effective_role == "admin" and payload.verify_mode
-    is_admin_force_sync = effective_role == "admin" and (
+    access_policy = build_user_sheet_access_policy(db, current_user)
+    perm_fp = access_policy.fingerprint()
+    is_admin_verify = access_policy.is_admin and payload.verify_mode
+    is_admin_force_sync = access_policy.is_admin and (
         payload.force_sync or payload.verify_mode
     )
     mentioned_sheets = _prepare_chat_caches_and_sheets(
-        db, payload.message, payload.context_tabs, effective_role, is_admin_force_sync
+        db,
+        payload.message,
+        payload.context_tabs,
+        effective_role,
+        is_admin_force_sync,
+        access_policy=access_policy,
     )
 
     thread_id = payload.thread_id.strip() or f"thread-{uuid.uuid4()}"
@@ -607,10 +670,11 @@ def stream_chat(
         message=payload.message,
     )
     conv_id = conv.id
-    prior_msgs, role_changed = _fetch_recent_conversation_messages(
+    prior_msgs, role_or_perm_changed = _fetch_recent_conversation_messages(
         db=db,
         conv_id=conv_id,
         effective_role=effective_role,
+        perm_fingerprint=perm_fp,
         limit=12,
     )
     saved_prev_int_id = conv.previous_interaction_id
@@ -618,8 +682,14 @@ def stream_chat(
         (msg.sender, msg.text)
         for msg in prior_msgs
         if msg.role_at_turn == effective_role
+        and (
+            not (getattr(msg, "perm_fingerprint", "") or "").strip()
+            or msg.perm_fingerprint == perm_fp
+        )
     )[-12:]
-    prior_workbook_scopes = _extract_prior_workbook_scopes(prior_msgs, effective_role)
+    prior_workbook_scopes = _extract_prior_workbook_scopes(
+        prior_msgs, effective_role, perm_fingerprint=perm_fp
+    )
 
     implicit_flagged, implicit_hint = (
         (False, "")
@@ -630,7 +700,7 @@ def stream_chat(
     )
     prev_interaction_id = (
         None
-        if (role_changed or is_admin_verify or implicit_flagged)
+        if (role_or_perm_changed or is_admin_verify or implicit_flagged)
         else saved_prev_int_id
     )
 
@@ -652,6 +722,7 @@ def stream_chat(
             sender="user",
             text=stored_user_text,
             role_at_turn=effective_role,
+            perm_fingerprint=perm_fp,
             trace_metadata_json=user_trace_json,
             created_at=user_created_at,
         )
@@ -700,6 +771,7 @@ def stream_chat(
         previous_answer=payload.previous_answer if is_admin_verify else "",
         implicit_feedback_flagged=implicit_flagged,
         implicit_self_audit_hint=implicit_hint,
+        access_policy=access_policy,
         on_knowledge_used=lambda ids: knowledge_service.record_usage(db_bind, ids),
         on_retrieval_trace=_capture_trace,
         on_complete=lambda text, int_id: _persist_assistant_turn(
@@ -711,6 +783,7 @@ def stream_chat(
             int_id,
             trace_holder[0],
             user_created_at=user_created_at,
+            perm_fingerprint=perm_fp,
         ),
     )
 

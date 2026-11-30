@@ -32,6 +32,7 @@ from app.sheet_analytics import (
     _is_non_service_helper_column,
     _normalize_sex,
     compact_header_label,
+    has_person_identity_for_rows,
     extract_canonical_person_name,
     is_non_empty_entry,
     parse_full_date,
@@ -349,9 +350,7 @@ def build_base_kpis(
     """Builds generic fallback KPIs respecting official TRC Patients vs. Clients terminology."""
     noun = entity_label(db_number, plural=True)
     kpis: list[dict[str, str]] = [{"label": "Active Records", "value": f"{len(rows):,}"}]
-    has_names = bool(
-        schema.primary_name or resolve_split_name_columns(schema.headers) is not None
-    )
+    has_names = has_person_identity_for_rows(rows, schema)
     uniq = (
         len(_collect_scope_clients(rows, schema.primary_name, schema.headers))
         if has_names
@@ -373,9 +372,7 @@ def build_demographics_preset(
 ) -> PresetResult:
     """Official COH-IC-010-0 Monthly Statistics Demographics preset (up to 8 official panels)."""
     noun = entity_label(db_number, plural=True)
-    has_names = bool(
-        schema.primary_name or resolve_split_name_columns(schema.headers) is not None
-    )
+    has_names = has_person_identity_for_rows(rows, schema)
     uniq = (
         len(_collect_scope_clients(rows, schema.primary_name, schema.headers))
         if has_names
@@ -424,9 +421,7 @@ def build_residential_preset(
 ) -> PresetResult:
     """DB #6 Form 4 - Residential preset aligned to Monthly Major Services-19.pdf Page 1 (COH-IC-011-0)."""
     _ = all_rows
-    has_names = bool(
-        schema.primary_name or resolve_split_name_columns(schema.headers) is not None
-    )
+    has_names = has_person_identity_for_rows(rows, schema)
     uniq = (
         len(_collect_scope_clients(rows, schema.primary_name, schema.headers))
         if has_names
@@ -537,9 +532,7 @@ def build_opd_aftercare_preset(
     all_rows: Sequence[dict[str, str]] | None = None,
 ) -> PresetResult:
     """DB #5 Form 3 - OPD/AP preset aligned to Monthly Major Services-19.pdf Pages 2 & 3 (COH-IC-011-0)."""
-    has_names = bool(
-        schema.primary_name or resolve_split_name_columns(schema.headers) is not None
-    )
+    has_names = has_person_identity_for_rows(rows, schema)
     uniq = (
         len(_collect_scope_clients(rows, schema.primary_name, schema.headers))
         if has_names

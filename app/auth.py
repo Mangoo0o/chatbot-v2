@@ -11,7 +11,8 @@ from sqlalchemy.orm import Session
 
 from app.config import ALLOWED_JWT_ALGORITHMS, settings
 from app.database import get_db
-from app.models import User
+from app.models import User, UserSheetPermission
+from app.sheets_service import UserSheetAccessPolicy
 
 
 def hash_password(plain_password: str) -> str:
@@ -109,8 +110,19 @@ def get_current_user(
     return user
 
 
+def is_guest_email(email: str) -> bool:
+    """Returns True for ephemeral guest clinician session accounts."""
+    normalized = (email or "").strip().lower()
+    return normalized.startswith("guest_") and (
+        normalized.endswith("@guest.hamaka.local")
+        or normalized.endswith("@guest.medaxis.local")
+    )
+
+
 def get_effective_role(user: User) -> str:
-    """Returns the user's effective RBAC role, downgrading unapproved accounts to 'user'."""
+    """Returns the user's effective RBAC role, downgrading unapproved or guest accounts to 'user'."""
+    if is_guest_email(getattr(user, "email", "")):
+        return "user"
     approval = (
         getattr(user, "approval_status", "approved") or "approved"
     ).strip().lower()
@@ -118,6 +130,61 @@ def get_effective_role(user: User) -> str:
         return "user"
     raw_role = (user.role or "user").strip().lower()
     return raw_role if raw_role in {"admin", "staff", "user"} else "user"
+
+
+def build_user_sheet_access_policy(
+    db: Session,
+    user: User,
+) -> UserSheetAccessPolicy:
+    """Builds the authoritative, fail-closed per-user Google Sheet access policy from DB."""
+    guest = is_guest_email(getattr(user, "email", ""))
+    approval = (
+        getattr(user, "approval_status", "approved") or "approved"
+    ).strip().lower()
+    effective_role = get_effective_role(user)
+    perm_ver = int(getattr(user, "permissions_version", 1) or 1)
+
+    if effective_role == "admin" and approval == "approved" and not guest:
+        return UserSheetAccessPolicy(
+            role="admin",
+            approval_status="approved",
+            is_guest=False,
+            grants=(),
+            permissions_version=perm_ver,
+        )
+
+    if guest or approval != "approved":
+        return UserSheetAccessPolicy(
+            role="user",
+            approval_status=approval,
+            is_guest=guest,
+            grants=(),
+            permissions_version=perm_ver,
+        )
+
+    rows = (
+        db.query(UserSheetPermission)
+        .filter(UserSheetPermission.user_id == user.id)
+        .all()
+    )
+    grants = tuple(
+        sorted(
+            (
+                str(r.sheet_link_id),
+                bool(r.can_view_names),
+                bool(r.can_view_other_info),
+            )
+            for r in rows
+            if r.can_view_names or r.can_view_other_info
+        )
+    )
+    return UserSheetAccessPolicy(
+        role=effective_role,
+        approval_status="approved",
+        is_guest=False,
+        grants=grants,
+        permissions_version=perm_ver,
+    )
 
 
 def require_admin(

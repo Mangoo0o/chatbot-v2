@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.auth import get_current_user, get_effective_role, require_admin
+from app.auth import build_user_sheet_access_policy, get_current_user, get_effective_role, require_admin
 from app.database import get_db
 from app.models import UploadedReferenceDoc, User
 from app.python_query_tool import build_daily_clinical_pulse
@@ -235,9 +235,13 @@ def get_admin_telemetry_and_pulse(
 
 @router.get("/api/chat/pulse", response_model=ChatPulseResponse)
 def get_role_clinical_pulse(
+    db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> ChatPulseResponse:
     """Returns strictly RBAC-filtered Daily Clinical Pulse alerts for the authenticated user."""
     effective_role = get_effective_role(current_user)
-    alerts = build_daily_clinical_pulse(svc=sheet_service, role=effective_role)
+    policy = build_user_sheet_access_policy(db, current_user)
+    alerts = build_daily_clinical_pulse(
+        svc=sheet_service, role=effective_role, access_policy=policy
+    )
     return ChatPulseResponse(alerts=[ClinicalPulseAlertOut(**a) for a in alerts])

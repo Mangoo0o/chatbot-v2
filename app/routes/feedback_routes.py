@@ -14,7 +14,7 @@ from sqlalchemy import case, func
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, selectinload
 
-from app.auth import get_current_user, get_effective_role, require_admin
+from app.auth import build_user_sheet_access_policy, get_current_user, get_effective_role, require_admin
 from app.database import get_db
 from app.ml_feedback_service import (
     FeedbackEntrySnapshot,
@@ -258,9 +258,11 @@ def _find_preceding_question_and_scope(
     resolved_wb = ""
     if m_wb:
         candidate = m_wb.group(1).strip().lower()
+        target_user = db.query(User).filter(User.id == target_msg.conversation.user_id).first() if target_msg.conversation and target_msg.conversation.user_id else None
+        policy = build_user_sheet_access_policy(db, target_user) if target_user is not None else None
         permitted_map = {
             str(wb.get("mentionKey", "")).strip().lower(): str(wb.get("mentionKey", "")).strip()
-            for wb in sheet_service.get_workbooks_for_role(role=effective_role)
+            for wb in sheet_service.get_workbooks_for_role(role=effective_role, access_policy=policy)
             if wb.get("mentionKey")
         }
         resolved_wb = permitted_map.get(candidate, "")

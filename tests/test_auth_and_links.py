@@ -442,6 +442,36 @@ def test_sheet_link_registry_sync_and_chat_sse_stream(monkeypatch) -> None:
         )
         assert add_mixed.status_code == 200
 
+        # Pending user receives 0 Google Sheets (Knowledge-Only Mode) until approved with sheet access
+        pending_res = client.get("/api/chat/sheets", headers=other_headers)
+        assert pending_res.status_code == 200
+        assert pending_res.json()["workbooks"] == []
+
+        # Admin approves other@medaxis.org and grants Full Access on MixedSheet
+        other_user_id = user_signup.json()["user"]["id"]
+        mixed_sheet_id = next(
+            wb["id"]
+            for wb in add_mixed.json()["workbooks"]
+            if wb["mentionKey"] == "MixedSheet"
+        )
+        grant_res = client.put(
+            f"/api/admin/users/{other_user_id}/permissions",
+            json={
+                "approve_user": True,
+                "role": "user",
+                "permissions": [
+                    {
+                        "sheet_link_id": mixed_sheet_id,
+                        "can_view_names": True,
+                        "can_view_other_info": True,
+                    }
+                ],
+            },
+            headers=admin_headers,
+        )
+        assert grant_res.status_code == 200
+        assert grant_res.json()["user"]["approval_status"] == "approved"
+
         redacted_res = client.get("/api/chat/sheets", headers=other_headers)
         assert redacted_res.status_code == 200
         redacted_wbs = redacted_res.json()["workbooks"]

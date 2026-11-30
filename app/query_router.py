@@ -420,7 +420,9 @@ def build_workbook_search_index(
     phonetics: set[str] = set()
     for row_idx, row in enumerate(active_rows):
         row_seen: set[str] = set()
-        for val in row.values():
+        for k, val in row.items():
+            if k == "_Anon_Person_Id":
+                continue
             raw = sanitize_cell_label(val, 160)
             if not raw:
                 continue

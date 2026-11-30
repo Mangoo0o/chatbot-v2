@@ -300,6 +300,14 @@ class WorkbookSchema:
             max_len,
         )
 
+    def extract_person_identity_key(self, row: dict[str, str]) -> str:
+        """Returns normalized person name or internal anonymous hash key strictly for unique-person counting."""
+        nm = self.extract_person_name(row)
+        if is_non_empty_entry(nm):
+            return _normalize_client_name(nm)
+        anon = str(row.get("_Anon_Person_Id", "") or "").strip()
+        return f"anon:{anon}" if anon else ""
+
     @property
     def primary_date(self) -> str | None:
         return self.date_cols[0] if self.date_cols else None
@@ -768,6 +776,8 @@ def is_unencoded_template_row(
     schema: WorkbookSchema,
 ) -> bool:
     """Detects unencoded Google Sheets template rows containing only dragged-down 1899/1900 zero-date formulas and dropdown defaults."""
+    if str(row.get("_Anon_Person_Id", "") or "").strip():
+        return False
     person_name = schema.extract_person_name(row)
     if person_name and is_non_empty_entry(person_name):
         return False
@@ -1098,15 +1108,30 @@ def _filter_rows_by_time(
     )
 
 
+def has_person_identity_for_rows(
+    rows: Sequence[dict[str, str]],
+    schema: WorkbookSchema,
+) -> bool:
+    """Returns True when rows carry either real person-name columns or internal anonymous dedup IDs."""
+    if schema.primary_name or resolve_split_name_columns(schema.headers) is not None:
+        return True
+    return any(bool(r.get("_Anon_Person_Id")) for r in rows)
+
+
 def _collect_scope_clients(
     rows: list[dict[str, str]],
     name_col: str | None,
     headers: Sequence[str] = (),
 ) -> dict[str, str]:
     use_split = bool(headers and resolve_split_name_columns(headers) is not None)
-    if not name_col and not use_split:
-        return {}
     scope_clients: dict[str, str] = {}
+    if not name_col and not use_split:
+        for r in rows:
+            anon_id = str(r.get("_Anon_Person_Id", "") or "").strip()
+            if anon_id:
+                # Empty display value guarantees anonymous IDs are counted via len() but NEVER printed as names
+                scope_clients.setdefault(f"anon:{anon_id}", "")
+        return scope_clients
     for r in rows:
         raw_n = (
             sanitize_prompt_label(extract_canonical_person_name(r, headers, name_col), 64)
@@ -1225,11 +1250,11 @@ def _build_sex_crosstab_lines(
     )
 
     name_col = schema.primary_name
-    has_person_name = bool(name_col or resolve_split_name_columns(schema.headers) is not None)
+    has_person_name = has_person_identity_for_rows(rows, schema)
     scope_clients = _collect_scope_clients(rows, name_col, schema.headers)
     if has_person_name:
         uniq_by_sex = [
-            f"{g}={len({_normalize_client_name(nm) for r in groups[g] if is_non_empty_entry(nm := schema.extract_person_name(r))})}"
+            f"{g}={len({pid for r in groups[g] if (pid := schema.extract_person_identity_key(r))})}"
             for g in group_order
         ]
         out.append("  Unique Clients by Sex: " + ", ".join(uniq_by_sex))
@@ -2206,16 +2231,15 @@ def _build_compact_subset_profile(
         return []
     lines: list[str] = []
     lines.extend(_profile_date_rollups(rows, schema.primary_date, include_forecast=False))
-    has_person_name = bool(
-        schema.primary_name or resolve_split_name_columns(schema.headers) is not None
-    )
+    has_person_name = has_person_identity_for_rows(rows, schema)
     total_unique = 0
     if has_person_name:
         uniq = _collect_scope_clients(rows, schema.primary_name, schema.headers)
         total_unique = len(uniq)
         if uniq:
-            sample = ", ".join(list(uniq.values())[:10])
-            suffix = f" (e.g., {sample})" if len(uniq) <= 10 else ""
+            display_names = [v for v in uniq.values() if v]
+            sample = ", ".join(display_names[:10])
+            suffix = f" (e.g., {sample})" if (display_names and len(display_names) <= 10) else ""
             lines.append(
                 f"  Unique Clients: {total_unique} unique clients across {len(rows)} matching rows{suffix}"
             )
@@ -2313,8 +2337,14 @@ def _profile_columns_for_intent(
             )
         )
 
+    names_redacted = bool(wb.get("_namesRedacted"))
     total_unique_clients = 0
-    if intent.wants_dossiers or intent.wants_full_summary or intent.wants_anomalies or is_time_slice:
+    if names_redacted:
+        if has_person_identity_for_rows(rows, schema):
+            total_unique_clients = len(
+                _collect_scope_clients(rows, schema.primary_name, schema.headers)
+            )
+    elif intent.wants_dossiers or intent.wants_full_summary or intent.wants_anomalies or is_time_slice:
         total_unique_clients, client_lines = _profile_client_attendance(
             rows,
             schema,
@@ -2326,7 +2356,7 @@ def _profile_columns_for_intent(
             _collect_scope_clients(rows, schema.primary_name, schema.headers)
         )
 
-    if intent.wants_risk and not is_time_slice:
+    if intent.wants_risk and not is_time_slice and not names_redacted:
         lines.extend(
             build_disengagement_risk_lines(
                 rows,
@@ -2337,10 +2367,10 @@ def _profile_columns_for_intent(
             )
         )
 
-    if not is_time_slice and (intent.wants_dossiers or intent.wants_full_summary):
+    if not is_time_slice and not names_redacted and (intent.wants_dossiers or intent.wants_full_summary):
         lines.extend(_build_client_dossiers(rows, schema))
 
-    if not is_time_slice and (intent.wants_rankings or intent.wants_full_summary):
+    if not is_time_slice and not names_redacted and (intent.wants_rankings or intent.wants_full_summary):
         lines.extend(_build_executive_rankings(rows, schema))
 
     if not is_time_slice and (
@@ -2514,6 +2544,8 @@ def _build_cross_workbook_client_summary(
                 wb.get("mentionKey", ""),
                 wb.get("lastSyncedAt", ""),
                 wb.get("accessScope", ""),
+                bool(wb.get("_namesRedacted")),
+                bool(wb.get("_namesOnly")),
                 tuple(wb.get("tabNames") or ()),
                 tuple(wb.get("headers") or ()),
                 _compute_rows_content_digest(
@@ -2528,6 +2560,10 @@ def _build_cross_workbook_client_summary(
         cached = _CROSS_WB_SUMMARY_CACHE.get(sig)
     if cached is not None:
         return list(cached)
+
+    # Never synthesize cross-workbook named rosters/footprints when any workbook has Names redacted
+    if any(bool(wb.get("_namesRedacted")) for wb in safe_workbooks):
+        return []
 
     clean_workbooks: list[dict[str, Any]] = []
     partitioned_wbs: list[tuple[str, WorkbookSchema, list[dict[str, str]]]] = []
@@ -2792,6 +2828,8 @@ def _get_cached_chat_static_workbook_lines(
         wb.get("mentionKey", ""),
         wb.get("lastSyncedAt", ""),
         wb.get("accessScope", ""),
+        bool(wb.get("_namesRedacted")),
+        bool(wb.get("_namesOnly")),
         tuple(wb.get("tabNames") or ()),
         len(rows),
         schema.headers,
@@ -2806,10 +2844,8 @@ def _get_cached_chat_static_workbook_lines(
     tab_rows: dict[str, list[dict[str, str]]] = defaultdict(list)
     for r in rows:
         tab_rows[sanitize_prompt_label(r.get("_Tab", ""), 48) or "Primary Tab"].append(r)
+    has_person_name = has_person_identity_for_rows(rows, schema)
     if len(tab_rows) > 1:
-        has_person_name = bool(
-            schema.primary_name or resolve_split_name_columns(schema.headers) is not None
-        )
         tab_summaries = [
             f"{t_name}: {len(t_list)} rows"
             + (
@@ -2824,13 +2860,14 @@ def _get_cached_chat_static_workbook_lines(
     lines.extend(
         _profile_date_rollups(rows, schema.primary_date, include_forecast=False)
     )
-    has_person_name = bool(
-        schema.primary_name or resolve_split_name_columns(schema.headers) is not None
-    )
     if has_person_name:
         uniq = _collect_scope_clients(rows, schema.primary_name, schema.headers)
         if uniq:
-            short_n = compact_header_label(schema.primary_name or "Full Name", 32)
+            short_n = (
+                "Anonymized Roster"
+                if wb.get("_namesRedacted")
+                else compact_header_label(schema.primary_name or "Full Name", 32)
+            )
             lines.append(
                 f"  Unique Clients in '{short_n}': {len(uniq)} unique clients across {len(rows)} rows"
             )
@@ -2851,7 +2888,7 @@ def _get_cached_chat_static_workbook_lines(
         )
         if has_person_name:
             uniq_by_sex = [
-                f"{g}={len({_normalize_client_name(nm) for r in groups[g] if is_non_empty_entry(nm := schema.extract_person_name(r))})}"
+                f"{g}={len({pid for r in groups[g] if (pid := schema.extract_person_identity_key(r))})}"
                 for g in order
             ]
             lines.append("  Unique Clients by Sex: " + ", ".join(uniq_by_sex))
@@ -2887,6 +2924,8 @@ def _get_cached_base_workbook_lines(
         wb.get("mentionKey", ""),
         wb.get("lastSyncedAt", ""),
         wb.get("accessScope", ""),
+        bool(wb.get("_namesRedacted")),
+        bool(wb.get("_namesOnly")),
         tuple(wb.get("tabNames") or ()),
         len(rows),
         schema.headers,
@@ -2902,9 +2941,7 @@ def _get_cached_base_workbook_lines(
     for r in rows:
         tab_rows[sanitize_prompt_label(r.get("_Tab", ""), 48) or "Primary Tab"].append(r)
     if len(tab_rows) > 1:
-        has_person_name = bool(
-            schema.primary_name or resolve_split_name_columns(schema.headers) is not None
-        )
+        has_person_name = has_person_identity_for_rows(rows, schema)
         tab_summaries = [
             f"{t_name}: {len(t_list)} rows"
             + (
@@ -2966,11 +3003,16 @@ def _build_compact_workbook_summary_lines(
             adapters,
         )
     )
-    if schema.primary_name or resolve_split_name_columns(schema.headers) is not None:
+    if has_person_identity_for_rows(rows, schema):
         uniq_clients = _collect_scope_clients(rows, schema.primary_name, schema.headers)
         if uniq_clients:
+            label = (
+                "Anonymized Roster"
+                if not schema.primary_name and resolve_split_name_columns(schema.headers) is None
+                else compact_header_label(schema.primary_name or "Full Name", 32)
+            )
             lines.append(
-                f"  Unique Clients in '{compact_header_label(schema.primary_name or 'Full Name', 32)}': {len(uniq_clients)} unique clients across {len(rows)} rows"
+                f"  Unique Clients in '{label}': {len(uniq_clients)} unique clients across {len(rows)} rows"
             )
     if schema.sex_col:
         sex_counts = Counter(

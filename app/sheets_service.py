@@ -9,11 +9,13 @@ import csv
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import functools
+import hashlib
 import html as html_lib
 import io
 import json
 import logging
 import re
+import secrets
 import threading
 import time
 from typing import Any, Callable
@@ -63,6 +65,10 @@ from app.sheet_analytics import (
     prepare_workbooks,
     row_matches_time_filter,
     sanitize_prompt_label,
+)
+from app.trc_worksheet_graph import (
+    extract_canonical_person_name,
+    resolve_split_name_columns,
 )
 
 logger = logging.getLogger(__name__)
@@ -474,6 +480,279 @@ _LEVEL_2_ALLOWED_WORKBOOK_SCOPES = _LEVEL_1_ALLOWED_WORKBOOK_SCOPES | frozenset(
     {"staff", "clinician", "clinical", "level_2", "lvl_2"}
 )
 
+_ANON_PERSON_SALT = secrets.token_hex(16)
+_PHARMACY_WORKBOOK_RE = re.compile(r"\b(?:pharmacy|inventory|medicine|drug\s+supply)\b", re.IGNORECASE)
+_SPLIT_NAME_EXACT_RE = re.compile(
+    r"^\s*(?:last\s+name|final\s+name|surname|family\s+name|first\s+name|given\s+name|"
+    r"middle\s+name|middle\s+initial|m\.?i\.?|name\s+extension|suffix|ext\.?)\s*$",
+    re.IGNORECASE,
+)
+_EXTENSION_ONLY_RE = re.compile(r"^\s*extension\s*$", re.IGNORECASE)
+_COMBINED_PERSON_NAME_RE = re.compile(
+    r"^\s*(?:(?:full|complete)\s+name|"
+    r"(?:client|patient|pwud|resident|enrollee|beneficiary)(?:'s|s)?(?:\s+(?:full\s+)?name)?|"
+    r"name\s+of\s+(?:the\s+)?(?:client|patient|pwud|resident|enrollee|beneficiary)s?|"
+    r"name)\s*$",
+    re.IGNORECASE,
+)
+_NON_PERSON_NAME_HINTS = (
+    "file", "ccf", "registry", "registration", "number", "no.", "id", "code",
+    "type", "status", "category", "class", "classification", "navigation",
+    "count", "total", "date", "age", "sex", "gender", "address", "province",
+    "municipality", "city", "barangay", "contact", "phone", "email", "birthday",
+    "birth", "dob", "fee", "price", "amount", "phase", "dorm", "program",
+    "service", "medicine", "drug", "generic", "brand", "item", "product",
+    "facility", "office", "section", "unit", "hospital", "clinic", "staff",
+    "doctor", "physician", "nurse", "encoder", "case manager", "counselor",
+    "social worker", "referrer", "referral", "guardian", "emergency",
+)
+_STRUCTURAL_ROSTER_COLS = frozenset({"_tab", "_program_block", "no", "no."})
+
+
+@dataclass(frozen=True, slots=True)
+class SheetAccessGrant:
+    """Per-sheet granular access grant for a single non-admin user."""
+
+    can_view_names: bool = False
+    can_view_other_info: bool = False
+
+    @property
+    def has_any_access(self) -> bool:
+        return self.can_view_names or self.can_view_other_info
+
+
+@dataclass(frozen=True, slots=True)
+class UserSheetAccessPolicy:
+    """Immutable, hashable per-user sheet policy enforcing approval gates and per-sheet checkboxes."""
+
+    role: str = "user"
+    approval_status: str = "approved"
+    is_guest: bool = False
+    grants: tuple[tuple[str, bool, bool], ...] = ()
+    permissions_version: int = 1
+
+    @property
+    def normalized_role(self) -> str:
+        raw = (self.role or "user").strip().lower()
+        return raw if raw in {"admin", "staff", "user"} else "user"
+
+    @property
+    def is_admin(self) -> bool:
+        return (
+            self.normalized_role == "admin"
+            and (self.approval_status or "").strip().lower() == "approved"
+            and not self.is_guest
+        )
+
+    @property
+    def is_knowledge_only(self) -> bool:
+        if self.is_admin:
+            return False
+        return self.is_guest or (self.approval_status or "").strip().lower() != "approved"
+
+    def grant_for_sheet(self, sheet_id: str) -> SheetAccessGrant:
+        if self.is_admin:
+            return SheetAccessGrant(can_view_names=True, can_view_other_info=True)
+        if self.is_knowledge_only or not sheet_id:
+            return SheetAccessGrant(can_view_names=False, can_view_other_info=False)
+        for sid, allow_names, allow_other in self.grants:
+            if sid == sheet_id:
+                return SheetAccessGrant(
+                    can_view_names=bool(allow_names),
+                    can_view_other_info=bool(allow_other),
+                )
+        return SheetAccessGrant(can_view_names=False, can_view_other_info=False)
+
+    def fingerprint(self) -> str:
+        """Stable cache/revocation key isolating users with different sheet/name permissions."""
+        if self.is_admin:
+            return "admin"
+        if self.is_knowledge_only:
+            return "knowledge_only"
+        active_grants = tuple(
+            sorted(
+                (sid, bool(n), bool(o))
+                for sid, n, o in self.grants
+                if n or o
+            )
+        )
+        raw = json.dumps([self.normalized_role, active_grants], separators=(",", ":"))
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+        return f"perm:{self.normalized_role}:{digest}"
+
+
+def _make_anonymous_person_id(canonical_name: str) -> str:
+    """Produces a non-reversible per-process salted token strictly for internal unique-person counting."""
+    norm = _WHITESPACE_RE.sub(" ", (canonical_name or "").strip().lower()).rstrip(".").strip()
+    if not norm:
+        return ""
+    return hashlib.blake2b(
+        f"{_ANON_PERSON_SALT}:{norm}".encode("utf-8"),
+        digest_size=8,
+    ).hexdigest()
+
+
+def is_person_name_column(
+    col_name: str,
+    *,
+    has_split_name_schema: bool = False,
+    is_pharmacy_sheet: bool = False,
+) -> bool:
+    """Returns True strictly for client/patient name columns (combined or split, including Helper_N copies)."""
+    raw = (col_name or "").strip()
+    if not raw or raw.startswith("_"):
+        return False
+    first_line = raw.splitlines()[0].strip()
+    cleaned = _HELPER_COL_SUFFIX_RE.sub("", first_line).strip()
+    if not cleaned:
+        return False
+    low = _WHITESPACE_RE.sub(" ", cleaned.lower()).strip()
+
+    if _SPLIT_NAME_EXACT_RE.match(low):
+        return True
+    if _EXTENSION_ONLY_RE.match(low):
+        return has_split_name_schema
+    if is_pharmacy_sheet and low == "name":
+        return False
+    if _COMBINED_PERSON_NAME_RE.match(low):
+        return True
+
+    # Catch multi-word variants like "Client's Full Name" or "Patient Name (Last, First)" while rejecting non-person headers
+    base_before_paren = low.split("(")[0].strip()
+    if _COMBINED_PERSON_NAME_RE.match(base_before_paren):
+        return True
+    if _SPLIT_NAME_EXACT_RE.match(base_before_paren):
+        return True
+    if any(hint in low for hint in _NON_PERSON_NAME_HINTS):
+        return False
+    return bool(
+        re.search(r"\b(?:client|patient|pwud|resident|enrollee|beneficiary)\b", low)
+        and "name" in low
+    )
+
+
+def filter_records_for_policy(
+    workbooks: list[dict[str, Any]],
+    role: str,
+    policy: UserSheetAccessPolicy | None = None,
+) -> list[dict[str, Any]]:
+    """Enforces Python-first RBAC: uses per-user per-sheet checkboxes when `policy` is given, else legacy role rules."""
+    if policy is None:
+        return filter_records_for_role(workbooks, role=role)
+    if policy.is_admin:
+        return copy.deepcopy(workbooks)
+    if policy.is_knowledge_only:
+        return []
+
+    normalized_role = "staff" if policy.normalized_role == "staff" else "user"
+    allowed_row_roles = (
+        _LEVEL_2_ALLOWED_ROW_ROLES
+        if normalized_role == "staff"
+        else _LEVEL_1_ALLOWED_ROW_ROLES
+    )
+
+    filtered_workbooks: list[dict[str, Any]] = []
+    for wb in workbooks:
+        sheet_id = str(wb.get("id") or "")
+        grant = policy.grant_for_sheet(sheet_id)
+        if not grant.has_any_access:
+            continue
+
+        raw_tabs: list[str] = [str(t) for t in (wb.get("tabNames") or [])]
+        allowed_tabs = [
+            t for t in raw_tabs if not _is_restricted_tab_name(t, role=normalized_role)
+        ]
+        if raw_tabs and not allowed_tabs:
+            continue
+
+        wb_title = str(wb.get("workbookTitle", ""))
+        mention_key = str(wb.get("mentionKey", ""))
+        is_pharmacy = bool(
+            _PHARMACY_WORKBOOK_RE.search(wb_title)
+            or _PHARMACY_WORKBOOK_RE.search(mention_key)
+        )
+        raw_headers: list[str] = list(wb.get("headers") or [])
+        has_split_names = resolve_split_name_columns(raw_headers) is not None
+        raw_schema = WorkbookSchema.from_headers(raw_headers)
+
+        name_col_set = {
+            h
+            for h in raw_headers
+            if is_person_name_column(
+                h,
+                has_split_name_schema=has_split_names,
+                is_pharmacy_sheet=is_pharmacy,
+            )
+        }
+
+        def _col_allowed(col_key: str) -> bool:
+            if col_key == "_Anon_Person_Id":
+                return False
+            if _is_restricted_column_for_role(col_key, role=normalized_role):
+                return False
+            col_low = col_key.strip().lower()
+            is_name_col = col_key in name_col_set or is_person_name_column(
+                col_key,
+                has_split_name_schema=has_split_names,
+                is_pharmacy_sheet=is_pharmacy,
+            )
+            if grant.can_view_names and grant.can_view_other_info:
+                return True
+            if grant.can_view_other_info and not grant.can_view_names:
+                return not is_name_col
+            # Names-only roster mode (can_view_names=True, can_view_other_info=False)
+            return is_name_col or col_low in _STRUCTURAL_ROSTER_COLS
+
+        allowed_headers = [h for h in raw_headers if _col_allowed(h)]
+        names_redacted = bool(not grant.can_view_names and grant.can_view_other_info)
+        names_only = bool(grant.can_view_names and not grant.can_view_other_info)
+
+        single_tab_fallback = raw_tabs[0] if len(raw_tabs) == 1 else ""
+        safe_rows: list[dict[str, str]] = []
+        for row in wb.get("rows") or []:
+            row_tab = str(row.get("_Tab", "")) or single_tab_fallback
+            if row_tab and _is_restricted_tab_name(row_tab, role=normalized_role):
+                continue
+            if _is_restricted_tab_name(
+                str(row.get("_Program_Block", "")), role=normalized_role
+            ):
+                continue
+            if _extract_row_access_role(row) not in allowed_row_roles:
+                continue
+
+            safe_row: dict[str, str] = {
+                key: str(val)
+                for key, val in row.items()
+                if _col_allowed(key)
+            }
+            if names_redacted:
+                # Preserve exact unique-person deduplication internally without ever storing/exposing raw names
+                raw_person = extract_canonical_person_name(
+                    row, raw_headers, raw_schema.primary_name
+                )
+                anon_id = _make_anonymous_person_id(raw_person)
+                if anon_id:
+                    safe_row["_Anon_Person_Id"] = anon_id
+            safe_rows.append(safe_row)
+
+        filtered_workbooks.append(
+            {
+                **wb,
+                "tabNames": allowed_tabs,
+                "tabsSummary": ", ".join(allowed_tabs) if allowed_tabs else "Primary Tab",
+                "tabCount": max(1, len(allowed_tabs)),
+                "headers": allowed_headers,
+                "rows": safe_rows,
+                "rowCount": len(safe_rows),
+                "canViewNames": grant.can_view_names,
+                "canViewOtherInfo": grant.can_view_other_info,
+                "_namesRedacted": names_redacted,
+                "_namesOnly": names_only,
+            }
+        )
+
+    return filtered_workbooks
+
 
 def filter_records_for_role(
     workbooks: list[dict[str, Any]],
@@ -833,6 +1112,8 @@ def _compute_cross_sheet_maifip_double_filter(
     flag_col_label = "Charge to MAIFIP?"
 
     for item in items:
+        if item.workbook.get("_namesRedacted"):
+            continue
         flag_col = _find_maifip_flag_column(item.schema.headers)
         if not flag_col:
             continue
@@ -1040,29 +1321,43 @@ class SheetService:
                     logger.warning("Manual sync_now callback failed: %s", exc)
         return self.get_cached_workbooks()
 
-    def get_workbooks_for_role(self, role: str) -> list[dict[str, Any]]:
-        """Returns RBAC-filtered workbooks for the requested user role ('user', 'staff', or 'admin')."""
-        return filter_records_for_role(self._get_cache_snapshot(), role=role)
+    def get_workbooks_for_role(
+        self,
+        role: str,
+        *,
+        access_policy: UserSheetAccessPolicy | None = None,
+    ) -> list[dict[str, Any]]:
+        """Returns RBAC-filtered workbooks for the requested user role or explicit per-user policy."""
+        return filter_records_for_policy(
+            self._get_cache_snapshot(), role=role, policy=access_policy
+        )
 
     def _get_role_bundle(
         self,
         role: str,
+        *,
+        access_policy: UserSheetAccessPolicy | None = None,
     ) -> tuple[
         list[dict[str, Any]],
         list[PreparedWorkbook],
         list[WorkbookSearchIndex],
     ]:
-        """Atomically returns memoized RBAC-filtered workbooks, PreparedWorkbooks, and WorkbookSearchIndexes for `(cache_version, role)`."""
+        """Atomically returns memoized RBAC-filtered workbooks, PreparedWorkbooks, and WorkbookSearchIndexes."""
         self._ensure_cache_fresh()
         norm_role = (role or "user").strip().lower()
+        bundle_key = (
+            access_policy.fingerprint() if access_policy is not None else norm_role
+        )
         with self._lock:
             ver = self._cache_version
-            cached = self._role_bundle_cache.get((ver, norm_role))
+            cached = self._role_bundle_cache.get((ver, bundle_key))
             if cached is not None:
                 return cached
             snapshot = list(self._cached_workbooks)
 
-        filtered = filter_records_for_role(snapshot, role=norm_role)
+        filtered = filter_records_for_policy(
+            snapshot, role=norm_role, policy=access_policy
+        )
         prepared = prepare_workbooks(filtered)
         indexed_prepared: list[PreparedWorkbook] = []
         indexes: list[WorkbookSearchIndex] = []
@@ -1087,14 +1382,19 @@ class SheetService:
         bundle = (filtered, indexed_prepared, indexes)
         with self._lock:
             if self._cache_version == ver:
-                if len(self._role_bundle_cache) >= 12:
+                if len(self._role_bundle_cache) >= 32:
                     self._role_bundle_cache.clear()
-                self._role_bundle_cache[(ver, norm_role)] = bundle
+                self._role_bundle_cache[(ver, bundle_key)] = bundle
         return bundle
 
-    def get_workbook_metadata_for_role(self, role: str) -> list[tuple[str, str]]:
+    def get_workbook_metadata_for_role(
+        self,
+        role: str,
+        *,
+        access_policy: UserSheetAccessPolicy | None = None,
+    ) -> list[tuple[str, str]]:
         """Returns RBAC-permitted `(mentionKey, workbookTitle)` pairs in O(W) without deep-copying rows."""
-        safe_wbs, _, _ = self._get_role_bundle(role)
+        safe_wbs, _, _ = self._get_role_bundle(role, access_policy=access_policy)
         return [
             (
                 str(wb.get("mentionKey", "")).strip(),
@@ -1356,7 +1656,9 @@ class SheetService:
             if any(term in headers_text for term in terms):
                 return True
             for row in wb.get("rows", []):
-                row_text = " ".join(str(v).lower() for v in row.values() if v)
+                row_text = " ".join(
+                    str(v).lower() for k, v in row.items() if v and k != "_Anon_Person_Id"
+                )
                 if any(term in row_text for term in terms):
                     return True
         return False
@@ -1539,7 +1841,7 @@ class SheetService:
                     else ""
                 )
                 row_name_hay = row_person or " ".join(
-                    str(v).lower() for v in row.values() if v
+                    str(v).lower() for k, v in row.items() if v and k != "_Anon_Person_Id"
                 )
                 for bn_norm, bn_toks in bridged_surnames_and_full:
                     if bn_norm in row_name_hay or (
@@ -2039,8 +2341,8 @@ class SheetService:
                 if any(
                     term in str(v).lower()
                     for r in wb.get("rows", [])
-                    for v in r.values()
-                    if v
+                    for k, v in r.items()
+                    if v and k != "_Anon_Person_Id"
                     for term in q_terms
                 )
             ]
@@ -2290,6 +2592,7 @@ class SheetService:
         query: str = "",
         recent_history: tuple[tuple[str, str], ...] = (),
         prior_workbook_scopes: Sequence[str] = (),
+        access_policy: UserSheetAccessPolicy | None = None,
     ) -> str:
         """Builds a compact Gemini system prompt, carrying over multi-turn sheet context when needed."""
         return self.build_system_instruction_with_metadata(
@@ -2298,6 +2601,7 @@ class SheetService:
             query=query,
             recent_history=recent_history,
             prior_workbook_scopes=prior_workbook_scopes,
+            access_policy=access_policy,
         ).prompt
 
     def build_system_instruction_with_metadata(
@@ -2307,6 +2611,7 @@ class SheetService:
         query: str = "",
         recent_history: tuple[tuple[str, str], ...] = (),
         prior_workbook_scopes: Sequence[str] = (),
+        access_policy: UserSheetAccessPolicy | None = None,
     ) -> PromptBuildResult:
         """Builds a selective, token-efficient Gemini system prompt and returns immutable matched knowledge metadata."""
         parsed_slash = parse_slash_command(query or "")
@@ -2314,7 +2619,9 @@ class SheetService:
             query = parsed_slash.expanded_prompt
 
         role_label = (role or "user").strip().upper()
-        all_safe_workbooks, all_prepared, all_indexes = self._get_role_bundle(role=role)
+        all_safe_workbooks, all_prepared, all_indexes = self._get_role_bundle(
+            role=role, access_policy=access_policy
+        )
 
         prior_user_turns = [
             text for sender, text in recent_history if sender == "user" and text.strip()
@@ -2416,9 +2723,32 @@ class SheetService:
             uploaded_ref_lines = (uploaded_ref_text,) if uploaded_ref_text else ()
             if uploaded_ref_ids:
                 corpus_ids = (*corpus_ids, *uploaded_ref_ids)
+            access_notice_lines: tuple[str, ...] = ()
+            if access_policy is not None and access_policy.is_knowledge_only:
+                reason = (
+                    "browsing as a Guest"
+                    if access_policy.is_guest
+                    else "pending Admin approval"
+                )
+                access_notice_lines = (
+                    (
+                        f"ACCOUNT ACCESS STATUS: This user is currently {reason} and has Knowledge-Only access "
+                        "(0 Google Sheets permitted). Answer general DOH-TRCLU policies, fees, programs, and medical "
+                        "questions normally. If asked for live Google Sheet, census, or patient/client records, "
+                        "politely state that Google Sheet access requires Admin approval."
+                    ),
+                )
+            elif access_policy is not None and not access_policy.is_admin and not all_safe_workbooks:
+                access_notice_lines = (
+                    (
+                        "ACCOUNT ACCESS STATUS: This approved account currently has no Google Sheets assigned. "
+                        "If asked for live Google Sheet data, politely advise the user to request sheet permissions from an Admin."
+                    ),
+                )
             non_sheet_lines = [
                 HAMAKA_IDENTITY_LINE,
                 f"Current Role: {role_label}",
+                *access_notice_lines,
                 "This query does not require reading spreadsheet rows.",
                 *_DIRECT_STYLE_RULES,
                 (
@@ -2453,6 +2783,31 @@ class SheetService:
             active_workbook_keys=active_wb_keys,
         )
         lines = self._build_static_sheet_prompt_header(role_label)
+        redacted_titles = [
+            sanitize_prompt_label(wb.get("workbookTitle", "Workbook"), 48)
+            for wb in safe_workbooks
+            if wb.get("_namesRedacted")
+        ]
+        names_only_titles = [
+            sanitize_prompt_label(wb.get("workbookTitle", "Workbook"), 48)
+            for wb in safe_workbooks
+            if wb.get("_namesOnly")
+        ]
+        if redacted_titles:
+            lines.append(
+                "PRIVACY GUARD (NAMES RESTRICTED): Client/patient name columns have been stripped in Python for "
+                f"{', '.join(redacted_titles)}. NEVER invent, infer, or output individual client/patient names for "
+                "those sheets. Provide aggregate counts, demographics, trends, and non-name analytics only; if asked "
+                "for specific names, state clearly that your account does not have Names permission on that sheet."
+            )
+        if names_only_titles:
+            lines.append(
+                "PRIVACY GUARD (NAMES-ONLY ROSTER): For "
+                f"{', '.join(names_only_titles)}, ONLY client/patient name columns are authorized for this user. "
+                "All other columns (dates, demographics, clinical status, services) have been stripped in Python. "
+                "NEVER fabricate excluded details; if asked for non-name info, state that your account has Names-Only "
+                "access on that sheet."
+            )
         lines.extend(pinned_lines)
         resolved_time_filter = extract_query_time_filter(
             query,

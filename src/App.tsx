@@ -425,12 +425,25 @@ export default function App() {
     workbooks.length > 0
       ? `Synced (${totalLiveRows} rows)`
       : 'Connect Google Sheets';
+  const isGuestAccount =
+    currentUser != null &&
+    currentUser.email.startsWith('guest_') &&
+    currentUser.email.includes('@guest.');
+  const isPendingAccount =
+    currentUser != null &&
+    !isGuestAccount &&
+    currentUser.approval_status === 'pending';
+
   const permittedRowSummary =
     workbooks.length > 0
-      ? `${workbooks.length} Google Sheet(s) Connected · ${totalLiveRows} live rows`
-      : currentUser
-        ? 'No Google Sheets connected yet'
-        : 'Sign in to access connected Google Sheets';
+      ? `${workbooks.length} Google Sheet(s) Permitted · ${totalLiveRows} live rows`
+      : isPendingAccount
+        ? 'Pending Admin Approval · Knowledge-Only Mode'
+        : isGuestAccount
+          ? 'Guest Mode · Knowledge-Only (Sign in for Sheet Access)'
+          : currentUser
+            ? 'No Google Sheets assigned yet · Knowledge-Only Mode'
+            : 'Sign in to access connected Google Sheets';
 
   const activeModelConfig = MODEL_TIER_CONFIG[modelTier];
   const modelSelectorLabel = `${activeModelConfig.shortLabel} · ${

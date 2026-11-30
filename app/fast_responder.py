@@ -25,11 +25,12 @@ from app.sheet_analytics import (
     _filter_rows_by_time,
     _normalize_sex,
     extract_query_time_filter,
+    has_person_identity_for_rows,
     match_institutional_database,
     resolve_split_name_columns,
     sanitize_prompt_label,
 )
-from app.sheets_service import SheetService
+from app.sheets_service import SheetService, UserSheetAccessPolicy
 
 _WHITESPACE_RE = re.compile(r"\s+")
 _NORM_EXACT_RE = re.compile(r"[^a-z0-9]+")
@@ -78,7 +79,7 @@ _PATIENT_DB_NUMBERS = frozenset({3, 6})
 
 @dataclass(frozen=True, slots=True)
 class ResponseCacheKey:
-    """Immutable RBAC- and cache-version-scoped key for standalone exact-answer replay."""
+    """Immutable RBAC- and permission-fingerprint-scoped key for standalone exact-answer replay."""
 
     role: str
     sheet_cache_version: int
@@ -89,6 +90,7 @@ class ResponseCacheKey:
     active_workbook_keys: tuple[str, ...]
     wants_expanded: bool
     api_key_fingerprint: str
+    permission_fingerprint: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,6 +175,7 @@ class ExactResponseCache:
                     continue
                 if (
                     cand_key.role != key.role
+                    or cand_key.permission_fingerprint != key.permission_fingerprint
                     or cand_key.sheet_cache_version != key.sheet_cache_version
                     or cand_key.knowledge_cache_version != key.knowledge_cache_version
                     or cand_key.model_name != key.model_name
@@ -243,9 +246,12 @@ def _resolve_single_target_workbook(
     prompt: str,
     context_tabs: Sequence[str],
     scope_phrase: str,
+    access_policy: UserSheetAccessPolicy | None = None,
 ) -> tuple[dict[str, Any], PreparedWorkbook] | None:
     """Resolves a single unambiguous RBAC-permitted workbook for a simple count query, or None."""
-    safe_wbs, prepared_wbs, _indexes = svc._get_role_bundle(role=role)
+    safe_wbs, prepared_wbs, _indexes = svc._get_role_bundle(
+        role=role, access_policy=access_policy
+    )
     if not safe_wbs or len(safe_wbs) != len(prepared_wbs):
         return None
 
@@ -376,6 +382,7 @@ def _try_exact_single_workbook_count(
     role: str,
     prompt: str,
     context_tabs: Sequence[str],
+    access_policy: UserSheetAccessPolicy | None = None,
 ) -> DirectFastAnswer | None:
     """Answers unambiguous single-workbook total/male/female counts directly from RBAC-filtered PreparedWorkbook."""
     bilingual_prompt = normalize_bilingual_query(prompt or "")
@@ -413,6 +420,7 @@ def _try_exact_single_workbook_count(
         prompt=prompt,
         context_tabs=context_tabs,
         scope_phrase=scope_raw,
+        access_policy=access_policy,
     )
     if resolved is None:
         return None
@@ -433,9 +441,7 @@ def _try_exact_single_workbook_count(
     wb_title = sanitize_prompt_label(wb.get("workbookTitle", "Workbook"), 64) or "Workbook"
     mention_key = str(wb.get("mentionKey", "")).lower()
     active_keys = (mention_key,) if mention_key else ()
-    has_name_cols = bool(
-        schema.primary_name or resolve_split_name_columns(schema.headers) is not None
-    )
+    has_name_cols = has_person_identity_for_rows(rows, schema)
 
     # Never bypass Gemini if an Admin-pinned rule overrides this sheet or count calculation
     if _has_blocking_pinned_rule(role, frozenset(active_keys), is_count_query=True):
@@ -511,11 +517,14 @@ def _try_deterministic_dashboard_answer(
     context_tabs: Sequence[str],
     recent_history: tuple[tuple[str, str], ...],
     prior_workbook_scopes: Sequence[str],
+    access_policy: UserSheetAccessPolicy | None = None,
 ) -> DirectFastAnswer | None:
     """Synthesizes a 0-token multi-chart ```dashboard JSON response for standard dashboard requests."""
     if not svc.is_dashboard_request(prompt) or svc.is_custom_dashboard_request(prompt):
         return None
-    all_safe_wbs, all_prepared, all_indexes = svc._get_role_bundle(role=role)
+    all_safe_wbs, all_prepared, all_indexes = svc._get_role_bundle(
+        role=role, access_policy=access_policy
+    )
     if not all_safe_wbs:
         return None
 
@@ -585,11 +594,14 @@ def _try_deterministic_single_chart_answer(
     context_tabs: Sequence[str],
     recent_history: tuple[tuple[str, str], ...],
     prior_workbook_scopes: Sequence[str],
+    access_policy: UserSheetAccessPolicy | None = None,
 ) -> DirectFastAnswer | None:
     """Extracts the single best matching official DOH-TRCLU chart from Python presets in <10ms (0 tokens)."""
     if _SINGLE_CHART_COMPLEX_RE.search(prompt):
         return None
-    all_safe_wbs, all_prepared, all_indexes = svc._get_role_bundle(role=role)
+    all_safe_wbs, all_prepared, all_indexes = svc._get_role_bundle(
+        role=role, access_policy=access_policy
+    )
     if not all_safe_wbs:
         return None
     prior_user_turns = [t for s, t in recent_history if s == "user" and t.strip()]
@@ -694,6 +706,7 @@ def try_direct_fast_answer(
     prior_workbook_scopes: Sequence[str] = (),
     verify_mode: bool = False,
     implicit_feedback_flagged: bool = False,
+    access_policy: UserSheetAccessPolicy | None = None,
 ) -> DirectFastAnswer | None:
     """Attempts a conservative, 100%-exact, RBAC-safe Python answer (0 Gemini tokens); returns None to fall through."""
     cleaned = (prompt or "").strip()
@@ -705,7 +718,9 @@ def try_direct_fast_answer(
         if parsed_slash.direct_pulse:
             from app.python_query_tool import build_daily_clinical_pulse
 
-            alerts = build_daily_clinical_pulse(svc=svc, role=role)
+            alerts = build_daily_clinical_pulse(
+                svc=svc, role=role, access_policy=access_policy
+            )
             if not alerts:
                 return DirectFastAnswer(
                     text="Daily Clinical Pulse: All permitted sheets look healthy with no urgent operational alerts right now.",
@@ -732,6 +747,7 @@ def try_direct_fast_answer(
             context_tabs=context_tabs,
             recent_history=recent_history,
             prior_workbook_scopes=prior_workbook_scopes,
+            access_policy=access_policy,
         )
 
     # 0b. Deterministic single-chart fast path (0 tokens, <10ms) for standard sex/age/trend/status/demographics charts
@@ -744,6 +760,7 @@ def try_direct_fast_answer(
             context_tabs=context_tabs,
             recent_history=recent_history,
             prior_workbook_scopes=prior_workbook_scopes,
+            access_policy=access_policy,
         )
         if single_chart_hit is not None:
             return single_chart_hit
@@ -770,7 +787,9 @@ def try_direct_fast_answer(
     # 2. Exact Admin-Verified Q&A match (respects RBAC, pinned rules, and explicit context_tabs/@mention scope)
     permitted_keys = frozenset(
         m_key.lower()
-        for m_key, _title in svc.get_workbook_metadata_for_role(role=role)
+        for m_key, _title in svc.get_workbook_metadata_for_role(
+            role=role, access_policy=access_policy
+        )
         if m_key
     )
     explicit_keys = frozenset(
@@ -791,4 +810,5 @@ def try_direct_fast_answer(
         role=role,
         prompt=cleaned,
         context_tabs=context_tabs,
+        access_policy=access_policy,
     )

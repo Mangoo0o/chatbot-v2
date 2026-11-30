@@ -923,7 +923,11 @@ def score_sheet_row_semantically(
     query_term_trigrams: Sequence[tuple[str, Mapping[str, float]]],
 ) -> float:
     """Computes bounded hybrid lexical + concept + phonetic/trigram similarity for a sheet row."""
-    non_empty_vals = [str(v).strip() for v in row.values() if str(v).strip()]
+    non_empty_vals = [
+        str(v).strip()
+        for k, v in row.items()
+        if k != "_Anon_Person_Id" and str(v).strip()
+    ]
     if not non_empty_vals:
         return 0.0
 

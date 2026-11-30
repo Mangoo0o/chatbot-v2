@@ -30,7 +30,7 @@ def _uuid_str() -> str:
 
 
 class User(Base):
-    """Application user account with RBAC role ('user' or 'admin')."""
+    """Application user account with RBAC role ('user', 'staff', or 'admin') and approval audit fields."""
 
     __tablename__ = "users"
 
@@ -39,14 +39,29 @@ class User(Base):
         String(255), unique=True, index=True, nullable=False
     )
     password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
+    full_name: Mapped[str] = mapped_column(String(120), default="", nullable=False)
+    department: Mapped[str] = mapped_column(String(120), default="", nullable=False)
     role: Mapped[str] = mapped_column(
         String(32), default="user", index=True, nullable=False
     )
     approval_status: Mapped[str] = mapped_column(
         String(32), default="approved", index=True, nullable=False
     )
+    permissions_version: Mapped[int] = mapped_column(
+        Integer, default=1, nullable=False
+    )
+    approved_by: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    approved_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utc_now, nullable=False
+    )
+
+    sheet_permissions: Mapped[list[UserSheetPermission]] = relationship(
+        "UserSheetPermission",
+        back_populates="user",
+        cascade="all, delete-orphan",
     )
 
 
@@ -87,6 +102,59 @@ class SheetLink(Base):
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utc_now, nullable=False
+    )
+
+    user_permissions: Mapped[list[UserSheetPermission]] = relationship(
+        "UserSheetPermission",
+        back_populates="sheet_link",
+        cascade="all, delete-orphan",
+    )
+
+
+class UserSheetPermission(Base):
+    """Per-user, per-sheet granular visibility flags (Names vs. Other Info)."""
+
+    __tablename__ = "user_sheet_permissions"
+    __table_args__ = (
+        UniqueConstraint(
+            "user_id",
+            "sheet_link_id",
+            name="uq_user_sheet_permission",
+        ),
+        Index(
+            "ix_user_sheet_permissions_user_sheet",
+            "user_id",
+            "sheet_link_id",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=_uuid_str)
+    user_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    sheet_link_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("sheet_links.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    can_view_names: Mapped[bool] = mapped_column(
+        Boolean, default=False, nullable=False
+    )
+    can_view_other_info: Mapped[bool] = mapped_column(
+        Boolean, default=False, nullable=False
+    )
+    updated_by: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now, onupdate=_utc_now, nullable=False
+    )
+
+    user: Mapped[User] = relationship("User", back_populates="sheet_permissions")
+    sheet_link: Mapped[SheetLink] = relationship(
+        "SheetLink", back_populates="user_permissions"
     )
 
 
@@ -137,6 +205,9 @@ class Message(Base):
     text: Mapped[str] = mapped_column(Text, nullable=False)
     role_at_turn: Mapped[str] = mapped_column(
         String(32), default="admin", nullable=False
+    )
+    perm_fingerprint: Mapped[str] = mapped_column(
+        String(64), default="", nullable=False
     )
     trace_metadata_json: Mapped[str] = mapped_column(
         Text, default="{}", nullable=False

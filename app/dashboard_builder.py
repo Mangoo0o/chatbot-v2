@@ -39,6 +39,7 @@ from app.sheet_analytics import (
     _filter_rows_by_time,
     _normalize_sex,
     extract_query_time_filter,
+    has_person_identity_for_rows,
     match_institutional_database,
     parse_year_month,
     resolve_split_name_columns,
@@ -596,9 +597,7 @@ def _build_multi_workbook_dashboard_payload(
         total_rows += cnt
         wb_row_points.append({"label": title[:24], "value": cnt})
 
-        has_names = bool(
-            schema.primary_name or resolve_split_name_columns(schema.headers) is not None
-        )
+        has_names = has_person_identity_for_rows(rows, schema)
         uniq = (
             len(_collect_scope_clients(rows, schema.primary_name, schema.headers))
             if (has_names and rows)
