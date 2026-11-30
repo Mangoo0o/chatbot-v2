@@ -1,6 +1,13 @@
 import {useCallback, useEffect, useState} from 'react';
 import {Dialog, DialogHeader} from '@astryxdesign/core/Dialog';
-import {VStack, HStack, StackItem} from '@astryxdesign/core/Layout';
+import {
+  Layout,
+  LayoutContent,
+  LayoutFooter,
+  VStack,
+  HStack,
+  StackItem,
+} from '@astryxdesign/core/Layout';
 import {Card} from '@astryxdesign/core/Card';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Text} from '@astryxdesign/core/Text';
@@ -462,491 +469,523 @@ export function UserPermissionsDialog({
       maxHeight="85dvh"
       purpose="form">
       {user ? (
-        <VStack gap={4} width="100%">
-          <DialogHeader
-            title={
-              mode === 'profile'
-                ? isPending
-                  ? 'Pending User Profile'
-                  : 'User Profile'
-                : isPending
-                  ? 'Approve Account & Edit Access'
-                  : 'Edit Role & Sheet Access'
-            }
-            subtitle={
-              user.full_name
-                ? `${user.full_name} · ${user.email}`
-                : user.email
-            }
-            onOpenChange={open => {
-              if (!open && !isSaving) {
-                onClose();
+        <Layout
+          header={
+            <DialogHeader
+              title={
+                mode === 'profile'
+                  ? isPending
+                    ? 'Pending User Profile'
+                    : 'User Profile'
+                  : isPending
+                    ? 'Approve Account & Edit Access'
+                    : 'Edit Role & Sheet Access'
               }
-            }}
-          />
-
-          {savedNotice ? (
-            <Banner
-              status="success"
-              title={savedNotice}
-              isDismissable
-              collapsible={false}
-              onDismiss={() => setSavedNotice(null)}
+              subtitle={
+                user.full_name
+                  ? `${user.full_name} · ${user.email}`
+                  : user.email
+              }
+              onOpenChange={open => {
+                if (!open && !isSaving) {
+                  onClose();
+                }
+              }}
             />
-          ) : null}
-
-          {errorMsg ? (
-            <Banner
-              status="error"
-              title={errorMsg}
-              isDismissable
-              collapsible={false}
-              onDismiss={() => setErrorMsg(null)}
-            />
-          ) : null}
-
-          {mode === 'profile' ? (
-            <VStack gap={4} width="100%">
-              <Card variant="muted" padding={4}>
-                <VStack gap={3} width="100%">
-                  <HStack
-                    gap={3}
-                    vAlign="center"
-                    hAlign="between"
-                    wrap="wrap"
-                    width="100%">
-                    <HStack gap={2} vAlign="center">
-                      <Icon icon={UserCircleIcon} size="lg" color="accent" />
-                      <VStack gap={0.5}>
-                        <HStack gap={1.5} vAlign="center" wrap="wrap">
-                          <Text type="label" weight="semibold">
-                            {user.full_name || user.email}
-                          </Text>
-                          {isSelf ? (
-                            <Text type="supporting" color="accent">
-                              · Current Admin
-                            </Text>
-                          ) : null}
-                        </HStack>
-                        <Text type="supporting" color="secondary">
-                          {user.email}
-                        </Text>
-                      </VStack>
-                    </HStack>
-
-                    <HStack gap={2} vAlign="center" wrap="wrap">
-                      <HStack gap={1.5} vAlign="center">
-                        <StatusDot
-                          variant={statusDotVariant}
-                          label={statusLabel}
-                        />
-                        <Text type="supporting" weight="semibold">
-                          {statusLabel}
-                        </Text>
-                      </HStack>
-                      <Text type="supporting" color="secondary">
-                        ·
-                      </Text>
-                      <HStack gap={1.5} vAlign="center">
-                        <StatusDot
-                          variant={currentRoleMeta.variant}
-                          label={currentRoleMeta.label}
-                        />
-                        <Text type="supporting" weight="semibold">
-                          {currentRoleMeta.label}
-                        </Text>
-                      </HStack>
-                    </HStack>
-                  </HStack>
-
-                  <Divider />
-
-                  <HStack gap={5} wrap="wrap" width="100%">
-                    <VStack gap={0.5}>
-                      <Text type="supporting" color="secondary">
-                        Department / Unit
-                      </Text>
-                      <Text type="label" weight="medium">
-                        {user.department || 'Not specified'}
-                      </Text>
-                    </VStack>
-                    <VStack gap={0.5}>
-                      <Text type="supporting" color="secondary">
-                        Account Created
-                      </Text>
-                      <Timestamp
-                        value={String(user.created_at)}
-                        format="date_time"
-                      />
-                    </VStack>
-                    {!isPending && user.approved_by ? (
-                      <VStack gap={0.5}>
-                        <Text type="supporting" color="secondary">
-                          Approved By
-                        </Text>
-                        <Text type="label" weight="medium">
-                          {user.approved_by}
-                        </Text>
-                      </VStack>
-                    ) : null}
-                    <VStack gap={0.5}>
-                      <Text type="supporting" color="secondary">
-                        Sheet Coverage
-                      </Text>
-                      <Text type="label" weight="medium">
-                        {isSuspended
-                          ? '0 Sheets (Session Locked)'
-                          : isPending
-                            ? '0 Sheets (Knowledge-Only)'
-                            : isCurrentAdmin
-                              ? `All ${sheets.length || user.total_sheet_count} Sheet(s) (Full)`
-                              : user.permitted_sheet_count > 0
-                                ? `${user.permitted_sheet_count}/${user.total_sheet_count} Sheet(s) · ${user.permitted_names_count} Names · ${user.permitted_other_info_count} Other Info`
-                                : '0 Sheets (Knowledge-Only)'}
-                      </Text>
-                    </VStack>
-                  </HStack>
-                </VStack>
-              </Card>
-
-              <Card variant="muted" padding={3}>
-                <HStack gap={2} vAlign="start">
-                  <Icon icon={ShieldCheckIcon} size="md" color="accent" />
-                  <VStack gap={0.5}>
-                    <Text type="label" weight="semibold">
-                      {`Security Scope · ${currentRoleMeta.label}`}
-                    </Text>
-                    <Text type="supporting" color="secondary">
-                      {currentRoleMeta.summary}
-                    </Text>
-                  </VStack>
-                </HStack>
-              </Card>
-
-              {isSuspended ? (
-                <Banner
-                  status="warning"
-                  title="This account is currently suspended. Active sessions are blocked immediately (HTTP 403) and all Google Sheet access is disabled until reactivated."
-                  collapsible={false}
-                />
-              ) : isPending ? (
-                <Banner
-                  status="info"
-                  title="This account is waiting for Admin approval. Until approved, it is restricted to public DOH-TRCLU Knowledge-Only answers with 0 Google Sheet access."
-                  collapsible={false}
-                />
-              ) : isCurrentAdmin ? (
-                <Banner
-                  status="info"
-                  title="Level 3 · Admin accounts automatically have Full Access (Client Names + Other Info) to all connected Google Sheets and Admin management tools."
-                  collapsible={false}
-                />
-              ) : isLoading ? (
-                <Card variant="muted" padding={4}>
-                  <Text type="supporting" color="secondary">
-                    Loading assigned Google Sheet permissions…
-                  </Text>
-                </Card>
-              ) : sheets.length === 0 ? (
-                <Card variant="muted" padding={4}>
-                  <HStack gap={2} vAlign="center">
-                    <Icon icon={TableCellsIcon} size="md" color="secondary" />
-                    <Text type="supporting" color="secondary">
-                      No Google Sheets are connected yet.
-                    </Text>
-                  </HStack>
-                </Card>
-              ) : (
-                <VStack gap={2} width="100%">
-                  <Text type="label" weight="semibold">
-                    Assigned Google Sheet Permissions (Read-Only)
-                  </Text>
-                  <Table data={sheets} columns={profileSheetColumns} />
-                </VStack>
-              )}
-
-              <Divider />
-
-              <HStack
-                gap={2}
-                vAlign="center"
-                hAlign="between"
-                wrap="wrap"
-                width="100%">
-                <HStack gap={2} vAlign="center" wrap="wrap">
-                  {!isSelf && isSuspended && onRequestReactivate ? (
-                    <Button
-                      label="Reactivate Account"
-                      variant="secondary"
-                      size="sm"
-                      isDisabled={isBusyAction}
-                      icon={<Icon icon={CheckCircleIcon} size="sm" />}
-                      onClick={() => onRequestReactivate(user)}
-                    />
-                  ) : null}
-                  {!isSelf && !isSuspended && !isPending && onRequestSuspend ? (
-                    <Button
-                      label="Suspend"
-                      variant="ghost"
-                      size="sm"
-                      isDisabled={isBusyAction}
-                      icon={<Icon icon={NoSymbolIcon} size="sm" />}
-                      onClick={() => onRequestSuspend(user)}
-                    />
-                  ) : null}
-                  {!isSelf && onRequestDelete ? (
-                    <Button
-                      label={isPending ? 'Reject & Remove' : 'Remove Account'}
-                      variant="ghost"
-                      size="sm"
-                      isDisabled={isBusyAction}
-                      icon={<Icon icon={TrashIcon} size="sm" />}
-                      onClick={() => onRequestDelete(user)}
-                    />
-                  ) : null}
-                </HStack>
-
-                <HStack gap={2} vAlign="center">
-                  <Button
-                    label="Close"
-                    variant="ghost"
-                    size="md"
-                    onClick={onClose}
+          }
+          content={
+            <LayoutContent padding={4}>
+              <VStack gap={4} width="100%">
+                {savedNotice ? (
+                  <Banner
+                    status="success"
+                    title={savedNotice}
+                    isDismissable
+                    collapsible={false}
+                    onDismiss={() => setSavedNotice(null)}
                   />
-                  {!isSuspended ? (
+                ) : null}
+
+                {errorMsg ? (
+                  <Banner
+                    status="error"
+                    title={errorMsg}
+                    isDismissable
+                    collapsible={false}
+                    onDismiss={() => setErrorMsg(null)}
+                  />
+                ) : null}
+
+                {mode === 'profile' ? (
+                  <VStack gap={4} width="100%">
+                    <Card variant="muted" padding={4}>
+                      <VStack gap={3} width="100%">
+                        <HStack
+                          gap={3}
+                          vAlign="center"
+                          hAlign="between"
+                          wrap="wrap"
+                          width="100%">
+                          <HStack gap={2} vAlign="center">
+                            <Icon
+                              icon={UserCircleIcon}
+                              size="lg"
+                              color="accent"
+                            />
+                            <VStack gap={0.5}>
+                              <HStack gap={1.5} vAlign="center" wrap="wrap">
+                                <Text type="label" weight="semibold">
+                                  {user.full_name || user.email}
+                                </Text>
+                                {isSelf ? (
+                                  <Text type="supporting" color="accent">
+                                    · Current Admin
+                                  </Text>
+                                ) : null}
+                              </HStack>
+                              <Text type="supporting" color="secondary">
+                                {user.email}
+                              </Text>
+                            </VStack>
+                          </HStack>
+
+                          <HStack gap={2} vAlign="center" wrap="wrap">
+                            <HStack gap={1.5} vAlign="center">
+                              <StatusDot
+                                variant={statusDotVariant}
+                                label={statusLabel}
+                              />
+                              <Text type="supporting" weight="semibold">
+                                {statusLabel}
+                              </Text>
+                            </HStack>
+                            <Text type="supporting" color="secondary">
+                              ·
+                            </Text>
+                            <HStack gap={1.5} vAlign="center">
+                              <StatusDot
+                                variant={currentRoleMeta.variant}
+                                label={currentRoleMeta.label}
+                              />
+                              <Text type="supporting" weight="semibold">
+                                {currentRoleMeta.label}
+                              </Text>
+                            </HStack>
+                          </HStack>
+                        </HStack>
+
+                        <Divider />
+
+                        <HStack gap={5} wrap="wrap" width="100%">
+                          <VStack gap={0.5}>
+                            <Text type="supporting" color="secondary">
+                              Department / Unit
+                            </Text>
+                            <Text type="label" weight="medium">
+                              {user.department || 'Not specified'}
+                            </Text>
+                          </VStack>
+                          <VStack gap={0.5}>
+                            <Text type="supporting" color="secondary">
+                              Account Created
+                            </Text>
+                            <Timestamp
+                              value={String(user.created_at)}
+                              format="date_time"
+                            />
+                          </VStack>
+                          {!isPending && user.approved_by ? (
+                            <VStack gap={0.5}>
+                              <Text type="supporting" color="secondary">
+                                Approved By
+                              </Text>
+                              <Text type="label" weight="medium">
+                                {user.approved_by}
+                              </Text>
+                            </VStack>
+                          ) : null}
+                          <VStack gap={0.5}>
+                            <Text type="supporting" color="secondary">
+                              Sheet Coverage
+                            </Text>
+                            <Text type="label" weight="medium">
+                              {isSuspended
+                                ? '0 Sheets (Session Locked)'
+                                : isPending
+                                  ? '0 Sheets (Knowledge-Only)'
+                                  : isCurrentAdmin
+                                    ? `All ${sheets.length || user.total_sheet_count} Sheet(s) (Full)`
+                                    : user.permitted_sheet_count > 0
+                                      ? `${user.permitted_sheet_count}/${user.total_sheet_count} Sheet(s) · ${user.permitted_names_count} Names · ${user.permitted_other_info_count} Other Info`
+                                      : '0 Sheets (Knowledge-Only)'}
+                            </Text>
+                          </VStack>
+                        </HStack>
+                      </VStack>
+                    </Card>
+
+                    <Card variant="muted" padding={3}>
+                      <HStack gap={2} vAlign="start">
+                        <Icon icon={ShieldCheckIcon} size="md" color="accent" />
+                        <VStack gap={0.5}>
+                          <Text type="label" weight="semibold">
+                            {`Security Scope · ${currentRoleMeta.label}`}
+                          </Text>
+                          <Text type="supporting" color="secondary">
+                            {currentRoleMeta.summary}
+                          </Text>
+                        </VStack>
+                      </HStack>
+                    </Card>
+
+                    {isSuspended ? (
+                      <Banner
+                        status="warning"
+                        title="This account is currently suspended. Active sessions are blocked immediately (HTTP 403) and all Google Sheet access is disabled until reactivated."
+                        collapsible={false}
+                      />
+                    ) : isPending ? (
+                      <Banner
+                        status="info"
+                        title="This account is waiting for Admin approval. Until approved, it is restricted to public DOH-TRCLU Knowledge-Only answers with 0 Google Sheet access."
+                        collapsible={false}
+                      />
+                    ) : isCurrentAdmin ? (
+                      <Banner
+                        status="info"
+                        title="Level 3 · Admin accounts automatically have Full Access (Client Names + Other Info) to all connected Google Sheets and Admin management tools."
+                        collapsible={false}
+                      />
+                    ) : isLoading ? (
+                      <Card variant="muted" padding={4}>
+                        <Text type="supporting" color="secondary">
+                          Loading assigned Google Sheet permissions…
+                        </Text>
+                      </Card>
+                    ) : sheets.length === 0 ? (
+                      <Card variant="muted" padding={4}>
+                        <HStack gap={2} vAlign="center">
+                          <Icon
+                            icon={TableCellsIcon}
+                            size="md"
+                            color="secondary"
+                          />
+                          <Text type="supporting" color="secondary">
+                            No Google Sheets are connected yet.
+                          </Text>
+                        </HStack>
+                      </Card>
+                    ) : (
+                      <VStack gap={2} width="100%">
+                        <Text type="label" weight="semibold">
+                          Assigned Google Sheet Permissions (Read-Only)
+                        </Text>
+                        <Table data={sheets} columns={profileSheetColumns} />
+                      </VStack>
+                    )}
+                  </VStack>
+                ) : (
+                  <VStack gap={4} width="100%">
+                    <Card variant="muted" padding={3}>
+                      <VStack gap={2} width="100%">
+                        <HStack
+                          gap={3}
+                          vAlign="center"
+                          hAlign="between"
+                          wrap="wrap"
+                          width="100%">
+                          <HStack gap={2} vAlign="center">
+                            <Icon
+                              icon={ShieldCheckIcon}
+                              size="md"
+                              color="accent"
+                            />
+                            <VStack gap={0.5}>
+                              <Text type="label" weight="semibold">
+                                User Security Level
+                              </Text>
+                              <Text type="supporting" color="secondary">
+                                {isSelf
+                                  ? 'You cannot downgrade your own Admin level.'
+                                  : 'Choose the account role tier before saving.'}
+                              </Text>
+                            </VStack>
+                          </HStack>
+
+                          <ToggleButtonGroup
+                            label="Select user level"
+                            type="single"
+                            size="sm"
+                            isDisabled={isSelf || isSaving}
+                            value={selectedRole}
+                            onChange={nextVal => {
+                              if (
+                                nextVal === 'user' ||
+                                nextVal === 'staff' ||
+                                nextVal === 'admin'
+                              ) {
+                                setSelectedRole(nextVal);
+                              }
+                            }}>
+                            <ToggleButton value="user" label="Lvl 1 · User">
+                              Lvl 1 · User
+                            </ToggleButton>
+                            <ToggleButton value="staff" label="Lvl 2 · Staff">
+                              Lvl 2 · Staff
+                            </ToggleButton>
+                            <ToggleButton value="admin" label="Lvl 3 · Admin">
+                              Lvl 3 · Admin
+                            </ToggleButton>
+                          </ToggleButtonGroup>
+                        </HStack>
+
+                        <Text type="supporting" color="secondary">
+                          {`${selectedRoleMeta.label}: ${selectedRoleMeta.summary}`}
+                        </Text>
+                      </VStack>
+                    </Card>
+
+                    {isAdminSelected ? (
+                      <Banner
+                        status="info"
+                        title="Level 3 · Admin accounts automatically receive full access (Client Names + Other Info) to all connected Google Sheets and Admin management tools."
+                        collapsible={false}
+                      />
+                    ) : (
+                      <VStack gap={2} width="100%">
+                        <HStack
+                          gap={2}
+                          vAlign="center"
+                          hAlign="between"
+                          wrap="wrap"
+                          width="100%">
+                          <HStack gap={1.5} vAlign="center" wrap="wrap">
+                            <Text type="supporting" color="secondary">
+                              Quick Presets:
+                            </Text>
+                            <Button
+                              label="No Sheets"
+                              variant="ghost"
+                              size="sm"
+                              isDisabled={isSaving || sheets.length === 0}
+                              onClick={() => applyBulkPreset(false, false)}
+                            />
+                            <Button
+                              label="Other Info Only (All)"
+                              variant="secondary"
+                              size="sm"
+                              isDisabled={isSaving || sheets.length === 0}
+                              onClick={() => applyBulkPreset(false, true)}
+                            />
+                            <Button
+                              label="Names Only (All)"
+                              variant="secondary"
+                              size="sm"
+                              isDisabled={isSaving || sheets.length === 0}
+                              onClick={() => applyBulkPreset(true, false)}
+                            />
+                            <Button
+                              label="Full Access (All)"
+                              variant="secondary"
+                              size="sm"
+                              isDisabled={isSaving || sheets.length === 0}
+                              onClick={() => applyBulkPreset(true, true)}
+                            />
+                          </HStack>
+                        </HStack>
+
+                        {sheets.length > 0 ? (
+                          <Card variant="muted" padding={2}>
+                            <HStack
+                              gap={4}
+                              vAlign="center"
+                              hAlign="between"
+                              wrap="wrap"
+                              width="100%">
+                              <HStack gap={4} vAlign="center" wrap="wrap">
+                                <CheckboxInput
+                                  label="Select All Client Names"
+                                  size="sm"
+                                  value={
+                                    allNamesChecked
+                                      ? true
+                                      : someNamesChecked
+                                        ? 'indeterminate'
+                                        : false
+                                  }
+                                  isDisabled={isSaving}
+                                  onChange={checked =>
+                                    toggleAllColumn('can_view_names', checked)
+                                  }
+                                />
+                                <CheckboxInput
+                                  label="Select All Other Info"
+                                  size="sm"
+                                  value={
+                                    allOtherChecked
+                                      ? true
+                                      : someOtherChecked
+                                        ? 'indeterminate'
+                                        : false
+                                  }
+                                  isDisabled={isSaving}
+                                  onChange={checked =>
+                                    toggleAllColumn(
+                                      'can_view_other_info',
+                                      checked,
+                                    )
+                                  }
+                                />
+                              </HStack>
+                              <Text type="supporting" color="secondary">
+                                {`${permittedCount}/${sheets.length} sheets (${namesCount} Names · ${otherCount} Info)`}
+                              </Text>
+                            </HStack>
+                          </Card>
+                        ) : null}
+                      </VStack>
+                    )}
+
+                    {isLoading ? (
+                      <Card variant="muted" padding={4}>
+                        <Text type="supporting" color="secondary">
+                          Loading connected Google Sheets…
+                        </Text>
+                      </Card>
+                    ) : sheets.length === 0 ? (
+                      <Card variant="muted" padding={4}>
+                        <HStack gap={2} vAlign="center">
+                          <Icon
+                            icon={TableCellsIcon}
+                            size="md"
+                            color="secondary"
+                          />
+                          <Text type="supporting" color="secondary">
+                            No Google Sheets are connected yet. Connect sheets
+                            first, or approve this account for Knowledge-Only
+                            access now.
+                          </Text>
+                        </HStack>
+                      </Card>
+                    ) : (
+                      <Table data={sheets} columns={editColumns} />
+                    )}
+                  </VStack>
+                )}
+              </VStack>
+            </LayoutContent>
+          }
+          footer={
+            <LayoutFooter hasDivider>
+              {mode === 'profile' ? (
+                <HStack
+                  gap={2}
+                  vAlign="center"
+                  hAlign="between"
+                  wrap="wrap"
+                  width="100%">
+                  <HStack gap={2} vAlign="center" wrap="wrap">
+                    {!isSelf && isSuspended && onRequestReactivate ? (
+                      <Button
+                        label="Reactivate Account"
+                        variant="secondary"
+                        size="sm"
+                        isDisabled={isBusyAction}
+                        icon={<Icon icon={CheckCircleIcon} size="sm" />}
+                        onClick={() => onRequestReactivate(user)}
+                      />
+                    ) : null}
+                    {!isSelf &&
+                    !isSuspended &&
+                    !isPending &&
+                    onRequestSuspend ? (
+                      <Button
+                        label="Suspend"
+                        variant="ghost"
+                        size="sm"
+                        isDisabled={isBusyAction}
+                        icon={<Icon icon={NoSymbolIcon} size="sm" />}
+                        onClick={() => onRequestSuspend(user)}
+                      />
+                    ) : null}
+                    {!isSelf && onRequestDelete ? (
+                      <Button
+                        label={isPending ? 'Reject & Remove' : 'Remove Account'}
+                        variant="ghost"
+                        size="sm"
+                        isDisabled={isBusyAction}
+                        icon={<Icon icon={TrashIcon} size="sm" />}
+                        onClick={() => onRequestDelete(user)}
+                      />
+                    ) : null}
+                  </HStack>
+
+                  <HStack gap={2} vAlign="center">
+                    <Button
+                      label="Close"
+                      variant="ghost"
+                      size="md"
+                      onClick={onClose}
+                    />
+                    {!isSuspended ? (
+                      <Button
+                        label={
+                          isPending ? 'Approve & Edit Access' : 'Edit Access'
+                        }
+                        variant="primary"
+                        size="md"
+                        isDisabled={isLoading || isBusyAction}
+                        icon={<Icon icon={PencilSquareIcon} size="sm" />}
+                        onClick={() => {
+                          setSavedNotice(null);
+                          setErrorMsg(null);
+                          setMode('edit');
+                        }}
+                      />
+                    ) : null}
+                  </HStack>
+                </HStack>
+              ) : (
+                <HStack
+                  gap={2}
+                  vAlign="center"
+                  hAlign="between"
+                  wrap="wrap"
+                  width="100%">
+                  <StackItem size="fill">
+                    <Text type="supporting" color="secondary">
+                      Unchecked Client Names are stripped in Python before AI
+                      processing while preserving anonymous unique client
+                      counts.
+                    </Text>
+                  </StackItem>
+                  <HStack gap={2} vAlign="center">
+                    <Button
+                      label="Back to Profile"
+                      variant="ghost"
+                      size="md"
+                      isDisabled={isSaving}
+                      icon={<Icon icon={ArrowLeftIcon} size="sm" />}
+                      onClick={handleCancelEdit}
+                    />
                     <Button
                       label={
-                        isPending ? 'Approve & Edit Access' : 'Edit Access'
+                        isPending ? 'Approve & Save Access' : 'Save Access'
                       }
                       variant="primary"
                       size="md"
-                      isDisabled={isLoading || isBusyAction}
-                      icon={<Icon icon={PencilSquareIcon} size="sm" />}
+                      isLoading={isSaving}
+                      icon={<Icon icon={CheckIcon} size="sm" />}
                       onClick={() => {
-                        setSavedNotice(null);
-                        setErrorMsg(null);
-                        setMode('edit');
+                        void handleSave();
                       }}
                     />
-                  ) : null}
+                  </HStack>
                 </HStack>
-              </HStack>
-            </VStack>
-          ) : (
-            <VStack gap={4} width="100%">
-              <Card variant="muted" padding={3}>
-                <VStack gap={2} width="100%">
-                  <HStack
-                    gap={3}
-                    vAlign="center"
-                    hAlign="between"
-                    wrap="wrap"
-                    width="100%">
-                    <HStack gap={2} vAlign="center">
-                      <Icon icon={ShieldCheckIcon} size="md" color="accent" />
-                      <VStack gap={0.5}>
-                        <Text type="label" weight="semibold">
-                          User Security Level
-                        </Text>
-                        <Text type="supporting" color="secondary">
-                          {isSelf
-                            ? 'You cannot downgrade your own Admin level.'
-                            : 'Choose the account role tier before saving.'}
-                        </Text>
-                      </VStack>
-                    </HStack>
-
-                    <ToggleButtonGroup
-                      label="Select user level"
-                      type="single"
-                      size="sm"
-                      isDisabled={isSelf || isSaving}
-                      value={selectedRole}
-                      onChange={nextVal => {
-                        if (
-                          nextVal === 'user' ||
-                          nextVal === 'staff' ||
-                          nextVal === 'admin'
-                        ) {
-                          setSelectedRole(nextVal);
-                        }
-                      }}>
-                      <ToggleButton value="user" label="Lvl 1 · User">
-                        Lvl 1 · User
-                      </ToggleButton>
-                      <ToggleButton value="staff" label="Lvl 2 · Staff">
-                        Lvl 2 · Staff
-                      </ToggleButton>
-                      <ToggleButton value="admin" label="Lvl 3 · Admin">
-                        Lvl 3 · Admin
-                      </ToggleButton>
-                    </ToggleButtonGroup>
-                  </HStack>
-
-                  <Text type="supporting" color="secondary">
-                    {`${selectedRoleMeta.label}: ${selectedRoleMeta.summary}`}
-                  </Text>
-                </VStack>
-              </Card>
-
-              {isAdminSelected ? (
-                <Banner
-                  status="info"
-                  title="Level 3 · Admin accounts automatically receive full access (Client Names + Other Info) to all connected Google Sheets and Admin management tools."
-                  collapsible={false}
-                />
-              ) : (
-                <VStack gap={2} width="100%">
-                  <HStack
-                    gap={2}
-                    vAlign="center"
-                    hAlign="between"
-                    wrap="wrap"
-                    width="100%">
-                    <HStack gap={1.5} vAlign="center" wrap="wrap">
-                      <Text type="supporting" color="secondary">
-                        Quick Presets:
-                      </Text>
-                      <Button
-                        label="No Sheets"
-                        variant="ghost"
-                        size="sm"
-                        isDisabled={isSaving || sheets.length === 0}
-                        onClick={() => applyBulkPreset(false, false)}
-                      />
-                      <Button
-                        label="Other Info Only (All)"
-                        variant="secondary"
-                        size="sm"
-                        isDisabled={isSaving || sheets.length === 0}
-                        onClick={() => applyBulkPreset(false, true)}
-                      />
-                      <Button
-                        label="Names Only (All)"
-                        variant="secondary"
-                        size="sm"
-                        isDisabled={isSaving || sheets.length === 0}
-                        onClick={() => applyBulkPreset(true, false)}
-                      />
-                      <Button
-                        label="Full Access (All)"
-                        variant="secondary"
-                        size="sm"
-                        isDisabled={isSaving || sheets.length === 0}
-                        onClick={() => applyBulkPreset(true, true)}
-                      />
-                    </HStack>
-                  </HStack>
-
-                  {sheets.length > 0 ? (
-                    <Card variant="muted" padding={2}>
-                      <HStack
-                        gap={4}
-                        vAlign="center"
-                        hAlign="between"
-                        wrap="wrap"
-                        width="100%">
-                        <HStack gap={4} vAlign="center" wrap="wrap">
-                          <CheckboxInput
-                            label="Select All Client Names"
-                            size="sm"
-                            value={
-                              allNamesChecked
-                                ? true
-                                : someNamesChecked
-                                  ? 'indeterminate'
-                                  : false
-                            }
-                            isDisabled={isSaving}
-                            onChange={checked =>
-                              toggleAllColumn('can_view_names', checked)
-                            }
-                          />
-                          <CheckboxInput
-                            label="Select All Other Info"
-                            size="sm"
-                            value={
-                              allOtherChecked
-                                ? true
-                                : someOtherChecked
-                                  ? 'indeterminate'
-                                  : false
-                            }
-                            isDisabled={isSaving}
-                            onChange={checked =>
-                              toggleAllColumn('can_view_other_info', checked)
-                            }
-                          />
-                        </HStack>
-                        <Text type="supporting" color="secondary">
-                          {`${permittedCount}/${sheets.length} sheets (${namesCount} Names · ${otherCount} Info)`}
-                        </Text>
-                      </HStack>
-                    </Card>
-                  ) : null}
-                </VStack>
               )}
-
-              {isLoading ? (
-                <Card variant="muted" padding={4}>
-                  <Text type="supporting" color="secondary">
-                    Loading connected Google Sheets…
-                  </Text>
-                </Card>
-              ) : sheets.length === 0 ? (
-                <Card variant="muted" padding={4}>
-                  <HStack gap={2} vAlign="center">
-                    <Icon icon={TableCellsIcon} size="md" color="secondary" />
-                    <Text type="supporting" color="secondary">
-                      No Google Sheets are connected yet. Connect sheets first,
-                      or approve this account for Knowledge-Only access now.
-                    </Text>
-                  </HStack>
-                </Card>
-              ) : (
-                <Table data={sheets} columns={editColumns} />
-              )}
-
-              <Divider />
-
-              <HStack
-                gap={2}
-                vAlign="center"
-                hAlign="between"
-                wrap="wrap"
-                width="100%">
-                <StackItem size="fill">
-                  <Text type="supporting" color="secondary">
-                    Unchecked Client Names are stripped in Python before AI
-                    processing while preserving anonymous unique client counts.
-                  </Text>
-                </StackItem>
-                <HStack gap={2} vAlign="center">
-                  <Button
-                    label="Back to Profile"
-                    variant="ghost"
-                    size="md"
-                    isDisabled={isSaving}
-                    icon={<Icon icon={ArrowLeftIcon} size="sm" />}
-                    onClick={handleCancelEdit}
-                  />
-                  <Button
-                    label={
-                      isPending ? 'Approve & Save Access' : 'Save Access'
-                    }
-                    variant="primary"
-                    size="md"
-                    isLoading={isSaving}
-                    icon={<Icon icon={CheckIcon} size="sm" />}
-                    onClick={() => {
-                      void handleSave();
-                    }}
-                  />
-                </HStack>
-              </HStack>
-            </VStack>
-          )}
-        </VStack>
+            </LayoutFooter>
+          }
+        />
       ) : null}
     </Dialog>
   );

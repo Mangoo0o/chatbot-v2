@@ -150,8 +150,15 @@ if STATIC_DIR.is_dir():
 
 @app.get("/", include_in_schema=False)
 def serve_spa_index() -> FileResponse:
-    """Serves the compiled React + Astryx SPA from templates/index.html."""
+    """Serves the compiled React + Astryx SPA from templates/index.html with no-cache headers."""
     index_path = TEMPLATES_DIR / "index.html"
     if not index_path.is_file():
         index_path = REPO_ROOT / "index.html"
-    return FileResponse(str(index_path))
+    return FileResponse(
+        str(index_path),
+        headers={
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+            "Pragma": "no-cache",
+            "Expires": "0",
+        },
+    )
