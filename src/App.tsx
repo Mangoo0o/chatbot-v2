@@ -56,6 +56,7 @@ import {
   queryLiveWorkbooksLocally,
   toMentionKey,
   toSafeGoogleSheetUrl,
+  type AnswerStyle,
   type ChatTurn,
   type ClinicalMode,
   type ClinicalThread,
@@ -114,6 +115,7 @@ export default function App() {
   const [isAuthOpen, setIsAuthOpen] = useState<boolean>(false);
   const [modelTier] = useState<ModelTier>('auto');
   const [thinkingLevel, setThinkingLevel] = useState<ThinkingLevel>('low');
+  const [answerStyle, setAnswerStyle] = useState<AnswerStyle>('concise');
   const [clinicalMode, setClinicalMode] = useState<ClinicalMode>('consult');
   const [workbooks, setWorkbooks] = useState<GoogleSheetWorkbookConfig[]>([]);
   const [threads, setThreads] = useState<ClinicalThread[]>([]);
@@ -897,12 +899,26 @@ export default function App() {
     setActiveThreadId(targetThreadId);
     setDraftValue('');
     setContextTokens([]);
+    const lowerTrimmed = trimmed.toLowerCase();
+    const mentionsInPrompt = trimmed.match(/(?<![\w.])@[a-zA-Z0-9_-]+/g) ?? [];
+    const targetLabel =
+      mentionsInPrompt[0] ??
+      (activeContextTokens[0] ? `@${activeContextTokens[0].replace(/^@/, '')}` : '');
+    const stageThinkingLabel = isVerify
+      ? 'Double-checking with live sheet sync · Gemini 3.5 Flash (High)…'
+      : /\b(?:dashboard|chart|graph|plot|tsart|grap)\b/i.test(lowerTrimmed)
+        ? 'Building visual dashboard & charts…'
+        : workbooks.length === 0 ||
+            /\b(?:pricelist|fee|fees|charter|policy|policies|magkano|bayad|discharge\s+class|rara|terminolog)\b/i.test(
+              lowerTrimmed,
+            )
+          ? 'Checking DOH-TRCLU official reference…'
+          : targetLabel
+            ? `Analyzing ${targetLabel}…`
+            : `Analyzing ${workbooks.length} permitted Google Sheet(s)…`;
+
     setIsStreaming(true);
-    setThinkingLabel(
-      isVerify
-        ? 'Double-checking with live sheet sync · Gemini 3.5 Flash (High)…'
-        : `Querying ${workbooks.length} connected Google Sheet(s) · ${activeModelConfig.shortLabel}…`,
-    );
+    setThinkingLabel(stageThinkingLabel);
 
     const assistantTurnId = `assistant-${Date.now()}`;
     let hasEmittedPartialChunk = false;
@@ -919,6 +935,7 @@ export default function App() {
           context_tabs: activeContextTokens.map(t => t.replace(/^@/, '')),
           model: isVerify ? 'gemini-3.5-flash' : activeModelConfig.id,
           thinking_level: isVerify ? 'high' : thinkingLevel,
+          answer_style: answerStyle,
           verify_mode: isVerify,
           previous_answer: isVerify ? options?.previousAnswer ?? '' : '',
           force_sync: isForceSync,
@@ -1057,6 +1074,8 @@ export default function App() {
               message_id?: string;
               implicit_feedback_flagged?: boolean;
               numeric_grounding?: ChatTurn['numericGrounding'];
+              privacy_scope?: ChatTurn['privacyScope'];
+              source_grounding?: ChatTurn['sourceGrounding'];
               follow_ups?: string[];
               fast_path?: string;
               cache_hit?: boolean;
@@ -1064,7 +1083,7 @@ export default function App() {
               model_used?: string;
             };
             if (payload.status === 'thinking') {
-              setThinkingLabel('Consulting live Google Sheets…');
+              setThinkingLabel(prev => prev ?? stageThinkingLabel);
               return;
             }
             if (payload.type === 'text' && typeof payload.content === 'string') {
@@ -1078,6 +1097,18 @@ export default function App() {
                   : null;
               const flaggedPrior = Boolean(payload.implicit_feedback_flagged);
               const grounding = payload.numeric_grounding;
+              const privacyScope =
+                payload.privacy_scope &&
+                typeof payload.privacy_scope.label === 'string' &&
+                payload.privacy_scope.label.trim().length > 0
+                  ? payload.privacy_scope
+                  : undefined;
+              const sourceGrounding =
+                payload.source_grounding &&
+                typeof payload.source_grounding.label === 'string' &&
+                payload.source_grounding.label.trim().length > 0
+                  ? payload.source_grounding
+                  : undefined;
               const followUps = Array.isArray(payload.follow_ups)
                 ? payload.follow_ups.filter(
                     (item): item is string => typeof item === 'string' && item.trim().length > 0,
@@ -1125,6 +1156,9 @@ export default function App() {
                           id: serverMsgId ?? updated.id,
                           clientKey: updated.clientKey ?? assistantTurnId,
                           numericGrounding: grounding ?? updated.numericGrounding,
+                          privacyScope: privacyScope ?? updated.privacyScope,
+                          sourceGrounding:
+                            sourceGrounding ?? updated.sourceGrounding,
                           followUps: followUps ?? updated.followUps,
                           fastPath: fastPath ?? updated.fastPath,
                           cacheHit: cacheHit || updated.cacheHit,
@@ -1224,6 +1258,37 @@ export default function App() {
     }
   };
 
+  const appendComposerSnippet = (snippet: string) => {
+    setDraftValue(prev => {
+      const base = prev.trimEnd();
+      return base ? `${base} ${snippet}` : snippet;
+    });
+    window.setTimeout(() => {
+      composerInputRef.current?.focus();
+    }, 0);
+  };
+
+  const composerPlaceholder =
+    workbooks.length === 0
+      ? "Ask HAMAKA about DOH-TRCLU policies, 2026 fees, programs, or Citizen's Charter…"
+      : 'Ask HAMAKA — type @ for sheets, / for commands, or ask in English / Taglish';
+
+  const hasChartableSheets = workbooks.some(wb => wb.canViewOtherInfo !== false);
+  const quickSlashOptions = hasChartableSheets
+    ? [
+        {cmd: '/dashboard', desc: 'Multi-chart executive dashboard'},
+        {cmd: '/demographics', desc: 'Sex, age, province & status breakdown'},
+        {cmd: '/pulse', desc: 'Live clinical & operational alerts'},
+        {cmd: '/compare', desc: 'Compare periods (e.g. this month vs last month)'},
+        {cmd: '/fees', desc: 'DOH-TRCLU 2026 official pricelist & MAIFIP tiers'},
+        {cmd: '/terminology', desc: 'Patients vs. Clients & official definitions'},
+      ]
+    : [
+        {cmd: '/fees', desc: 'DOH-TRCLU 2026 official pricelist & MAIFIP tiers'},
+        {cmd: '/terminology', desc: 'Patients vs. Clients & official definitions'},
+        {cmd: '/charter', desc: "DOH-TRCLU Citizen's Charter steps & timelines"},
+      ];
+
   const renderComposer = () => (
     <ChatComposer
       value={draftValue}
@@ -1237,7 +1302,7 @@ export default function App() {
         setThinkingLabel(null);
       }}
       isStopShown={isStreaming}
-      placeholder="Ask HAMAKA or type @ for connected Google Sheets"
+      placeholder={composerPlaceholder}
       input={
         <ChatComposerInput
           label="Clinical prompt input"
@@ -1270,35 +1335,108 @@ export default function App() {
         ) : undefined
       }
       footerActions={
-        <DropdownMenu
-          button={{
-            label: 'Select connected Google Sheet or add link',
-            variant: 'ghost',
-            size: 'sm',
-            icon: <Icon icon={PlusIcon} size="sm" />,
-            isIconOnly: true,
-          }}
-          hasChevron={false}
-          menuWidth={320}>
-          {workbooks.map(wb => (
-            <DropdownMenuItem
-              key={wb.id}
-              label={`@${wb.mentionKey}`}
-              description={`${wb.workbookTitle} · ${wb.rowCount} live row(s)`}
-              icon={TableCellsIcon}
-              onClick={() => insertConnectorToken(wb.mentionKey)}
-            />
-          ))}
-          <DropdownMenuItem
-            label="Add / Connect Google Sheet Link…"
-            description="Paste a shared https://docs.google.com/spreadsheets/d/... URL"
-            icon={LinkIcon}
-            onClick={() => setIsSettingsOpen(true)}
-          />
-        </DropdownMenu>
+        <HStack gap={1} vAlign="center">
+          {workbooks.length > 0 || role === 'admin' ? (
+            <DropdownMenu
+              button={{
+                label:
+                  workbooks.length > 0
+                    ? 'Select permitted Google Sheet or time period'
+                    : 'Connect Google Sheet',
+                variant: 'ghost',
+                size: 'sm',
+                icon: <Icon icon={PlusIcon} size="sm" />,
+                isIconOnly: true,
+              }}
+              hasChevron={false}
+              menuWidth={320}>
+              {workbooks.map(wb => (
+                <DropdownMenuItem
+                  key={wb.id}
+                  label={`@${wb.mentionKey}`}
+                  description={`${wb.workbookTitle} · ${wb.rowCount} live row(s)`}
+                  icon={TableCellsIcon}
+                  onClick={() => insertConnectorToken(wb.mentionKey)}
+                />
+              ))}
+              {workbooks.length > 0 ? (
+                <>
+                  <DropdownMenuItem
+                    label="Filter: This Month"
+                    description="Insert live Philippine-time 'this month' filter"
+                    icon={SparklesIcon}
+                    onClick={() => appendComposerSnippet('this month')}
+                  />
+                  <DropdownMenuItem
+                    label="Filter: Last Month"
+                    description="Insert live Philippine-time 'last month' filter"
+                    icon={SparklesIcon}
+                    onClick={() => appendComposerSnippet('last month')}
+                  />
+                  <DropdownMenuItem
+                    label="Filter: Today"
+                    description="Insert live Philippine-time 'today' filter"
+                    icon={SparklesIcon}
+                    onClick={() => appendComposerSnippet('today')}
+                  />
+                </>
+              ) : null}
+              {role === 'admin' ? (
+                <DropdownMenuItem
+                  label="Add / Connect Google Sheet Link…"
+                  description="Paste a shared https://docs.google.com/spreadsheets/d/... URL"
+                  icon={LinkIcon}
+                  onClick={() => setIsSettingsOpen(true)}
+                />
+              ) : null}
+            </DropdownMenu>
+          ) : null}
+
+          <DropdownMenu
+            button={{
+              label: 'Commands',
+              variant: 'ghost',
+              size: 'sm',
+              icon: <Icon icon={SparklesIcon} size="sm" />,
+            }}
+            menuWidth={280}>
+            {quickSlashOptions.map(opt => (
+              <DropdownMenuItem
+                key={opt.cmd}
+                label={opt.cmd}
+                description={opt.desc}
+                onClick={() => {
+                  setDraftValue(`${opt.cmd} `);
+                  window.setTimeout(() => {
+                    composerInputRef.current?.focus();
+                  }, 0);
+                }}
+              />
+            ))}
+          </DropdownMenu>
+        </HStack>
       }
       sendActions={
         <HStack gap={1} vAlign="center">
+          <DropdownMenu
+            button={{
+              label: answerStyle === 'detailed' ? 'Detailed' : 'Concise',
+              variant: 'ghost',
+              size: 'sm',
+            }}
+            menuWidth={240}>
+            <DropdownMenuItem
+              label="Concise"
+              description="Crisp 1-sentence facts & auto-tables for comparisons"
+              onClick={() => setAnswerStyle('concise')}
+            />
+            <DropdownMenuItem
+              label="Detailed Report"
+              description="Headline summary + structured table or breakdown"
+              onClick={() => setAnswerStyle('detailed')}
+            />
+          </DropdownMenu>
+
           <DropdownMenu
             button={{
               label: `Thinking: ${THINKING_LEVEL_CONFIG[thinkingLevel].label}`,
@@ -1501,6 +1639,17 @@ export default function App() {
                 composer={renderComposer()}
                 onSubmitPrompt={promptText => {
                   void submitClinicalPrompt(promptText);
+                }}
+                onEditPrompt={(promptText, attached) => {
+                  setDraftValue(promptText);
+                  if (Array.isArray(attached) && attached.length > 0) {
+                    setContextTokens(
+                      attached.map(t => t.replace(/^@/, '')).filter(Boolean),
+                    );
+                  }
+                  window.setTimeout(() => {
+                    composerInputRef.current?.focus();
+                  }, 0);
                 }}
                 onSelectCitation={setActiveMonograph}
                 onRateTurn={payload => {

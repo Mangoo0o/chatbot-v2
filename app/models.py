@@ -397,3 +397,30 @@ class UploadedReferenceDoc(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utc_now, nullable=False
     )
+
+
+class SecurityAuditLog(Base):
+    """Immutable audit trail of denied sheet probes, prompt-injection blocks, redactions, and permission edits."""
+
+    __tablename__ = "security_audit_logs"
+    __table_args__ = (
+        Index(
+            "ix_security_audit_created_event",
+            "created_at",
+            "event_type",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=_uuid_str)
+    user_id: Mapped[str | None] = mapped_column(
+        String(36), nullable=True, index=True
+    )
+    user_email: Mapped[str] = mapped_column(String(255), default="", index=True, nullable=False)
+    event_type: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    severity: Mapped[str] = mapped_column(String(16), default="warning", index=True, nullable=False)
+    target_resource: Mapped[str] = mapped_column(String(200), default="", nullable=False)
+    detail: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    actor_email: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now, index=True, nullable=False
+    )

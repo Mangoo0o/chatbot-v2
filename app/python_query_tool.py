@@ -13,6 +13,12 @@ from google.genai import types
 
 from app.ml_feedback_service import ml_feedback_service
 from app.ml_types import sanitize_cell_label
+from app.security_guard import (
+    K_ANONYMITY_THRESHOLD,
+    format_k_safe_count,
+    is_small_cell_suppressed,
+    is_tagalog_query,
+)
 from app.sheet_analytics import (
     PreparedWorkbook,
     _collect_scope_clients,
@@ -119,6 +125,7 @@ def _summarize_rows(
     *,
     group_by: str = "",
     numeric_column: str = "",
+    enforce_k: bool = False,
 ) -> dict[str, Any]:
     schema = prep.schema
     has_name = has_person_identity_for_rows(rows, schema)
@@ -127,9 +134,18 @@ def _summarize_rows(
         if (has_name and rows)
         else 0
     )
+    row_cnt = len(rows)
     out: dict[str, Any] = {
-        "row_count": len(rows),
-        "unique_person_count": unique_count,
+        "row_count": (
+            format_k_safe_count(row_cnt, enforce_k=True)
+            if is_small_cell_suppressed(row_cnt, enforce_k=enforce_k)
+            else row_cnt
+        ),
+        "unique_person_count": (
+            format_k_safe_count(unique_count, enforce_k=True)
+            if is_small_cell_suppressed(unique_count, enforce_k=enforce_k)
+            else unique_count
+        ),
     }
     if schema.sex_col and rows:
         sex_counts = Counter(
@@ -138,7 +154,13 @@ def _summarize_rows(
             if is_non_empty_entry(str(r.get(schema.sex_col, "")))
         )
         out["sex_breakdown"] = {
-            k: int(v) for k, v in sex_counts.items() if k in {"Male", "Female"}
+            k: (
+                format_k_safe_count(int(v), enforce_k=True)
+                if is_small_cell_suppressed(int(v), enforce_k=enforce_k)
+                else int(v)
+            )
+            for k, v in sex_counts.items()
+            if k in {"Male", "Female"}
         }
 
     if group_by:
@@ -151,7 +173,15 @@ def _summarize_rows(
                     freq[val] += 1
             out["group_by_column"] = compact_header_label(resolved_gb, 40)
             out["group_counts"] = [
-                {"label": k, "count": int(v)} for k, v in freq.most_common(15)
+                {
+                    "label": k,
+                    "count": (
+                        format_k_safe_count(int(v), enforce_k=True)
+                        if is_small_cell_suppressed(int(v), enforce_k=enforce_k)
+                        else int(v)
+                    ),
+                }
+                for k, v in freq.most_common(15)
             ]
 
     if numeric_column:
@@ -164,14 +194,20 @@ def _summarize_rows(
                     vals.append(parsed)
             if vals:
                 out["numeric_column"] = compact_header_label(resolved_num, 40)
-                out["numeric_stats"] = {
-                    "count": len(vals),
-                    "sum": round(sum(vals), 2),
-                    "average": round(statistics.fmean(vals), 2),
-                    "median": round(statistics.median(vals), 2),
-                    "min": round(min(vals), 2),
-                    "max": round(max(vals), 2),
-                }
+                if is_small_cell_suppressed(len(vals), enforce_k=enforce_k):
+                    out["numeric_stats"] = {
+                        "count": format_k_safe_count(len(vals), enforce_k=True),
+                        "note": f"Numeric statistics suppressed for cohorts smaller than {K_ANONYMITY_THRESHOLD}.",
+                    }
+                else:
+                    out["numeric_stats"] = {
+                        "count": len(vals),
+                        "sum": round(sum(vals), 2),
+                        "average": round(statistics.fmean(vals), 2),
+                        "median": round(statistics.median(vals), 2),
+                        "min": round(min(vals), 2),
+                        "max": round(max(vals), 2),
+                    }
     return out
 
 
@@ -250,18 +286,20 @@ def run_filtered_sheet_query(
             rows = [r for r in rows if _row_matches_filter(r, col_name, val_str, is_sex_col=is_sex)]
             applied_filters[compact_header_label(col_name, 36)] = sanitize_cell_label(val_str, 48)
 
+    enforce_k = bool(wb.get("_namesRedacted"))
     # Period-over-period comparison mode
     if compare_period_a.strip() and compare_period_b.strip():
         tf_a = extract_query_time_filter(compare_period_a)
         tf_b = extract_query_time_filter(compare_period_b)
         rows_a = _filter_rows_by_time(rows, schema.date_cols, tf_a)[0] if tf_a.is_active else rows
         rows_b = _filter_rows_by_time(rows, schema.date_cols, tf_b)[0] if tf_b.is_active else rows
-        sum_a = _summarize_rows(rows_a, prep, group_by=group_by, numeric_column=numeric_column)
-        sum_b = _summarize_rows(rows_b, prep, group_by=group_by, numeric_column=numeric_column)
-        diff = sum_b["row_count"] - sum_a["row_count"]
+        sum_a = _summarize_rows(rows_a, prep, group_by=group_by, numeric_column=numeric_column, enforce_k=enforce_k)
+        sum_b = _summarize_rows(rows_b, prep, group_by=group_by, numeric_column=numeric_column, enforce_k=enforce_k)
+        both_int = isinstance(sum_a["row_count"], int) and isinstance(sum_b["row_count"], int)
+        diff = (sum_b["row_count"] - sum_a["row_count"]) if both_int else "suppressed"
         pct = (
             round((diff / sum_a["row_count"]) * 100.0, 1)
-            if sum_a["row_count"] > 0
+            if (both_int and isinstance(diff, int) and sum_a["row_count"] > 0)
             else None
         )
         return {
@@ -282,7 +320,9 @@ def run_filtered_sheet_query(
     if tf is not None and tf.is_active:
         rows, _tf_desc = _filter_rows_by_time(rows, schema.date_cols, tf)
 
-    result = _summarize_rows(rows, prep, group_by=group_by, numeric_column=numeric_column)
+    result = _summarize_rows(
+        rows, prep, group_by=group_by, numeric_column=numeric_column, enforce_k=enforce_k
+    )
     out_payload: dict[str, Any] = {
         "workbook": sanitize_cell_label(wb.get("workbookTitle", "Workbook"), 64),
         "mention_key": str(wb.get("mentionKey", "")),
@@ -360,8 +400,9 @@ def generate_contextual_followups(
     is_chart: bool = False,
     access_policy: UserSheetAccessPolicy | None = None,
 ) -> list[str]:
-    """Deterministically generates 2-3 high-value 1-click follow-up prompts strictly tailored to permitted access."""
+    """Deterministically generates 2-3 high-value 1-click bilingual follow-up prompts tailored to permitted access."""
     prompt_low = (prompt or "").lower()
+    is_tl = is_tagalog_query(prompt)
     suggestions: list[str] = []
     safe_wbs = svc.get_workbooks_for_role(role=role, access_policy=access_policy)
     has_any_sheets = bool(safe_wbs)
@@ -388,23 +429,41 @@ def generate_contextual_followups(
             if is_names_only:
                 suggestions.extend(
                     [
-                        f"How many unique names are listed in {mention}?",
-                        f"List the first 10 names in {mention}",
-                        "What sheets do I have access to?",
+                        f"Ilan ang unique na pangalan sa {mention}?" if is_tl else f"How many unique names are listed in {mention}?",
+                        f"Ilista ang unang 10 pangalan sa {mention}" if is_tl else f"List the first 10 names in {mention}",
+                        "Anong mga sheet ang pwede kong makita?" if is_tl else "What sheets do I have access to?",
                     ]
                 )
             else:
                 if not is_dashboard:
-                    suggestions.append(f"Make a dashboard for {mention}")
+                    suggestions.append(
+                        f"Pa-dashboard para sa {mention}" if is_tl else f"Make a dashboard for {mention}"
+                    )
                 if db_num == 6:  # Form 4 Residential
-                    if "sex" not in prompt_low and "male" not in prompt_low:
-                        suggestions.append(f"Break down {mention} patients by sex and phase")
-                    suggestions.append(f"Compare {mention} monthly trends vs. prior year")
+                    if "sex" not in prompt_low and "male" not in prompt_low and "babae" not in prompt_low:
+                        suggestions.append(
+                            f"Ipakita ang sex at province breakdown sa {mention}"
+                            if is_tl
+                            else f"Break down {mention} patients by sex and province"
+                        )
+                    suggestions.append(
+                        f"Ikompara ang {mention} ngayong buwan vs nakaraang buwan"
+                        if is_tl
+                        else f"Compare {mention} this month vs. last month"
+                    )
                     if "occupancy" not in prompt_low:
                         suggestions.append(f"Check residential occupancy rate and dorm distribution in {mention}")
                 elif db_num == 13:  # Pharmacy
-                    suggestions.append(f"Check expiring or low-stock medicines in {mention}")
-                    suggestions.append(f"Show top dispensed categories in {mention}")
+                    suggestions.append(
+                        f"Ipakita ang mga gamot na malapit mag-expire sa {mention}"
+                        if is_tl
+                        else f"Show medicines expiring within 30 days in {mention}"
+                    )
+                    suggestions.append(
+                        f"Ilista ang low-stock na gamot sa {mention}"
+                        if is_tl
+                        else f"List low-stock medicines in {mention}"
+                    )
                 elif db_num == 2:  # SubCART
                     suggestions.append(f"Show CSM SQD ratings and satisfaction breakdown in {mention}")
                     suggestions.append(f"Summarize logged client concerns in {mention}")
@@ -412,8 +471,16 @@ def generate_contextual_followups(
                     suggestions.append(f"Show MAIFIP coverage and discount tier breakdown in {mention}")
                 else:
                     if not is_chart:
-                        suggestions.append(f"Bar chart of {mention} by sex")
-                    suggestions.append(f"Show monthly trend and demographics for {mention}")
+                        suggestions.append(
+                            f"Pa-chart ng {mention} ayon sa kasarian"
+                            if is_tl
+                            else f"Bar chart of {mention} by sex"
+                        )
+                    suggestions.append(
+                        f"Ikompara ang {mention} ngayong buwan vs nakaraang buwan"
+                        if is_tl
+                        else f"Compare {mention} this month vs. last month"
+                    )
                     if not is_names_redacted:
                         suggestions.append(f"Check data anomalies or duplicates in {mention}")
                     else:
@@ -423,11 +490,15 @@ def generate_contextual_followups(
         if any(kw in prompt_low for kw in ("fee", "price", "cost", "magkano", "bayad")):
             suggestions.extend(
                 [
-                    "What are the social classification discount tiers (MAIFIP)?",
-                    "List DOH-TRCLU certificate fees (DDE, Clinical Abstract, CTC)",
+                    "Ano ang mga discount tiers sa Social Classification (MAIFIP)?"
+                    if is_tl
+                    else "What are the social classification discount tiers (MAIFIP)?",
+                    "Magkano ang certificate fees (DDE, Clinical Abstract, CTC)?"
+                    if is_tl
+                    else "List DOH-TRCLU certificate fees (DDE, Clinical Abstract, CTC)",
                 ]
             )
-        elif any(kw in prompt_low for kw in ("patient", "client", "terminolog", "rara", "discharge")):
+        elif any(kw in prompt_low for kw in ("patient", "client", "pasyente", "kliyente", "terminolog", "rara", "discharge")):
             suggestions.extend(
                 [
                     "List the 7 official discharge classifications in TRC",
@@ -437,8 +508,8 @@ def generate_contextual_followups(
         elif not has_any_sheets:
             suggestions.extend(
                 [
-                    "Show DOH-TRCLU 2026 official pricelist",
-                    "Explain the difference between Patients and Clients in TRC",
+                    "Ipakita ang DOH-TRCLU 2026 official pricelist" if is_tl else "Show DOH-TRCLU 2026 official pricelist",
+                    "Ano ang pagkakaiba ng Patients at Clients sa TRC?" if is_tl else "Explain the difference between Patients and Clients in TRC",
                     "List the 7 official discharge classifications in TRC",
                 ]
             )
@@ -447,14 +518,14 @@ def generate_contextual_followups(
             suggestions.extend(
                 [
                     f"How many unique names are listed in {first_mention}?",
-                    "What sheets do I have access to?",
+                    "Anong mga sheet ang pwede kong makita?" if is_tl else "What sheets do I have access to?",
                     "Show DOH-TRCLU 2026 official pricelist",
                 ]
             )
         else:
             suggestions.extend(
                 [
-                    "Summarize all permitted Google Sheets and active counts",
+                    "Ipakita ang summary ng lahat ng permitted Google Sheets" if is_tl else "Summarize all permitted Google Sheets and active counts",
                     "Make a demographics dashboard",
                     "Show DOH-TRCLU 2026 official pricelist",
                 ]

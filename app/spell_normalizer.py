@@ -21,6 +21,9 @@ _SHORT_TYPO_MAP: dict[str, str] = {
     "mal": "male",
     "fem": "female",
     "res": "residential",
+    "resi": "residential",
+    "mdx": "meddetox",
+    "meds": "medicines",
     "pat": "patients",
     "cli": "clients",
 }
@@ -166,7 +169,8 @@ _PROTECTED_WORDS: frozenset[str] = frozenset(_CANONICAL_VOCAB) | frozenset(
         "hrms", "icts", "ipa", "iso", "kmg", "mms", "moa", "msws", "nod",
         "ocoh", "ojt", "opcr", "opd", "pacd", "pcsu", "phu", "pin", "pwud",
         "rara", "rfm", "ris", "sflu", "sqd", "sud", "swo", "trc", "trclu",
-        "trd", "uhc", "fad", "foi",
+        "trd", "uhc", "fad", "foi", "f1", "f2", "f3", "f4", "f5", "f6",
+        "ytd", "yoy", "mom", "qoq", "rx", "mss",
         # Common Tagalog & Ilocano words
         "ang", "mga", "para", "naman", "lang", "yung", "iyan", "ito", "dito",
         "doon", "kasi", "pero", "kung", "kapag", "dahil", "kaya", "wala",
@@ -175,7 +179,9 @@ _PROTECTED_WORDS: frozenset[str] = frozenset(_CANONICAL_VOCAB) | frozenset(
         "ngayon", "ngayong", "nitong", "nakaraang", "bayad", "presyo", "edad",
         "bilang", "gawan", "gumawa", "ipakita", "mali", "tama", "hindi", "oo",
         "salamat", "kumusta", "kamusta", "mano", "daytoy", "madi", "husto",
-        "biddut", "tawen", "bulan", "insungbat",
+        "biddut", "tawen", "bulan", "insungbat", "kahapon", "linggo", "asino",
+        "dagiti", "aldaw", "kalman", "napan", "taga", "lalaking", "babaeng",
+        "kulang", "ubos", "paubos", "malapit", "ibuod", "ilista",
     }
 )
 

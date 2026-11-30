@@ -16,7 +16,8 @@ from sqlalchemy.orm import Session
 from app.auth import is_guest_email, require_admin
 from app.config import settings
 from app.database import get_db
-from app.models import Conversation, SheetLink, User, UserSheetPermission
+from app.models import Conversation, SecurityAuditLog, SheetLink, User, UserSheetPermission
+from app.security_guard import record_security_audit_event
 from app.sheets_service import (
     extract_google_spreadsheet_id,
     is_placeholder_workbook_title,
@@ -45,10 +46,10 @@ class AddSheetLinkRequest(BaseModel):
 
 
 class UpdateUserRoleRequest(BaseModel):
-    """Request payload for updating a user's RBAC role and approval status."""
+    """Request payload for updating a user's RBAC role and approval/suspension status."""
 
     role: Literal["admin", "staff", "user"] | None = None
-    approval_status: Literal["approved", "pending"] | None = None
+    approval_status: Literal["approved", "pending", "suspended"] | None = None
 
 
 class SheetLinkOut(BaseModel):
@@ -154,6 +155,36 @@ class UserListResponse(BaseModel):
     """Envelope containing all registered user accounts."""
 
     users: list[UserAccountOut]
+
+
+class SecurityAuditEventOut(BaseModel):
+    """Serialized security & RBAC audit log event."""
+
+    id: str
+    user_id: str | None = None
+    user_email: str = ""
+    event_type: str
+    severity: str = "warning"
+    target_resource: str = ""
+    detail: str = ""
+    actor_email: str = ""
+    created_at: str
+
+
+class SecurityAuditSummaryOut(BaseModel):
+    """Aggregate security audit alert counters for the Admin Security Audit Log view."""
+
+    total: int = 0
+    high_count: int = 0
+    warning_count: int = 0
+    denied_count: int = 0
+
+
+class SecurityAuditLogResponse(BaseModel):
+    """Envelope containing recent security audit events and alert summary counts."""
+
+    events: list[SecurityAuditEventOut]
+    summary: SecurityAuditSummaryOut
 
 
 def _safe_json_list(raw_json: str, fallback: list[Any]) -> list[Any]:
@@ -596,8 +627,9 @@ def list_users(
         _serialize_user_account(u, perm_stats=perm_stats, total_sheets=total_sheets)
         for u in users
     ]
+    status_order = {"pending": 0, "approved": 1, "suspended": 2}
     serialized.sort(
-        key=lambda item: (0 if item.approval_status == "pending" else 1)
+        key=lambda item: status_order.get(item.approval_status, 1)
     )
     return UserListResponse(users=serialized)
 
@@ -633,18 +665,18 @@ def _validate_admin_role_change_guards(
         )
     if target_user.id == current_user.id:
         if (next_role is not None and next_role != "admin") or (
-            next_approval == "pending"
+            next_approval in {"pending", "suspended"}
         ):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Cannot demote or unapprove your own active admin account.",
+                detail="Cannot demote, unapprove, or suspend your own active admin account.",
             )
     is_target_approved_admin = (
         target_user.role == "admin"
         and getattr(target_user, "approval_status", "approved") == "approved"
     )
     will_lose_admin = (next_role is not None and next_role != "admin") or (
-        next_approval == "pending"
+        next_approval in {"pending", "suspended"}
     )
     if is_target_approved_admin and will_lose_admin:
         if (
@@ -653,12 +685,12 @@ def _validate_admin_role_change_guards(
         ):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Cannot demote or unapprove the primary system admin account.",
+                detail="Cannot demote, unapprove, or suspend the primary system admin account.",
             )
         if _count_approved_admins(db) <= 1:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Cannot demote the last remaining approved admin account.",
+                detail="Cannot demote or suspend the last remaining approved admin account.",
             )
 
 
@@ -669,7 +701,7 @@ def update_user_role(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_admin),
 ) -> UserAccountOut:
-    """Approves a user account and/or updates their RBAC level ('user', 'staff', or 'admin')."""
+    """Approves, suspends, reactivates, and/or updates a user's RBAC level ('user', 'staff', or 'admin')."""
     if payload.role is None and payload.approval_status is None:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -689,15 +721,14 @@ def update_user_role(
         next_approval=payload.approval_status,
     )
 
-    was_approved = getattr(user, "approval_status", "approved") == "approved"
+    prev_status = getattr(user, "approval_status", "approved") or "approved"
+    prev_role = user.role
+    was_approved = prev_status == "approved"
     if payload.role is not None:
         user.role = payload.role
     if payload.approval_status is not None:
         user.approval_status = payload.approval_status
-    elif (
-        payload.role is not None
-        and getattr(user, "approval_status", "approved") == "pending"
-    ):
+    elif payload.role is not None and prev_status == "pending":
         user.approval_status = "approved"
 
     if user.approval_status == "approved" and not was_approved:
@@ -715,6 +746,33 @@ def update_user_role(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Database error while updating user account.",
         ) from exc
+
+    if user.approval_status == "suspended" and prev_status != "suspended":
+        ev_type, ev_sev = "account_suspended", "high"
+        ev_detail = f"Suspended account (previous status={prev_status}, role={prev_role})."
+    elif prev_status == "suspended" and user.approval_status == "approved":
+        ev_type, ev_sev = "account_reactivated", "info"
+        ev_detail = f"Reactivated suspended account with role={user.role}."
+    elif user.approval_status == "approved" and not was_approved:
+        ev_type, ev_sev = "account_approved", "info"
+        ev_detail = f"Approved account with role={user.role}."
+    else:
+        ev_type, ev_sev = "permission_changed", "info"
+        ev_detail = (
+            f"Updated account: role {prev_role} -> {user.role}, "
+            f"status {prev_status} -> {user.approval_status}."
+        )
+    record_security_audit_event(
+        db,
+        event_type=ev_type,
+        severity=ev_sev,
+        user_id=user.id,
+        user_email=user.email,
+        target_resource=f"account:{user.role}",
+        detail=ev_detail,
+        actor_email=current_user.email,
+    )
+
     perm_stats, total_sheets = _compute_permission_stats(db, [user.id])
     return _serialize_user_account(
         user, perm_stats=perm_stats, total_sheets=total_sheets
@@ -851,7 +909,8 @@ def update_user_sheet_permissions(
                 )
             )
 
-    was_approved = getattr(user, "approval_status", "approved") == "approved"
+    prev_status = getattr(user, "approval_status", "approved") or "approved"
+    was_approved = prev_status == "approved"
     if payload.role is not None:
         user.role = payload.role
     if next_approval is not None:
@@ -874,7 +933,106 @@ def update_user_sheet_permissions(
             detail="Database error while saving user sheet permissions.",
         ) from exc
 
+    names_granted = sum(1 for e in payload.permissions if e.can_view_names and e.sheet_link_id.strip() in valid_sheet_ids)
+    other_granted = sum(1 for e in payload.permissions if e.can_view_other_info and e.sheet_link_id.strip() in valid_sheet_ids)
+    if prev_status == "suspended" and user.approval_status == "approved":
+        ev_type = "account_reactivated"
+    elif user.approval_status == "approved" and not was_approved:
+        ev_type = "account_approved"
+    else:
+        ev_type = "permission_changed"
+    record_security_audit_event(
+        db,
+        event_type=ev_type,
+        severity="info",
+        user_id=user.id,
+        user_email=user.email,
+        target_resource=f"sheets:{names_granted}n/{other_granted}o",
+        detail=(
+            f"Saved per-sheet permissions (role={user.role}, status={user.approval_status}, "
+            f"names={names_granted}, other_info={other_granted})."
+        ),
+        actor_email=current_user.email,
+    )
+
     return _build_user_permissions_response(db, user)
+
+
+@router.get("/security/audit", response_model=SecurityAuditLogResponse)
+def list_security_audit_logs(
+    event_type: str = "",
+    severity: str = "",
+    limit: int = 100,
+    db: Session = Depends(get_db),
+) -> SecurityAuditLogResponse:
+    """Returns newest-first security & RBAC audit log events plus aggregate alert counts for Admins."""
+    capped_limit = max(1, min(int(limit or 100), 200))
+    clean_type = (event_type or "").strip()[:64]
+    clean_sev = (severity or "").strip().lower()
+
+    query = db.query(SecurityAuditLog)
+    if clean_type:
+        query = query.filter(SecurityAuditLog.event_type == clean_type)
+    if clean_sev in {"info", "warning", "high"}:
+        query = query.filter(SecurityAuditLog.severity == clean_sev)
+
+    rows = (
+        query.order_by(SecurityAuditLog.created_at.desc())
+        .limit(capped_limit)
+        .all()
+    )
+
+    total_count = db.query(SecurityAuditLog).count()
+    high_count = (
+        db.query(SecurityAuditLog)
+        .filter(SecurityAuditLog.severity == "high")
+        .count()
+    )
+    warning_count = (
+        db.query(SecurityAuditLog)
+        .filter(SecurityAuditLog.severity == "warning")
+        .count()
+    )
+    denied_count = (
+        db.query(SecurityAuditLog)
+        .filter(
+            SecurityAuditLog.event_type.in_(
+                [
+                    "access_denied_sheet",
+                    "prompt_injection_blocked",
+                    "bulk_export_blocked",
+                    "restricted_name_probe",
+                    "output_redaction_triggered",
+                    "suspended_login_blocked",
+                ]
+            )
+        )
+        .count()
+    )
+
+    events = [
+        SecurityAuditEventOut(
+            id=row.id,
+            user_id=row.user_id,
+            user_email=row.user_email or "",
+            event_type=row.event_type,
+            severity=row.severity or "warning",
+            target_resource=row.target_resource or "",
+            detail=row.detail or "",
+            actor_email=row.actor_email or "",
+            created_at=row.created_at.isoformat(),
+        )
+        for row in rows
+    ]
+    return SecurityAuditLogResponse(
+        events=events,
+        summary=SecurityAuditSummaryOut(
+            total=total_count,
+            high_count=high_count,
+            warning_count=warning_count,
+            denied_count=denied_count,
+        ),
+    )
 
 
 @router.delete("/users/{user_id}", response_model=DeleteUserResponse)
@@ -913,6 +1071,8 @@ def delete_user_account(
             detail="Cannot delete the last remaining approved admin account.",
         )
 
+    deleted_email = user.email
+    deleted_role = user.role
     try:
         owned_conversations = (
             db.query(Conversation)
@@ -930,4 +1090,14 @@ def delete_user_account(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Database error while deleting user account.",
         ) from exc
+    record_security_audit_event(
+        db,
+        event_type="account_deleted",
+        severity="high",
+        user_id=user_id,
+        user_email=deleted_email,
+        target_resource=f"account:{deleted_role}",
+        detail=f"Deleted user account ({deleted_email}, role={deleted_role}).",
+        actor_email=current_user.email,
+    )
     return DeleteUserResponse(ok=True, deleted_id=user_id)

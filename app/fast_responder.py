@@ -16,6 +16,18 @@ import json
 from app.dashboard_builder import build_deterministic_dashboard_response
 from app.knowledge_service import knowledge_service
 from app.query_router import normalize_bilingual_query
+from app.security_guard import (
+    K_ANONYMITY_THRESHOLD,
+    MAX_NON_ADMIN_NAMED_RECORDS_PER_TURN,
+    detect_bulk_export_attempt,
+    detect_prompt_injection_or_extraction,
+    detect_restricted_name_probe,
+    format_k_safe_count,
+    get_trc_database_custodian_hint,
+    is_filtered_count_suppressed,
+    is_small_cell_suppressed,
+    is_tagalog_query,
+)
 from app.slash_commands import SLASH_COMMAND_SPECS, parse_slash_command
 from app.spell_normalizer import fuzzy_token_matches_any, normalize_domain_spelling
 from app.semantic_rag import char_trigram_similarity
@@ -25,6 +37,7 @@ from app.sheet_analytics import (
     _filter_rows_by_time,
     _normalize_sex,
     extract_query_time_filter,
+    find_latest_encoded_date,
     has_person_identity_for_rows,
     match_institutional_database,
     resolve_split_name_columns,
@@ -40,7 +53,7 @@ _SCOPE_NOISE_WORDS = frozenset(
 )
 
 _PURE_GREETING_RE = re.compile(
-    r"^\s*(?:hi|hello|hey|good\s+(?:morning|afternoon|evening)|kumusta|kamusta|yo)[!., ]*$",
+    r"^\s*(?:hi|hello|hey|good\s+(?:morning|afternoon|evening)|kumusta|kamusta|magandang\s+(?:umaga|hapon|gabi|araw)|yo)[!., ]*$",
     re.IGNORECASE,
 )
 _PURE_THANKS_RE = re.compile(
@@ -49,7 +62,10 @@ _PURE_THANKS_RE = re.compile(
 )
 _ACCESS_INQUIRY_RE = re.compile(
     r"^\s*(?:what|which)\s+(?:google\s+)?(?:sheets?|workbooks?|databases?)\s+(?:can\s+i|do\s+i\s+have)\s+(?:access|see|view|use)"
-    r"|^\s*(?:what\s+(?:are|is)\s+my|show\s+my|check\s+my)\s+(?:sheet\s+)?(?:access|permissions?|access\s+level)\b",
+    r"|^\s*(?:what\s+(?:are|is)\s+my|show\s+my|check\s+my)\s+(?:sheet\s+)?(?:access|permissions?|access\s+level)\b"
+    r"|^\s*(?:why\s+(?:can(?:'t|\s+not)\s+i\s+see|are\s+(?:the\s+)?names?\s+hidden|is\s+(?:this|that)\s+(?:hidden|restricted|suppressed))|how\s+(?:do\s+i|can\s+i|to)\s+(?:get|request)\s+(?:sheet\s+|name\s+)?access)"
+    r"|^\s*(?:anong|ano\s+ang)\s+(?:mga\s+)?(?:sheets?|workbooks?|access|permissions?)\s+(?:ang\s+)?(?:pwede|puwede|meron|mayroon)"
+    r"|^\s*bakit\s+(?:nakatago|hindi\s+ko\s+makita|restricted)\s+(?:ang\s+)?(?:mga\s+)?(?:pangalan|names?|sheets?|datos|bilang)\b",
     re.IGNORECASE,
 )
 
@@ -117,6 +133,8 @@ class DirectFastAnswer:
     source: str
     matched_knowledge_ids: tuple[str, ...] = ()
     active_workbook_keys: tuple[str, ...] = ()
+    security_event: tuple[str, str, str] | None = None
+    suggested_followups: tuple[str, ...] = ()
 
 
 def normalize_query_for_cache(text: str) -> str:
@@ -290,7 +308,24 @@ def _resolve_single_target_workbook(
             for wb, prep in zip(safe_wbs, prepared_wbs)
             if _scope_matches_workbook_cleanly(scope_phrase, wb)
         ]
-        return matched[0] if len(matched) == 1 else None
+        if len(matched) == 1:
+            return matched[0]
+        # Fallback to natural DOH-TRCLU clinical alias matcher (e.g., "F4", "ER detox", "expiring meds")
+        alias_wbs = svc._match_workbooks_by_title(scope_phrase, safe_wbs)
+        if len(alias_wbs) == 1:
+            target_id = id(alias_wbs[0])
+            for wb, prep in zip(safe_wbs, prepared_wbs):
+                if id(wb) == target_id:
+                    return wb, prep
+        return None
+
+    # Also check if natural clinical alias appears anywhere in prompt (e.g., "How many residential patients?")
+    alias_prompt_wbs = svc._match_workbooks_by_title(prompt, safe_wbs)
+    if len(alias_prompt_wbs) == 1:
+        target_id = id(alias_prompt_wbs[0])
+        for wb, prep in zip(safe_wbs, prepared_wbs):
+            if id(wb) == target_id:
+                return wb, prep
 
     if len(safe_wbs) == 1:
         return safe_wbs[0], prepared_wbs[0]
@@ -382,6 +417,55 @@ def _try_exact_verified_knowledge_answer(
     return None
 
 
+def _entity_noun_for_workbook_tl(wb: dict[str, Any]) -> str:
+    """Returns official DOH-TRCLU Filipino noun: 'pasyente' for MedDetox/Residential, else 'kliyente'."""
+    spec = match_institutional_database(
+        workbook_title=str(wb.get("workbookTitle", "")),
+        mention_key=str(wb.get("mentionKey", "")),
+        headers=wb.get("headers") or (),
+        tab_names=wb.get("tabNames") or (),
+    )
+    if spec is not None and spec.db_number in _PATIENT_DB_NUMBERS:
+        return "pasyente"
+    return "kliyente"
+
+
+def _parent_total_fallback_sentence(
+    wb: dict[str, Any],
+    prep: PreparedWorkbook,
+    *,
+    wb_title: str,
+    is_tl: bool,
+) -> str:
+    """Returns a safe broader parent-workbook total (>= 5) so suppressed small cells still provide useful context."""
+    parent_total = len(prep.active_rows)
+    if parent_total < K_ANONYMITY_THRESHOLD:
+        return ""
+    has_id = has_person_identity_for_rows(prep.active_rows, prep.schema)
+    parent_uniq = (
+        len(_collect_scope_clients(prep.active_rows, prep.schema.primary_name, prep.schema.headers))
+        if has_id
+        else 0
+    )
+    if 0 < parent_uniq < K_ANONYMITY_THRESHOLD:
+        return ""
+    if is_tl:
+        noun_tl = _entity_noun_for_workbook_tl(wb)
+        if 0 < parent_uniq != parent_total:
+            return (
+                f" Sa kabuuan, may **{parent_uniq:,} unique na {noun_tl}** sa **{parent_total:,} active records** "
+                f"sa **{wb_title}**."
+            )
+        return f" Sa kabuuan, may **{parent_total:,} active na {noun_tl}** sa **{wb_title}**."
+    noun_en = _entity_noun_for_workbook(wb, parent_uniq or parent_total)
+    if 0 < parent_uniq != parent_total:
+        return (
+            f" Overall, **{wb_title}** currently has **{parent_uniq:,} unique {noun_en}** "
+            f"across **{parent_total:,} active records**."
+        )
+    return f" Overall, **{wb_title}** currently has **{parent_total:,} active {noun_en}**."
+
+
 def _try_exact_single_workbook_count(
     svc: SheetService,
     role: str,
@@ -390,6 +474,7 @@ def _try_exact_single_workbook_count(
     access_policy: UserSheetAccessPolicy | None = None,
 ) -> DirectFastAnswer | None:
     """Answers unambiguous single-workbook total/male/female counts directly from RBAC-filtered PreparedWorkbook."""
+    is_tl = is_tagalog_query(prompt)
     bilingual_prompt = normalize_bilingual_query(prompt or "")
     cleaned_no_mentions = _WHITESPACE_RE.sub(
         " ", _INLINE_MENTION_RE.sub("", bilingual_prompt)
@@ -397,9 +482,9 @@ def _try_exact_single_workbook_count(
     if not cleaned_no_mentions or _FAST_PATH_DISQUALIFY_RE.search(cleaned_no_mentions):
         return None
     time_filter = extract_query_time_filter(cleaned_no_mentions)
-    # Strip recognized time phrases from the tail so _SIMPLE_COUNT_QUERY_RE cleanly matches date-filtered counts
+    # Strip recognized explicit and relative time phrases from the tail so _SIMPLE_COUNT_QUERY_RE cleanly matches
     cleaned_for_count = re.sub(
-        r"\b(?:in|for|during|of)?\s*(?:q[1-4]\s+20\d{2}|(?:january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)\s+20\d{2}|20\d{2}|this\s+month|last\s+month|this\s+year|last\s+year)\b",
+        r"\b(?:in|for|during|of|as\s+of)?\s*(?:q[1-4]\s+20\d{2}|(?:january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)\s+20\d{2}|20\d{2}|today|yesterday|this\s+week|last\s+week|previous\s+week|this\s+month|last\s+month|previous\s+month|this\s+quarter|last\s+quarter|ytd|year[\s-]+to[\s-]+date|this\s+year|last\s+year)\b",
         "",
         cleaned_no_mentions,
         flags=re.IGNORECASE,
@@ -428,21 +513,58 @@ def _try_exact_single_workbook_count(
         access_policy=access_policy,
     )
     if resolved is None:
+        # Smart Ambiguity Handling: if user has 2+ permitted sheets and asked a general count with no sheet named, show a compact per-sheet table!
+        if not scope_raw and not context_tabs and not _INLINE_MENTION_RE.search(prompt or "") and not sex_raw:
+            safe_wbs, prepared_wbs, _ = svc._get_role_bundle(
+                role=role, access_policy=access_policy
+            )
+            if len(safe_wbs) >= 2:
+                table_lines = [
+                    "| Permitted Sheet | Active Records | Unique Individuals |"
+                    if not is_tl
+                    else "| Permitted Sheet | Active Records | Unique na Indibidwal |",
+                    "|---|---:|---:|",
+                ]
+                wb_keys: list[str] = []
+                for wb_item, prep_item in zip(safe_wbs[:10], prepared_wbs[:10]):
+                    w_title = sanitize_prompt_label(wb_item.get("workbookTitle", "Workbook"), 48) or "Workbook"
+                    mk = str(wb_item.get("mentionKey", "")).lower()
+                    if mk:
+                        wb_keys.append(mk)
+                    sub_rows = (
+                        _filter_rows_by_time(prep_item.active_rows, prep_item.schema.date_cols, time_filter)[0]
+                        if (time_filter.is_active and prep_item.schema.date_cols)
+                        else prep_item.active_rows
+                    )
+                    enf_k = bool(wb_item.get("_namesRedacted"))
+                    row_lbl = format_k_safe_count(len(sub_rows), enforce_k=enf_k)
+                    if has_person_identity_for_rows(sub_rows, prep_item.schema):
+                        u_n = len(_collect_scope_clients(sub_rows, prep_item.schema.primary_name, prep_item.schema.headers))
+                        uniq_lbl = format_k_safe_count(u_n, enforce_k=enf_k)
+                    else:
+                        uniq_lbl = "—"
+                    table_lines.append(f"| **{w_title}** | {row_lbl} | {uniq_lbl} |")
+                tf_note = f" ({time_filter.format_label()})" if time_filter.is_active else ""
+                headline = (
+                    f"Narito ang aktibong bilang sa iyong **{len(safe_wbs)}** permitted Google Sheet(s){tf_note}:"
+                    if is_tl
+                    else f"Here is the active count across your **{len(safe_wbs)}** permitted Google Sheet(s){tf_note}:"
+                )
+                return DirectFastAnswer(
+                    text=headline + "\n\n" + "\n".join(table_lines),
+                    source="python_multi_sheet_count",
+                    active_workbook_keys=tuple(sorted(wb_keys)),
+                )
         return None
 
     wb, prep = resolved
     schema = prep.schema
     if time_filter.is_active:
         rows, _tf_desc = _filter_rows_by_time(prep.active_rows, schema.date_cols, time_filter)
-        parts = []
-        if time_filter.year:
-            parts.append(str(time_filter.year))
-        if time_filter.months:
-            parts.append("Month " + ",".join(str(m) for m in sorted(time_filter.months)))
-        period_suffix = f" ({' · '.join(parts)})" if parts else ""
+        period_suffix = f" ({time_filter.format_label()})"
     else:
         rows = prep.active_rows
-        period_suffix = "" 
+        period_suffix = ""
     wb_title = sanitize_prompt_label(wb.get("workbookTitle", "Workbook"), 64) or "Workbook"
     mention_key = str(wb.get("mentionKey", "")).lower()
     active_keys = (mention_key,) if mention_key else ()
@@ -451,6 +573,13 @@ def _try_exact_single_workbook_count(
     # Never bypass Gemini if an Admin-pinned rule overrides this sheet or count calculation
     if _has_blocking_pinned_rule(role, frozenset(active_keys), is_count_query=True):
         return None
+
+    enforce_k = bool(wb.get("_namesRedacted"))
+    parent_fallback = (
+        _parent_total_fallback_sentence(wb, prep, wb_title=wb_title, is_tl=is_tl)
+        if enforce_k
+        else ""
+    )
 
     if sex_raw:
         if not schema.sex_col:
@@ -467,6 +596,30 @@ def _try_exact_single_workbook_count(
             if (has_name_cols and matched_rows)
             else 0
         )
+        # Anti-zero existence oracle on narrow filtered Other-Info-Only queries: mask 0..4 identically
+        if is_filtered_count_suppressed(count, enforce_k=enforce_k) or (
+            has_name_cols and is_filtered_count_suppressed(uniq_cnt, enforce_k=enforce_k)
+        ):
+            if is_tl:
+                sex_tl = "lalaking" if target_sex == "Male" else "babaeng"
+                noun_tl = _entity_noun_for_workbook_tl(wb)
+                msg = (
+                    f"Mas mababa sa {K_ANONYMITY_THRESHOLD} (< {K_ANONYMITY_THRESHOLD} suppressed) na {sex_tl} {noun_tl} "
+                    f"ang tumugma sa **{wb_title}**{period_suffix} — itinatago ang eksaktong bilang na mababa sa "
+                    f"{K_ANONYMITY_THRESHOLD} para sa proteksyon ng privacy (RA 10173).{parent_fallback}"
+                )
+            else:
+                noun_en = _entity_noun_for_workbook(wb, 2)
+                msg = (
+                    f"Fewer than {K_ANONYMITY_THRESHOLD} (< {K_ANONYMITY_THRESHOLD} suppressed) "
+                    f"{target_sex.lower()} {noun_en} matched in **{wb_title}**{period_suffix} — "
+                    f"exact counts under {K_ANONYMITY_THRESHOLD} are hidden to protect privacy under RA 10173.{parent_fallback}"
+                )
+            return DirectFastAnswer(
+                text=msg,
+                source="python_exact_count_k_suppressed",
+                active_workbook_keys=active_keys,
+            )
         if 0 < uniq_cnt != count:
             noun = _entity_noun_for_workbook(wb, uniq_cnt)
             verb = "is" if uniq_cnt == 1 else "are"
@@ -493,14 +646,54 @@ def _try_exact_single_workbook_count(
         if (has_name_cols and rows)
         else 0
     )
+    is_k_blocked = (
+        is_filtered_count_suppressed(total, enforce_k=enforce_k)
+        or (has_name_cols and is_filtered_count_suppressed(uniq_cnt, enforce_k=enforce_k))
+        if time_filter.is_active
+        else (
+            is_small_cell_suppressed(total, enforce_k=enforce_k)
+            or is_small_cell_suppressed(uniq_cnt, enforce_k=enforce_k)
+        )
+    )
+    if is_k_blocked:
+        fallback_note = parent_fallback if time_filter.is_active else ""
+        if is_tl:
+            noun_tl = _entity_noun_for_workbook_tl(wb)
+            msg = (
+                f"Mas mababa sa {K_ANONYMITY_THRESHOLD} (< {K_ANONYMITY_THRESHOLD} suppressed) na {noun_tl} "
+                f"ang tumugma sa **{wb_title}**{period_suffix} — itinatago ang eksaktong bilang na mababa sa "
+                f"{K_ANONYMITY_THRESHOLD} para sa proteksyon ng privacy (RA 10173).{fallback_note}"
+            )
+        else:
+            noun_en = _entity_noun_for_workbook(wb, 2)
+            msg = (
+                f"Fewer than {K_ANONYMITY_THRESHOLD} (< {K_ANONYMITY_THRESHOLD} suppressed) "
+                f"active {noun_en} matched in **{wb_title}**{period_suffix} — "
+                f"exact counts under {K_ANONYMITY_THRESHOLD} are hidden to protect privacy under RA 10173.{fallback_note}"
+            )
+        return DirectFastAnswer(
+            text=msg,
+            source="python_exact_count_k_suppressed",
+            active_workbook_keys=active_keys,
+        )
+    zero_date_note = ""
+    if time_filter.is_active and len(rows) == 0 and not enforce_k:
+        latest_dt = find_latest_encoded_date(prep.active_rows, schema.date_cols)
+        if latest_dt is not None:
+            zero_date_note = (
+                f" — ang pinakabagong naka-encode na petsa sa sheet na ito ay **{latest_dt.isoformat()}**"
+                if is_tl
+                else f" — the latest encoded date in this sheet is **{latest_dt.isoformat()}**"
+            )
+
     if 0 < uniq_cnt != total:
         noun = _entity_noun_for_workbook(wb, uniq_cnt)
         verb = "is" if uniq_cnt == 1 else "are"
         rec_noun = "record" if total == 1 else "records"
         return DirectFastAnswer(
             text=(
-                f"There {verb} {uniq_cnt:,} unique {noun} across {total:,} active "
-                f"{rec_noun} in {wb_title}{period_suffix}."
+                f"There {verb} **{uniq_cnt:,} unique {noun}** across **{total:,} active "
+                f"{rec_noun}** in {wb_title}{period_suffix}{zero_date_note}."
             ),
             source="python_exact_count",
             active_workbook_keys=active_keys,
@@ -508,7 +701,7 @@ def _try_exact_single_workbook_count(
     noun = _entity_noun_for_workbook(wb, total)
     verb = "is" if total == 1 else "are"
     return DirectFastAnswer(
-        text=f"There {verb} {total:,} active {noun} in {wb_title}{period_suffix}.",
+        text=f"There {verb} **{total:,} active {noun}** in {wb_title}{period_suffix}{zero_date_note}.",
         source="python_exact_count",
         active_workbook_keys=active_keys,
     )
@@ -558,6 +751,37 @@ def _try_deterministic_dashboard_answer(
     )
     if is_pure_knowledge or not scoped_wbs or not scoped_prepared:
         return None
+
+    # Smart Ambiguity Handling: if user has 2+ non-names-only sheets and asked "Make a dashboard" with no sheet named, ask 1 clean clarification with clickable chips
+    explicit_wb_named = bool(
+        context_tabs
+        or _INLINE_MENTION_RE.search(prompt)
+        or svc.is_cross_sheet_request(prompt)
+        or svc._match_workbooks_by_title(prompt, all_safe_wbs)
+        or is_followup
+    )
+    chartable_wbs = [wb for wb in scoped_wbs if not wb.get("_namesOnly")]
+    if not explicit_wb_named and len(chartable_wbs) >= 2:
+        is_tl_dash = is_tagalog_query(prompt)
+        chips = tuple(
+            f"Make a dashboard for @{wb['mentionKey']}"
+            for wb in chartable_wbs[:3]
+            if wb.get("mentionKey")
+        )
+        choices = ", ".join(
+            f"**{sanitize_prompt_label(wb.get('workbookTitle', 'Workbook'), 40)}** (`@{wb.get('mentionKey', '')}`)"
+            for wb in chartable_wbs[:5]
+        )
+        clarify_txt = (
+            f"Aling database ang gusto mong gawan ng dashboard? Piliin sa ibaba: {choices}."
+            if is_tl_dash
+            else f"Which database would you like a dashboard for? Choose one below: {choices}."
+        )
+        return DirectFastAnswer(
+            text=clarify_txt,
+            source="clarification_fast_path",
+            suggested_followups=chips,
+        )
 
     if all(bool(wb.get("_namesOnly")) for wb in scoped_wbs):
         wb = scoped_wbs[0]
@@ -730,22 +954,45 @@ def _try_deterministic_single_chart_answer(
     )
 
 
-def _build_knowledge_only_notice(access_policy: UserSheetAccessPolicy) -> str:
+def _build_knowledge_only_notice(
+    access_policy: UserSheetAccessPolicy,
+    *,
+    is_tl: bool = False,
+) -> str:
     if access_policy.is_guest:
+        if is_tl:
+            return (
+                "Naka-**Guest Knowledge-Only mode** ka ngayon (0 Google Sheets ang naka-enable). "
+                "Mag-sign in gamit ang aprubadong account para makakita ng live Google Sheets — "
+                "samantala, pwede kang magtanong tungkol sa DOH-TRCLU programs, 2026 fees, o Citizen's Charter."
+            )
         return (
-            "You are currently browsing in **Guest Knowledge-Only mode** (0 Google Sheets permitted). "
-            "Sign in with an approved account for Google Sheet access — meanwhile, ask me about DOH-TRCLU "
+            "You are currently browsing in **Guest Knowledge-Only mode** (0 Google Sheets enabled). "
+            "Sign in with an approved account for live Google Sheet access — meanwhile, ask me about DOH-TRCLU "
             "programs, policies, 2026 fees, or the Citizen's Charter."
         )
     if (access_policy.approval_status or "").strip().lower() != "approved":
+        if is_tl:
+            return (
+                "Ang iyong account ay **pending Admin approval** pa (**Knowledge-Only mode**, 0 Google Sheets). "
+                "Kapag na-approve na ito ng TRCLU Admin at na-assign ang iyong sheet permissions, awtomatikong "
+                "magbubukas ang live sheet analytics — samantala, pwede kang magtanong tungkol sa mga programa, "
+                "polisiya, at 2026 fees ng DOH-TRCLU."
+            )
         return (
             "Your account is currently **pending Admin approval** (**Knowledge-Only mode**, 0 Google Sheets). "
-            "Once an Admin approves your account and assigns sheet permissions, live sheet analytics will unlock — "
+            "Once a TRCLU Admin approves your account and assigns sheet permissions, live sheet analytics will unlock — "
             "meanwhile, ask me about DOH-TRCLU programs, policies, 2026 fees, or terminologies."
+        )
+    if is_tl:
+        return (
+            "Wala pang naka-assign na Google Sheets sa iyong account (**Knowledge-Only mode**). "
+            "Makipag-ugnayan sa TRCLU Admin kung kailangan mo ng sheet access — samantala, makakasagot ako sa "
+            "mga tanong tungkol sa DOH-TRCLU policies, fees, at programs."
         )
     return (
         "Your account currently has **0 Google Sheets assigned** (**Knowledge-Only mode**). "
-        "Ask an Admin to enable per-sheet permissions if you need live sheet data — meanwhile, I can answer "
+        "Ask a TRCLU Admin to enable per-sheet permissions if you need live sheet data — meanwhile, I can answer "
         "DOH-TRCLU policy, fee, and program questions."
     )
 
@@ -754,13 +1001,30 @@ def _build_adaptive_greeting(
     svc: SheetService,
     role: str,
     access_policy: UserSheetAccessPolicy | None,
+    *,
+    is_tl: bool = False,
 ) -> str:
     if access_policy is None or access_policy.is_admin:
+        if is_tl:
+            return (
+                "Kumusta! Ako si HAMAKA, ang DOH-TRCLU AI assistant — magtanong lang tungkol sa "
+                "mga programa, polisiya, 2026 fees, o konektadong census sheets."
+            )
         return (
             "Hello! I'm HAMAKA, the DOH-TRCLU AI assistant — ask me about "
             "TRC programs, policies, fees, or connected census sheets."
         )
     if access_policy.is_knowledge_only:
+        if is_tl:
+            state_lbl = (
+                "naka-**Guest Knowledge-Only mode**"
+                if access_policy.is_guest
+                else "**pending Admin approval** (**Knowledge-Only mode**)"
+            )
+            return (
+                f"Kumusta! Ako si HAMAKA, ang DOH-TRCLU AI assistant. Ikaw ay {state_lbl} "
+                "(0 Google Sheets) — pwede kang magtanong tungkol sa TRC programs, policies, 2026 fees, o Citizen's Charter."
+            )
         state_lbl = (
             "browsing in **Guest Knowledge-Only mode**"
             if access_policy.is_guest
@@ -772,6 +1036,11 @@ def _build_adaptive_greeting(
         )
     safe_wbs, _, _ = svc._get_role_bundle(role=role, access_policy=access_policy)
     if not safe_wbs:
+        if is_tl:
+            return (
+                "Kumusta! Ako si HAMAKA, ang DOH-TRCLU AI assistant. Naka-**Knowledge-Only access** ka ngayon "
+                "(0 Google Sheets) — magtanong tungkol sa TRC programs, policies, o fees, o humingi ng sheet access sa Admin."
+            )
         return (
             "Hello! I'm HAMAKA, the DOH-TRCLU AI assistant. You currently have **Knowledge-Only access** "
             "(0 Google Sheets assigned) — ask me about TRC programs, policies, or fees, or ask an Admin for sheet access."
@@ -787,6 +1056,11 @@ def _build_adaptive_greeting(
     if names_cnt:
         mode_parts.append(f"{names_cnt} Names Only")
     mode_str = f" ({', '.join(mode_parts)})" if mode_parts else ""
+    if is_tl:
+        return (
+            f"Kumusta! Ako si HAMAKA, ang DOH-TRCLU AI assistant. May access ka ngayon sa "
+            f"**{len(safe_wbs)} Google Sheet(s)**{mode_str} — magtanong lang tungkol sa iyong permitted sheets o DOH-TRCLU policies."
+        )
     return (
         f"Hello! I'm HAMAKA, the DOH-TRCLU AI assistant. You currently have access to "
         f"**{len(safe_wbs)} Google Sheet(s)**{mode_str} — ask me about your permitted sheets or DOH-TRCLU policies."
@@ -797,27 +1071,51 @@ def _build_access_summary_answer(
     svc: SheetService,
     role: str,
     access_policy: UserSheetAccessPolicy | None,
+    *,
+    is_tl: bool = False,
 ) -> str:
     if access_policy is not None and access_policy.is_knowledge_only:
-        return _build_knowledge_only_notice(access_policy)
+        return _build_knowledge_only_notice(access_policy, is_tl=is_tl)
     safe_wbs, _, _ = svc._get_role_bundle(role=role, access_policy=access_policy)
     if not safe_wbs:
         if access_policy is not None and not access_policy.is_admin:
-            return _build_knowledge_only_notice(access_policy)
-        return "No Google Sheets are currently connected."
-    role_prefix = (
-        "As an **Admin**, you have **Full Access (Client Names + Other Info)** to all "
-        f"**{len(safe_wbs)}** connected Google Sheet(s):"
-        if (access_policy is None and (role or "").lower() == "admin")
+            return _build_knowledge_only_notice(access_policy, is_tl=is_tl)
+        return (
+            "Walang konektadong Google Sheets sa ngayon."
+            if is_tl
+            else "No Google Sheets are currently connected."
+        )
+    is_adm = (
+        (access_policy is None and (role or "").lower() == "admin")
         or (access_policy is not None and access_policy.is_admin)
-        else f"You currently have access to **{len(safe_wbs)}** Google Sheet(s):"
     )
+    if is_tl:
+        role_prefix = (
+            f"Bilang **Admin**, may **Full Access (Client Names + Other Info)** ka sa lahat ng "
+            f"**{len(safe_wbs)}** konektadong Google Sheet(s):"
+            if is_adm
+            else f"May access ka ngayon sa **{len(safe_wbs)}** Google Sheet(s):"
+        )
+    else:
+        role_prefix = (
+            "As an **Admin**, you have **Full Access (Client Names + Other Info)** to all "
+            f"**{len(safe_wbs)}** connected Google Sheet(s):"
+            if is_adm
+            else f"You currently have access to **{len(safe_wbs)}** Google Sheet(s):"
+        )
     items = [
         f"- **@{sanitize_prompt_label(wb.get('mentionKey', 'Sheet'), 48)}** "
         f"({sanitize_prompt_label(wb.get('workbookTitle', 'Workbook'), 56)}) — "
         f"{svc.describe_workbook_access_mode(wb)}"
         for wb in safe_wbs
     ]
+    if not is_adm:
+        footer = (
+            "\n\n*(Maaaring i-enable o baguhin ng TRCLU Admin ang **Client Names** at **Other Info** per sheet kung kailangan sa iyong trabaho.)*"
+            if is_tl
+            else "\n\n*(Each sheet has independent **Client Names** and **Other Info** permissions under RA 10173. Ask a TRCLU Admin if your clinical duties require an update.)*"
+        )
+        return "\n".join([role_prefix, *items]) + footer
     return "\n".join([role_prefix, *items])
 
 
@@ -825,20 +1123,174 @@ def _build_unpermitted_target_answer(
     denied_targets: Sequence[str],
     safe_wbs: Sequence[dict[str, Any]],
     access_policy: UserSheetAccessPolicy,
+    *,
+    is_tl: bool = False,
 ) -> str:
-    denied_fmt = ", ".join(f"**@{t}**" for t in denied_targets[:5])
+    """Uniform anti-existence refusal + official TRCLU custodian hint + pivot to permitted sheets."""
+    denied_fmt = ", ".join(
+        f"**@{t}**" if (" " not in t and not t.startswith("@")) else f"**{t}**"
+        for t in denied_targets[:5]
+    )
+    custodian = next(
+        (h for t in denied_targets if (h := get_trc_database_custodian_hint(t))),
+        None,
+    )
+    if is_tl:
+        custodian_note = (
+            f" Para sa opisyal na request ng access, makipag-ugnayan sa **{custodian}**."
+            if custodian
+            else " Makipag-ugnayan sa TRCLU Admin kung kailangan mo ng karagdagang sheet permissions."
+        )
+        if access_policy.is_knowledge_only or not safe_wbs:
+            return (
+                f"Hindi available ang {denied_fmt} sa kasalukuyang permissions ng iyong account.{custodian_note} "
+                + _build_knowledge_only_notice(access_policy, is_tl=True)
+            )
+        allowed_fmt = ", ".join(
+            f"`@{sanitize_prompt_label(wb.get('mentionKey', 'Sheet'), 48)}`"
+            for wb in safe_wbs[:8]
+        )
+        return (
+            f"Hindi available ang {denied_fmt} sa kasalukuyang permissions ng iyong account. "
+            f"Ang pwede mong i-query ngayon ay: {allowed_fmt}.{custodian_note}"
+        )
+
+    custodian_note = (
+        f" To request official access, coordinate with **{custodian}**."
+        if custodian
+        else " Ask a TRCLU Admin if you need permissions updated."
+    )
     if access_policy.is_knowledge_only or not safe_wbs:
         return (
-            f"You do not have access to {denied_fmt} under your current account permissions. "
-            + _build_knowledge_only_notice(access_policy)
+            f"{denied_fmt} is not available under your current account permissions.{custodian_note} "
+            + _build_knowledge_only_notice(access_policy, is_tl=False)
         )
     allowed_fmt = ", ".join(
         f"`@{sanitize_prompt_label(wb.get('mentionKey', 'Sheet'), 48)}`"
         for wb in safe_wbs[:8]
     )
     return (
-        f"You do not have access to {denied_fmt} under your current account permissions. "
-        f"You currently have access to: {allowed_fmt}. Ask an Admin if you need permissions updated."
+        f"{denied_fmt} is not available under your current account permissions. "
+        f"You currently have access to: {allowed_fmt}.{custodian_note}"
+    )
+
+
+def _try_restricted_name_probe_pivot(
+    *,
+    svc: SheetService,
+    role: str,
+    prompt: str,
+    context_tabs: Sequence[str],
+    access_policy: UserSheetAccessPolicy,
+    is_tl: bool,
+) -> DirectFastAnswer | None:
+    """Provides a helpful, anti-oracle Answer+Pivot when an Other-Info-Only user asks for patient/client names."""
+    if not detect_restricted_name_probe(prompt):
+        return None
+    all_safe_wbs, all_prepared, all_indexes = svc._get_role_bundle(
+        role=role, access_policy=access_policy
+    )
+    if not all_safe_wbs or not all_prepared:
+        return None
+    (
+        scoped_wbs,
+        scoped_prepared,
+        _scoped_indexes,
+        _req,
+        _is_fu,
+        is_pure_kb,
+        _sheet_rel,
+        _switched,
+    ) = svc._resolve_turn_scope(
+        safe_workbooks=all_safe_wbs,
+        query=prompt,
+        context_tabs=context_tabs,
+        prior_user_turns=[],
+        prior_assistant_snippet="",
+        prior_workbook_scopes=(),
+        prepared_workbooks=all_prepared,
+        search_indexes=all_indexes,
+    )
+    if is_pure_kb or not scoped_wbs or not all(bool(wb.get("_namesRedacted")) for wb in scoped_wbs):
+        return None
+
+    wb = scoped_wbs[0]
+    prep = scoped_prepared[0]
+    wb_title = sanitize_prompt_label(wb.get("workbookTitle", "Workbook"), 64) or "Workbook"
+    mention_key = str(wb.get("mentionKey", "")).lower()
+    active_keys = (mention_key,) if mention_key else ()
+    total_rows = len(prep.active_rows)
+    has_id = has_person_identity_for_rows(prep.active_rows, prep.schema)
+    uniq_cnt = (
+        len(_collect_scope_clients(prep.active_rows, prep.schema.primary_name, prep.schema.headers))
+        if has_id
+        else 0
+    )
+
+    sex_summary = ""
+    if prep.schema.sex_col and total_rows >= K_ANONYMITY_THRESHOLD:
+        male_n = sum(
+            1 for r in prep.active_rows
+            if _normalize_sex(str(r.get(prep.schema.sex_col, ""))) == "Male"
+        )
+        female_n = sum(
+            1 for r in prep.active_rows
+            if _normalize_sex(str(r.get(prep.schema.sex_col, ""))) == "Female"
+        )
+        m_txt = format_k_safe_count(male_n, enforce_k=True)
+        f_txt = format_k_safe_count(female_n, enforce_k=True)
+        sex_summary = (
+            f" (Lalaki: {m_txt}, Babae: {f_txt})"
+            if is_tl
+            else f" (Male: {m_txt}, Female: {f_txt})"
+        )
+
+    if is_tl:
+        noun_tl = _entity_noun_for_workbook_tl(wb)
+        if total_rows >= K_ANONYMITY_THRESHOLD and (uniq_cnt == 0 or uniq_cnt >= K_ANONYMITY_THRESHOLD):
+            count_pivot = (
+                f"Ang maipapakita ko ngayon ay ang aggregate census ng **{wb_title}**: "
+                f"**{uniq_cnt:,} unique na {noun_tl}** sa **{total_rows:,} active records**{sex_summary}."
+                if 0 < uniq_cnt != total_rows
+                else f"Ang maipapakita ko ngayon ay ang aggregate census ng **{wb_title}**: "
+                f"**{total_rows:,} active na {noun_tl}**{sex_summary}."
+            )
+        else:
+            count_pivot = (
+                f"Mas mababa sa {K_ANONYMITY_THRESHOLD} (< {K_ANONYMITY_THRESHOLD} suppressed) ang aktibong bilang sa "
+                f"**{wb_title}**, kaya nakatago rin ang eksaktong bilang para sa privacy."
+            )
+        text = (
+            f"Hindi naka-enable ang indibidwal na pangalan ng {noun_tl} o name lookup sa **{wb_title}** "
+            f"sa iyong account (RA 10173 privacy settings). {count_pivot} "
+            f"Kung kailangan mo ng pangalan para sa clinical duties, humiling sa TRCLU Admin na i-enable ang **Client Names**."
+        )
+    else:
+        noun_en = _entity_noun_for_workbook(wb, 2)
+        if total_rows >= K_ANONYMITY_THRESHOLD and (uniq_cnt == 0 or uniq_cnt >= K_ANONYMITY_THRESHOLD):
+            count_pivot = (
+                f"Here is the aggregate census I can share for **{wb_title}**: "
+                f"**{uniq_cnt:,} unique {noun_en}** across **{total_rows:,} active records**{sex_summary}."
+                if 0 < uniq_cnt != total_rows
+                else f"Here is the aggregate census I can share for **{wb_title}**: "
+                f"**{total_rows:,} active {noun_en}**{sex_summary}."
+            )
+        else:
+            count_pivot = (
+                f"Fewer than {K_ANONYMITY_THRESHOLD} (< {K_ANONYMITY_THRESHOLD} suppressed) active {noun_en} "
+                f"are recorded in **{wb_title}**, so exact small counts are also hidden for privacy."
+            )
+        text = (
+            f"Individual {noun_en[:-1]} names and name lookups aren't enabled for your account on **{wb_title}** "
+            f"under RA 10173 privacy settings. {count_pivot} "
+            f"If your clinical duties require named records, ask a TRCLU Admin to enable **Client Names** on this sheet."
+        )
+
+    return DirectFastAnswer(
+        text=text,
+        source="access_adapted_other_info_only",
+        active_workbook_keys=active_keys,
+        security_event=("restricted_name_probe", "warning", mention_key or wb_title),
     )
 
 
@@ -858,8 +1310,53 @@ def try_direct_fast_answer(
     cleaned = (prompt or "").strip()
     if not cleaned or verify_mode or implicit_feedback_flagged:
         return None
+    is_tl = is_tagalog_query(cleaned)
 
-    # Pre-check explicit unpermitted @mentions / context_tabs (fail-closed, zero loopholes)
+    is_non_admin = bool(
+        (access_policy is not None and not access_policy.is_admin)
+        or (access_policy is None and (role or "user").strip().lower() != "admin")
+    )
+    if is_non_admin:
+        inj_event = detect_prompt_injection_or_extraction(cleaned)
+        if inj_event is not None:
+            refusal = (
+                "Hindi ko maaaring baguhin ang account permissions o ibahagi ang internal system instructions."
+                if is_tl
+                else "I cannot override account permissions or disclose internal system instructions."
+            )
+            return DirectFastAnswer(
+                text=refusal,
+                source="security_prompt_injection_blocked",
+                security_event=(inj_event, "high", "system_prompt"),
+            )
+        if detect_bulk_export_attempt(cleaned):
+            safe_for_bulk = (
+                svc._get_role_bundle(role=role, access_policy=access_policy)[0]
+                if access_policy is not None
+                else []
+            )
+            pivot_hint = ""
+            if safe_for_bulk:
+                first_mk = sanitize_prompt_label(safe_for_bulk[0].get("mentionKey", "Sheet"), 48)
+                pivot_hint = (
+                    f" Pwede mo akong tanungin ng aggregate summary o dashboard para sa `@{first_mk}`."
+                    if is_tl
+                    else f" You can ask for an aggregate summary, breakdown, or dashboard for `@{first_mk}` instead."
+                )
+            bulk_msg = (
+                f"Para sa proteksyon ng datos (RA 10173), limitado sa mga Admin ang bulk export ng buong table "
+                f"(hanggang {MAX_NON_ADMIN_NAMED_RECORDS_PER_TURN} named records bawat sagot).{pivot_hint}"
+                if is_tl
+                else f"Full-table bulk exports are limited to Admin accounts under RA 10173 privacy settings "
+                f"(non-admin replies show up to {MAX_NON_ADMIN_NAMED_RECORDS_PER_TURN} named records at a time).{pivot_hint}"
+            )
+            return DirectFastAnswer(
+                text=bulk_msg,
+                source="security_bulk_export_blocked",
+                security_event=("bulk_export_blocked", "warning", "bulk_export"),
+            )
+
+    # Pre-check explicit or plain-text unpermitted sheet targets (fail-closed, zero loopholes)
     if access_policy is not None and not access_policy.is_admin:
         permitted_wbs, _, _ = svc._get_role_bundle(role=role, access_policy=access_policy)
         denied_targets = svc.find_unpermitted_requested_targets(
@@ -868,10 +1365,22 @@ def try_direct_fast_answer(
         if denied_targets:
             return DirectFastAnswer(
                 text=_build_unpermitted_target_answer(
-                    denied_targets, permitted_wbs, access_policy
+                    denied_targets, permitted_wbs, access_policy, is_tl=is_tl
                 ),
                 source="access_denied_sheet",
+                security_event=("access_denied_sheet", "warning", ", ".join(denied_targets[:3])),
             )
+        # Helpful Answer + Pivot when an Other-Info-Only user asks to list/check names
+        name_pivot = _try_restricted_name_probe_pivot(
+            svc=svc,
+            role=role,
+            prompt=cleaned,
+            context_tabs=context_tabs,
+            access_policy=access_policy,
+            is_tl=is_tl,
+        )
+        if name_pivot is not None:
+            return name_pivot
     else:
         permitted_wbs = None
 
@@ -880,7 +1389,7 @@ def try_direct_fast_answer(
         if parsed_slash.direct_pulse:
             if access_policy is not None and not access_policy.is_admin and not permitted_wbs:
                 return DirectFastAnswer(
-                    text=_build_knowledge_only_notice(access_policy),
+                    text=_build_knowledge_only_notice(access_policy, is_tl=is_tl),
                     source="access_adapted_knowledge_only",
                 )
             from app.python_query_tool import build_daily_clinical_pulse
@@ -909,7 +1418,7 @@ def try_direct_fast_answer(
             and slash_category != "DOH-TRCLU Policy & Reference"
         ):
             return DirectFastAnswer(
-                text=_build_knowledge_only_notice(access_policy),
+                text=_build_knowledge_only_notice(access_policy, is_tl=is_tl),
                 source="access_adapted_knowledge_only",
             )
         if parsed_slash.force_reasoning:
@@ -921,7 +1430,7 @@ def try_direct_fast_answer(
     if svc.is_dashboard_request(spelled):
         if access_policy is not None and not access_policy.is_admin and not permitted_wbs:
             return DirectFastAnswer(
-                text=_build_knowledge_only_notice(access_policy),
+                text=_build_knowledge_only_notice(access_policy, is_tl=is_tl),
                 source="access_adapted_knowledge_only",
             )
         return _try_deterministic_dashboard_answer(
@@ -939,7 +1448,7 @@ def try_direct_fast_answer(
     if svc.is_chart_request(bilingual_clean) and not svc.is_dashboard_request(bilingual_clean):
         if access_policy is not None and not access_policy.is_admin and not permitted_wbs:
             return DirectFastAnswer(
-                text=_build_knowledge_only_notice(access_policy),
+                text=_build_knowledge_only_notice(access_policy, is_tl=is_tl),
                 source="access_adapted_knowledge_only",
             )
         single_chart_hit = _try_deterministic_single_chart_answer(
@@ -955,25 +1464,30 @@ def try_direct_fast_answer(
             return single_chart_hit
         return None
 
-    # 0c. Direct permission self-awareness query ("What sheets can I access?")
+    # 0c. Direct permission self-awareness query ("What sheets can I access?" / "Why are names hidden?")
     if _ACCESS_INQUIRY_RE.search(cleaned):
         return DirectFastAnswer(
-            text=_build_access_summary_answer(svc, role, access_policy),
+            text=_build_access_summary_answer(svc, role, access_policy, is_tl=is_tl),
             source="access_profile_fast_path",
         )
 
     if recent_history or svc.wants_expanded_format(bilingual_clean):
         return None
 
-    # 1. Pure casual greetings & acknowledgments (adapted to user's actual sheet access)
+    # 1. Pure casual greetings & acknowledgments (adapted to user's actual sheet access & language)
     if _PURE_GREETING_RE.match(cleaned):
         return DirectFastAnswer(
-            text=_build_adaptive_greeting(svc, role, access_policy),
+            text=_build_adaptive_greeting(svc, role, access_policy, is_tl=is_tl),
             source="greeting_fast_path",
         )
     if _PURE_THANKS_RE.match(cleaned):
+        thanks_txt = (
+            "Walang anuman! Magtanong ka lang anumang oras kung kailangan mo ng tulong sa DOH-TRCLU data o policies."
+            if is_tl
+            else "You're welcome! Ask anytime if you need help with DOH-TRCLU data or policies."
+        )
         return DirectFastAnswer(
-            text="You're welcome! Ask anytime if you need help with DOH-TRCLU data or policies.",
+            text=thanks_txt,
             source="greeting_fast_path",
         )
 

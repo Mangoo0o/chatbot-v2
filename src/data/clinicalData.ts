@@ -4,6 +4,7 @@ export type UserRole = 'user' | 'staff' | 'admin';
 export type ClinicalMode = 'consult' | 'protocol' | 'sheet';
 export type ModelTier = 'auto' | 'hydrogen' | 'instant' | 'flash' | 'pro' | 'neon';
 export type ThinkingLevel = 'low' | 'medium' | 'high';
+export type AnswerStyle = 'concise' | 'detailed';
 
 export const MODEL_TIER_CONFIG: Record<
   ModelTier,
@@ -261,6 +262,15 @@ export interface UploadedReferenceDocItem extends Record<string, unknown> {
   created_at: string | null;
 }
 
+export interface PrivacyScopeInfo {
+  mode: 'knowledge_only' | 'aggregate_only' | 'names_only' | 'mixed';
+  label: string;
+}
+
+export interface SourceGroundingInfo {
+  label: string;
+}
+
 export interface ChatTurn {
   id: string;
   clientKey?: string;
@@ -272,6 +282,8 @@ export interface ChatTurn {
   userReasonTag?: string;
   implicitFlagged?: boolean;
   numericGrounding?: NumericGroundingInfo;
+  privacyScope?: PrivacyScopeInfo;
+  sourceGrounding?: SourceGroundingInfo;
   followUps?: string[];
   fastPath?: string;
   cacheHit?: boolean;

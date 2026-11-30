@@ -107,6 +107,13 @@ def get_current_user(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authenticated user no longer exists.",
         )
+    if (
+        getattr(user, "approval_status", "approved") or "approved"
+    ).strip().lower() == "suspended":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This account has been suspended by an Administrator.",
+        )
     return user
 
 

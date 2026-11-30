@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 import functools
 import json
 import math
@@ -12,6 +12,22 @@ import re
 from statistics import median
 import threading
 from typing import Any, Sequence
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:  # pragma: no cover
+    ZoneInfo = None  # type: ignore[assignment]
+
+_MANILA_FALLBACK_TZ = timezone(timedelta(hours=8))
+
+
+def get_manila_today() -> date:
+    """Returns the current calendar date in Philippine Time (Asia/Manila, UTC+8)."""
+    if ZoneInfo is not None:
+        try:
+            return datetime.now(ZoneInfo("Asia/Manila")).date()
+        except Exception:
+            pass
+    return datetime.now(_MANILA_FALLBACK_TZ).date()
 
 from app.ml_clinical_risk import (
     build_anomaly_and_kmg_audit_lines,
@@ -31,6 +47,7 @@ from app.ml_pipeline_stats import (
 from app.ml_stats_math import wilson_score_ci
 from app.ml_types import SheetAnalyticsAdapters, sanitize_cell_label
 from app.query_router import SheetQueryIntent, normalize_column_stem
+from app.security_guard import K_ANONYMITY_THRESHOLD, format_k_safe_count, is_small_cell_suppressed
 from app.trc_db_analytics import build_subcart_cc_lines
 from app.trc_terminologies import (
     SUBCART_SQD_TERMINOLOGIES,
@@ -229,23 +246,40 @@ def sanitize_prompt_label(value: Any, max_len: int = 0) -> str:
 
 @dataclass(frozen=True, slots=True)
 class TimeFilter:
-    """Immutable query time filter covering Year, Quarter, single/multi Month, or Exact Date."""
+    """Immutable query time filter covering Year, Quarter, single/multi Month, Exact Date, or Date Range."""
 
     year: str | None = None
     month: int | None = None
     quarter: int | None = None
     months: tuple[int, ...] = ()
     exact_date: date | None = None
+    date_start: date | None = None
+    date_end: date | None = None
 
     @property
     def is_active(self) -> bool:
         return bool(
-            self.year or self.month or self.quarter or self.months or self.exact_date
+            self.year
+            or self.month
+            or self.quarter
+            or self.months
+            or self.exact_date
+            or self.date_start
+            or self.date_end
         )
 
     def matches_raw_date(self, raw: str) -> bool:
         if self.exact_date is not None:
             return parse_full_date(raw) == self.exact_date
+        if self.date_start is not None or self.date_end is not None:
+            parsed = parse_full_date(raw)
+            if parsed is None:
+                return False
+            if self.date_start is not None and parsed < self.date_start:
+                return False
+            if self.date_end is not None and parsed > self.date_end:
+                return False
+            return True
         yr, mo = parse_year_month(raw)
         return self.matches_year_month(yr, mo)
 
@@ -264,6 +298,10 @@ class TimeFilter:
     def format_label(self) -> str:
         if self.exact_date is not None:
             return f"Date={self.exact_date.isoformat()}"
+        if self.date_start is not None or self.date_end is not None:
+            lo = self.date_start.isoformat() if self.date_start else "…"
+            hi = self.date_end.isoformat() if self.date_end else "…"
+            return f"Range={lo}..{hi}"
         parts: list[str] = []
         if self.year:
             parts.append(f"Year={self.year}")
@@ -982,8 +1020,43 @@ def _normalize_sex(raw: str) -> str:
     return clean.title() if clean else "Unspecified"
 
 
-def _parse_single_time_filter(text: str) -> TimeFilter:
-    """Parses Year, Quarter, single/multi Month range, or Exact Date from a single text string."""
+_REL_TODAY_RE = re.compile(r"\b(?:today|ngayong\s+araw|ita\s+nga\s+aldaw)\b", re.IGNORECASE)
+_REL_YESTERDAY_RE = re.compile(r"\b(?:yesterday|kahapon|idi\s+kalman)\b", re.IGNORECASE)
+_REL_THIS_WEEK_RE = re.compile(r"\b(?:this\s+week|ngayong\s+linggo)\b", re.IGNORECASE)
+_REL_LAST_WEEK_RE = re.compile(r"\b(?:last\s+week|past\s+week|previous\s+week|nakaraang\s+linggo)\b", re.IGNORECASE)
+_REL_THIS_MONTH_RE = re.compile(r"\b(?:this\s+month|current\s+month|ngayong\s+buwan|nitong\s+buwan|ita\s+a\s+bulan)\b", re.IGNORECASE)
+_REL_LAST_MONTH_RE = re.compile(r"\b(?:last\s+month|previous\s+month|prior\s+month|nakaraang\s+buwan|napan\s+a\s+bulan)\b", re.IGNORECASE)
+_REL_THIS_QUARTER_RE = re.compile(r"\b(?:this\s+quarter|current\s+quarter)\b", re.IGNORECASE)
+_REL_LAST_QUARTER_RE = re.compile(r"\b(?:last\s+quarter|previous\s+quarter|prior\s+quarter)\b", re.IGNORECASE)
+_REL_YTD_RE = re.compile(r"\b(?:ytd|year[\s-]+to[\s-]+date)\b", re.IGNORECASE)
+_REL_THIS_YEAR_RE = re.compile(r"\b(?:this\s+year|current\s+year|ngayong\s+taon|nitong\s+taon)\b", re.IGNORECASE)
+_REL_LAST_YEAR_RE = re.compile(r"\b(?:last\s+year|previous\s+year|prior\s+year|nakaraang\s+taon)\b", re.IGNORECASE)
+
+
+def find_latest_encoded_date(
+    rows: Sequence[dict[str, str]],
+    date_cols: Sequence[str],
+) -> date | None:
+    """Finds the most recent valid calendar date encoded across a workbook's date columns (ignoring 1899/1900)."""
+    latest: date | None = None
+    if not rows or not date_cols:
+        return None
+    primary_col = date_cols[0]
+    for r in rows:
+        dt = parse_full_date(str(r.get(primary_col, "")))
+        if dt is not None and dt.year >= 2000 and (latest is None or dt > latest):
+            latest = dt
+    if latest is None and len(date_cols) > 1:
+        for r in rows:
+            for col in date_cols[1:]:
+                dt = parse_full_date(str(r.get(col, "")))
+                if dt is not None and dt.year >= 2000 and (latest is None or dt > latest):
+                    latest = dt
+    return latest
+
+
+def _parse_single_time_filter(text: str, *, today: date | None = None) -> TimeFilter:
+    """Parses explicit Year/Quarter/Month/Exact Date OR live Asia/Manila relative date phrases."""
     lowered = (text or "").lower()
     if not lowered:
         return TimeFilter()
@@ -1018,12 +1091,66 @@ def _parse_single_time_filter(text: str) -> TimeFilter:
         (q_num for pat, q_num in _QUARTER_REGEXES if pat.search(lowered)),
         None,
     )
-    return TimeFilter(
-        year=target_year,
-        month=single_month,
-        quarter=target_quarter,
-        months=multi_months,
-    )
+    if target_year or single_month or multi_months or target_quarter:
+        return TimeFilter(
+            year=target_year,
+            month=single_month,
+            quarter=target_quarter,
+            months=multi_months,
+        )
+
+    # Resolve live Philippine Time (Asia/Manila) relative date phrases when no explicit date/year/month was stated
+    ref_today = today if today is not None else get_manila_today()
+    if _REL_TODAY_RE.search(lowered):
+        return TimeFilter(
+            year=f"{ref_today.year:04d}",
+            month=ref_today.month,
+            exact_date=ref_today,
+        )
+    if _REL_YESTERDAY_RE.search(lowered):
+        yest = ref_today - timedelta(days=1)
+        return TimeFilter(
+            year=f"{yest.year:04d}",
+            month=yest.month,
+            exact_date=yest,
+        )
+    if _REL_THIS_WEEK_RE.search(lowered):
+        week_start = ref_today - timedelta(days=ref_today.weekday())
+        return TimeFilter(date_start=week_start, date_end=ref_today)
+    if _REL_LAST_WEEK_RE.search(lowered):
+        this_mon = ref_today - timedelta(days=ref_today.weekday())
+        return TimeFilter(
+            date_start=this_mon - timedelta(days=7),
+            date_end=this_mon - timedelta(days=1),
+        )
+    if _REL_THIS_MONTH_RE.search(lowered) and not _REL_LAST_MONTH_RE.search(lowered):
+        return TimeFilter(year=f"{ref_today.year:04d}", month=ref_today.month)
+    if _REL_LAST_MONTH_RE.search(lowered) and not _REL_THIS_MONTH_RE.search(lowered):
+        prev_mo = 12 if ref_today.month == 1 else (ref_today.month - 1)
+        prev_yr = (ref_today.year - 1) if ref_today.month == 1 else ref_today.year
+        return TimeFilter(year=f"{prev_yr:04d}", month=prev_mo)
+    if _REL_THIS_QUARTER_RE.search(lowered) and not _REL_LAST_QUARTER_RE.search(lowered):
+        return TimeFilter(
+            year=f"{ref_today.year:04d}",
+            quarter=_month_to_quarter(ref_today.month),
+        )
+    if _REL_LAST_QUARTER_RE.search(lowered) and not _REL_THIS_QUARTER_RE.search(lowered):
+        curr_q = _month_to_quarter(ref_today.month)
+        prev_q = 4 if curr_q == 1 else (curr_q - 1)
+        prev_yr = (ref_today.year - 1) if curr_q == 1 else ref_today.year
+        return TimeFilter(year=f"{prev_yr:04d}", quarter=prev_q)
+    if _REL_YTD_RE.search(lowered):
+        return TimeFilter(
+            year=f"{ref_today.year:04d}",
+            date_start=date(ref_today.year, 1, 1),
+            date_end=ref_today,
+        )
+    if _REL_THIS_YEAR_RE.search(lowered) and not _REL_LAST_YEAR_RE.search(lowered):
+        return TimeFilter(year=f"{ref_today.year:04d}")
+    if _REL_LAST_YEAR_RE.search(lowered) and not _REL_THIS_YEAR_RE.search(lowered):
+        return TimeFilter(year=f"{ref_today.year - 1:04d}")
+
+    return TimeFilter()
 
 
 def extract_query_time_filter(
@@ -1048,7 +1175,12 @@ def extract_query_time_filter(
 
     primary = _parse_single_time_filter(query)
     if primary.is_active:
-        if primary.exact_date is None and primary.year is None:
+        if (
+            primary.exact_date is None
+            and primary.date_start is None
+            and primary.date_end is None
+            and primary.year is None
+        ):
             inherited_year = _nearest_fallback_year(ordered_fallbacks)
             if inherited_year is not None:
                 return TimeFilter(
@@ -1062,7 +1194,12 @@ def extract_query_time_filter(
     for idx, cand in enumerate(ordered_fallbacks):
         fb = _parse_single_time_filter(cand)
         if fb.is_active:
-            if fb.exact_date is None and fb.year is None:
+            if (
+                fb.exact_date is None
+                and fb.date_start is None
+                and fb.date_end is None
+                and fb.year is None
+            ):
                 inherited_year = _nearest_fallback_year(ordered_fallbacks[idx + 1 :])
                 if inherited_year is not None:
                     return TimeFilter(
@@ -1147,6 +1284,8 @@ def _build_category_and_age_sex_crosstab_lines(
     rows: list[dict[str, str]],
     schema: WorkbookSchema,
     group_order: list[str],
+    *,
+    enforce_k: bool = False,
 ) -> list[str]:
     """Cross-tabulates each categorical value (Province, Class, Status, etc.) and DOH Age Bracket by Sex."""
     if not schema.sex_col or not rows:
@@ -1179,13 +1318,18 @@ def _build_category_and_age_sex_crosstab_lines(
                     b_sex.items(), key=lambda kv: (-sum(kv[1].values()), kv[0])
                 ):
                     tot = sum(s_counts.values())
-                    s_str = ", ".join(f"{g}={s_counts.get(g, 0)}" for g in group_order)
+                    s_str = ", ".join(
+                        f"{g}={format_k_safe_count(s_counts.get(g, 0), enforce_k=enforce_k)}"
+                        for g in group_order
+                    )
                     u_str = (
-                        f", uniq={len(b_clients[b_label])}"
+                        f", uniq={format_k_safe_count(len(b_clients[b_label]), enforce_k=enforce_k)}"
                         if has_person_name and len(b_clients[b_label]) < tot
                         else ""
                     )
-                    parts.append(f"{b_label} ({s_str}, Total={tot}{u_str})")
+                    parts.append(
+                        f"{b_label} ({s_str}, Total={format_k_safe_count(tot, enforce_k=enforce_k)}{u_str})"
+                    )
                 out.append("  Age Brackets by Sex: " + " | ".join(parts))
             continue
 
@@ -1212,13 +1356,18 @@ def _build_category_and_age_sex_crosstab_lines(
                 val_sex.items(), key=lambda kv: (-sum(kv[1].values()), kv[0])
             )[:10]:
                 tot = sum(s_counts.values())
-                s_str = ", ".join(f"{g}={s_counts.get(g, 0)}" for g in group_order)
+                s_str = ", ".join(
+                    f"{g}={format_k_safe_count(s_counts.get(g, 0), enforce_k=enforce_k)}"
+                    for g in group_order
+                )
                 u_str = (
-                    f", uniq={len(val_clients[v_label])}"
+                    f", uniq={format_k_safe_count(len(val_clients[v_label]), enforce_k=enforce_k)}"
                     if has_person_name and len(val_clients[v_label]) < tot
                     else ""
                 )
-                parts.append(f"{v_label} ({s_str}, Total={tot}{u_str})")
+                parts.append(
+                    f"{v_label} ({s_str}, Total={format_k_safe_count(tot, enforce_k=enforce_k)}{u_str})"
+                )
             out.append(
                 f"  {compact_header_label(col, 28)} by Sex: " + " | ".join(parts)
             )
@@ -1229,6 +1378,8 @@ def _build_sex_crosstab_lines(
     rows: list[dict[str, str]],
     schema: WorkbookSchema,
     scope_label: str,
+    *,
+    enforce_k: bool = False,
 ) -> list[str]:
     if not rows or not schema.sex_col:
         return []
@@ -1244,7 +1395,11 @@ def _build_sex_crosstab_lines(
     out.append(
         "  Total Rows by Sex: "
         + ", ".join(
-            f"{g}={len(groups[g])} ({len(groups[g]) / total_rows * 100:.1f}%)"
+            (
+                f"{g}={format_k_safe_count(len(groups[g]), enforce_k=True)}"
+                if is_small_cell_suppressed(len(groups[g]), enforce_k=enforce_k)
+                else f"{g}={len(groups[g])} ({len(groups[g]) / total_rows * 100:.1f}%)"
+            )
             for g in group_order
         )
     )
@@ -1254,13 +1409,15 @@ def _build_sex_crosstab_lines(
     scope_clients = _collect_scope_clients(rows, name_col, schema.headers)
     if has_person_name:
         uniq_by_sex = [
-            f"{g}={len({pid for r in groups[g] if (pid := schema.extract_person_identity_key(r))})}"
+            f"{g}={format_k_safe_count(len({pid for r in groups[g] if (pid := schema.extract_person_identity_key(r))}), enforce_k=enforce_k)}"
             for g in group_order
         ]
         out.append("  Unique Clients by Sex: " + ", ".join(uniq_by_sex))
 
     out.extend(
-        _build_category_and_age_sex_crosstab_lines(rows, schema, group_order)
+        _build_category_and_age_sex_crosstab_lines(
+            rows, schema, group_order, enforce_k=enforce_k
+        )
     )
 
     metric_cols = [
@@ -1274,7 +1431,13 @@ def _build_sex_crosstab_lines(
 
     for col in metric_cols:
         line, covered_all = _format_sex_metric_column(
-            col, groups, group_order, schema, scope_clients, total_rows
+            col,
+            groups,
+            group_order,
+            schema,
+            scope_clients,
+            total_rows,
+            enforce_k=enforce_k,
         )
         if line:
             table_rows.append(line)
@@ -1299,6 +1462,8 @@ def _format_sex_metric_column(
     schema: WorkbookSchema,
     scope_clients: dict[str, str],
     total_scope_rows: int,
+    *,
+    enforce_k: bool = False,
 ) -> tuple[str | None, bool]:
     has_person_name = bool(
         schema.primary_name or resolve_split_name_columns(schema.headers) is not None
@@ -1338,29 +1503,45 @@ def _format_sex_metric_column(
     all_col_clients = set().union(*per_group_clients.values()) if has_person_name else set()
     uniq_suffix = (
         " (unique clients: "
-        + ", ".join(f"{g}={len(per_group_clients[g])}" for g in group_order)
-        + f", Total={len(all_col_clients)})"
+        + ", ".join(
+            f"{g}={format_k_safe_count(len(per_group_clients[g]), enforce_k=enforce_k)}"
+            for g in group_order
+        )
+        + f", Total={format_k_safe_count(len(all_col_clients), enforce_k=enforce_k)})"
         if has_person_name and all_col_clients and len(all_col_clients) < total_c
         else ""
     )
 
     gap_suffix = ""
-    if 1 < len(scope_clients) <= 40 and 0 < len(all_col_clients) < len(scope_clients):
+    if (
+        not enforce_k
+        and 1 < len(scope_clients) <= 40
+        and 0 < len(all_col_clients) < len(scope_clients)
+    ):
         missing_norms = sorted(set(scope_clients) - all_col_clients)
-        missing_names = ", ".join(scope_clients[n] for n in missing_norms[:8])
-        gap_suffix = f" [clients_with_0_entries={len(missing_norms)}: {missing_names}]"
+        missing_names = ", ".join(scope_clients[n] for n in missing_norms[:8] if scope_clients[n])
+        if missing_names:
+            gap_suffix = f" [clients_with_0_entries={len(missing_norms)}: {missing_names}]"
 
     if all_numeric and any(per_group_sum[g] != per_group_rows[g] for g in group_order):
-        stats = " | ".join(
-            f"{g}: rows={per_group_rows[g]}, sum={per_group_sum[g]:,.0f}"
-            if per_group_sum[g].is_integer()
-            else f"{g}: rows={per_group_rows[g]}, sum={per_group_sum[g]:,.2f}"
-            for g in group_order
-        )
+        stat_parts: list[str] = []
+        for g in group_order:
+            if is_small_cell_suppressed(per_group_rows[g], enforce_k=enforce_k):
+                stat_parts.append(
+                    f"{g}: rows={format_k_safe_count(per_group_rows[g], enforce_k=True)}"
+                )
+            elif per_group_sum[g].is_integer():
+                stat_parts.append(f"{g}: rows={per_group_rows[g]}, sum={per_group_sum[g]:,.0f}")
+            else:
+                stat_parts.append(f"{g}: rows={per_group_rows[g]}, sum={per_group_sum[g]:,.2f}")
+        stats = " | ".join(stat_parts)
     else:
         stats = (
-            " | ".join(f"{g}={per_group_rows[g]}" for g in group_order)
-            + f" | Total={total_c}"
+            " | ".join(
+                f"{g}={format_k_safe_count(per_group_rows[g], enforce_k=enforce_k)}"
+                for g in group_order
+            )
+            + f" | Total={format_k_safe_count(total_c, enforce_k=enforce_k)}"
         )
     return (
         f"  - {short_col}: {stats}{uniq_suffix}{gap_suffix}",
@@ -1371,6 +1552,8 @@ def _format_sex_metric_column(
 def _build_tab_crosstab_lines(
     tab_rows: dict[str, list[dict[str, str]]],
     schema: WorkbookSchema,
+    *,
+    enforce_k: bool = False,
 ) -> list[str]:
     """Computes per-tab breakdowns (rows, unique clients, sex split, and key categories) for multi-tab sheets."""
     if len(tab_rows) <= 1:
@@ -1388,21 +1571,20 @@ def _build_tab_crosstab_lines(
     ][:4]
 
     for t_name, t_list in tab_rows.items():
-        parts: list[str] = [f"rows={len(t_list)}"]
-        if has_person_name:
-            u_names = {
-                _normalize_client_name(nm)
-                for r in t_list
-                if is_non_empty_entry(nm := schema.extract_person_name(r))
-            }
-            parts.append(f"unique_clients={len(u_names)}")
+        parts: list[str] = [f"rows={format_k_safe_count(len(t_list), enforce_k=enforce_k)}"]
+        if has_person_name or any(r.get("_Anon_Person_Id") for r in t_list):
+            u_count = len(_collect_scope_clients(t_list, schema.primary_name, schema.headers))
+            parts.append(f"unique_clients={format_k_safe_count(u_count, enforce_k=enforce_k)}")
         if schema.sex_col:
             s_counts = Counter(
                 _normalize_sex(str(r.get(schema.sex_col, ""))) for r in t_list
             )
             parts.append(
                 "sex=("
-                + ", ".join(f"{k}={v}" for k, v in sorted(s_counts.items()))
+                + ", ".join(
+                    f"{k}={format_k_safe_count(v, enforce_k=enforce_k)}"
+                    for k, v in sorted(s_counts.items())
+                )
                 + ")"
             )
         for c_col in extra_cat_cols:
@@ -1415,7 +1597,12 @@ def _build_tab_crosstab_lines(
                 top_c = sorted(c_freq.items(), key=lambda kv: (-kv[1], kv[0]))[:6]
                 short_c = compact_header_label(c_col, 24)
                 parts.append(
-                    f"{short_c}=(" + ", ".join(f"{k}:{v}" for k, v in top_c) + ")"
+                    f"{short_c}=("
+                    + ", ".join(
+                        f"{k}:{format_k_safe_count(v, enforce_k=enforce_k)}"
+                        for k, v in top_c
+                    )
+                    + ")"
                 )
         out.append(f"    - Tab '{sanitize_prompt_label(t_name, 48)}': " + " | ".join(parts))
     return out
@@ -1598,6 +1785,7 @@ def _build_query_value_filter_lines(
     *,
     chat_mode: bool = False,
     intent: SheetQueryIntent | None = None,
+    enforce_k: bool = False,
 ) -> list[str]:
     """Detects exact cell values, partial phrases, and multi-column AND intersections from the user's query."""
     cleaned_q = _MENTION_RE.sub("", (query or "")).strip().lower()
@@ -1671,17 +1859,30 @@ def _build_query_value_filter_lines(
     ]
     for col, pred_label, subset in matched_filters[:3]:
         short_col = compact_header_label(col, 32)
+        if is_small_cell_suppressed(len(subset), enforce_k=enforce_k):
+            out.append(
+                f"    * Filter `{short_col} {pred_label}`: "
+                f"{format_k_safe_count(len(subset), enforce_k=True)} matching rows "
+                "(details suppressed for RA 10173 k-anonymity)"
+            )
+            continue
         out.append(
-            f"    * Filter `{short_col} {pred_label}`: {len(subset)} matching rows (out of {len(rows)})"
+            f"    * Filter `{short_col} {pred_label}`: "
+            f"{format_k_safe_count(len(subset), enforce_k=enforce_k)} matching rows "
+            f"(out of {format_k_safe_count(len(rows), enforce_k=enforce_k)})"
         )
         if chat_mode:
             out.extend(
                 _build_compact_subset_profile(
-                    subset, schema, db_spec=db_spec, intent=intent
+                    subset, schema, db_spec=db_spec, intent=intent, enforce_k=enforce_k
                 )
             )
         else:
-            out.extend(_profile_all_columns(subset, schema, db_spec=db_spec))
+            out.extend(
+                _profile_all_columns(
+                    subset, schema, db_spec=db_spec, enforce_k=enforce_k
+                )
+            )
 
     distinct_col_filters: list[tuple[str, str, list[dict[str, str]]]] = []
     used_cols: set[str] = set()
@@ -1721,23 +1922,47 @@ def _build_query_value_filter_lines(
             f"{compact_header_label(c, 24)} {p}"
             for c, p, _ in distinct_col_filters[:4]
         )
-        out.append(
-            f"\n    * Compound AND Filter (`{compound_desc}`): {len(compound_rows)} matching rows (out of {len(rows)})"
-        )
-        if compound_rows:
-            if chat_mode:
-                out.extend(
-                    _build_compact_subset_profile(
-                        compound_rows, schema, db_spec=db_spec, intent=intent
+        if is_small_cell_suppressed(len(compound_rows), enforce_k=enforce_k):
+            out.append(
+                f"\n    * Compound AND Filter (`{compound_desc}`): "
+                f"{format_k_safe_count(len(compound_rows), enforce_k=True)} matching rows "
+                "(details suppressed for RA 10173 k-anonymity)"
+            )
+        else:
+            out.append(
+                f"\n    * Compound AND Filter (`{compound_desc}`): "
+                f"{format_k_safe_count(len(compound_rows), enforce_k=enforce_k)} matching rows "
+                f"(out of {format_k_safe_count(len(rows), enforce_k=enforce_k)})"
+            )
+            if compound_rows:
+                if chat_mode:
+                    out.extend(
+                        _build_compact_subset_profile(
+                            compound_rows,
+                            schema,
+                            db_spec=db_spec,
+                            intent=intent,
+                            enforce_k=enforce_k,
+                        )
                     )
-                )
-            else:
-                out.extend(_profile_all_columns(compound_rows, schema, db_spec=db_spec))
+                else:
+                    out.extend(
+                        _profile_all_columns(
+                            compound_rows,
+                            schema,
+                            db_spec=db_spec,
+                            enforce_k=enforce_k,
+                        )
+                    )
 
     return out
 
 
-def _format_period_deltas(counts: Counter[str]) -> str:
+def _format_period_deltas(
+    counts: Counter[str],
+    *,
+    enforce_k: bool = False,
+) -> str:
     keys = sorted(counts)
     if len(keys) < 2 or len(keys) > 12:
         return ""
@@ -1745,6 +1970,10 @@ def _format_period_deltas(counts: Counter[str]) -> str:
     for prev_k, curr_k in zip(keys, keys[1:]):
         prev_v = counts[prev_k]
         curr_v = counts[curr_k]
+        if is_small_cell_suppressed(prev_v, enforce_k=enforce_k) or is_small_cell_suppressed(
+            curr_v, enforce_k=enforce_k
+        ):
+            continue
         diff = curr_v - prev_v
         sign = "+" if diff >= 0 else ""
         pct = f" ({sign}{diff / prev_v * 100:.1f}%)" if prev_v > 0 else ""
@@ -1757,6 +1986,7 @@ def _profile_date_rollups(
     primary_date: str | None,
     *,
     include_forecast: bool = True,
+    enforce_k: bool = False,
 ) -> list[str]:
     if not primary_date:
         return []
@@ -1776,32 +2006,46 @@ def _profile_date_rollups(
     lines: list[str] = []
     if year_counts:
         short_d = compact_header_label(primary_date, 32)
-        y_deltas = _format_period_deltas(year_counts)
+        y_deltas = _format_period_deltas(year_counts, enforce_k=enforce_k)
         lines.append(
             f"  Rows by Year ('{short_d}'): "
-            + ", ".join(f"{y}={c}" for y, c in sorted(year_counts.items()))
+            + ", ".join(
+                f"{y}={format_k_safe_count(c, enforce_k=enforce_k)}"
+                for y, c in sorted(year_counts.items())
+            )
             + (f" | YoY Delta: {y_deltas}" if y_deltas else "")
         )
     if quarter_counts:
-        q_deltas = _format_period_deltas(quarter_counts)
+        q_deltas = _format_period_deltas(quarter_counts, enforce_k=enforce_k)
         lines.append(
             "  Rows by Quarter: "
-            + ", ".join(f"{q}={c}" for q, c in sorted(quarter_counts.items()))
+            + ", ".join(
+                f"{q}={format_k_safe_count(c, enforce_k=enforce_k)}"
+                for q, c in sorted(quarter_counts.items())
+            )
             + (f" | QoQ Delta: {q_deltas}" if q_deltas else "")
         )
     if semester_counts:
         lines.append(
             "  Rows by Semester: "
-            + ", ".join(f"{s}={c}" for s, c in sorted(semester_counts.items()))
+            + ", ".join(
+                f"{s}={format_k_safe_count(c, enforce_k=enforce_k)}"
+                for s, c in sorted(semester_counts.items())
+            )
         )
     if 1 < len(ym_counts) <= 36:
-        m_deltas = _format_period_deltas(ym_counts)
+        m_deltas = _format_period_deltas(ym_counts, enforce_k=enforce_k)
         lines.append(
             "  Rows by Month (YYYY-MM): "
-            + ", ".join(f"{ym}={c}" for ym, c in sorted(ym_counts.items()))
+            + ", ".join(
+                f"{ym}={format_k_safe_count(c, enforce_k=enforce_k)}"
+                for ym, c in sorted(ym_counts.items())
+            )
             + (f" | MoM Delta: {m_deltas}" if m_deltas else "")
         )
-    if include_forecast:
+    if include_forecast and not (
+        enforce_k and any(is_small_cell_suppressed(c, enforce_k=True) for c in ym_counts.values())
+    ):
         lines.extend(build_time_series_forecast_lines(ym_counts, quarter_counts))
     return lines
 
@@ -1826,6 +2070,8 @@ def _build_forecast_only_lines(
 def _profile_admission_cohorts(
     rows: list[dict[str, str]],
     schema: WorkbookSchema,
+    *,
+    enforce_k: bool = False,
 ) -> list[str]:
     """Splits rows/clients into Newly Admitted vs Carry-Over when both Date Rendered and Date Admitted exist."""
     if (
@@ -1845,33 +2091,30 @@ def _profile_admission_cohorts(
         a_yr, a_mo = parse_year_month(str(r.get(schema.admitted_col, "")))
         if not r_yr or not a_yr:
             continue
-        raw_c_name = schema.extract_person_name(r)
-        c_name = (
-            _normalize_client_name(raw_c_name)
-            if is_non_empty_entry(raw_c_name)
-            else ""
-        )
+        c_key = schema.extract_person_identity_key(r)
         if (a_yr, a_mo or 0) == (r_yr, r_mo or 0):
             new_rows += 1
-            if c_name:
-                new_clients.add(c_name)
+            if c_key:
+                new_clients.add(c_key)
         elif (a_yr, a_mo or 0) < (r_yr, r_mo or 0):
             carry_rows += 1
-            if c_name:
-                carry_clients.add(c_name)
+            if c_key:
+                carry_clients.add(c_key)
 
     if new_rows == 0 and carry_rows == 0:
         return []
 
+    new_r_txt = format_k_safe_count(new_rows, enforce_k=enforce_k)
+    carry_r_txt = format_k_safe_count(carry_rows, enforce_k=enforce_k)
     new_str = (
-        f"{new_rows} rows ({len(new_clients)} unique clients)"
+        f"{new_r_txt} rows ({format_k_safe_count(len(new_clients), enforce_k=enforce_k)} unique clients)"
         if new_clients
-        else f"{new_rows} rows"
+        else f"{new_r_txt} rows"
     )
     carry_str = (
-        f"{carry_rows} rows ({len(carry_clients)} unique clients)"
+        f"{carry_r_txt} rows ({format_k_safe_count(len(carry_clients), enforce_k=enforce_k)} unique clients)"
         if carry_clients
-        else f"{carry_rows} rows"
+        else f"{carry_r_txt} rows"
     )
     return [
         f"  Admission Cohort Split: New Admissions in Rendered Month={new_str} | Carry-Over from Prior Month/Year={carry_str}"
@@ -1962,6 +2205,8 @@ def _profile_single_column(
     rows: list[dict[str, str]],
     schema: WorkbookSchema,
     total_unique_clients: int,
+    *,
+    enforce_k: bool = False,
 ) -> tuple[str | None, bool]:
     freq: Counter[str] = Counter()
     cat_clients: dict[str, set[str]] = defaultdict(set)
@@ -1997,17 +2242,33 @@ def _profile_single_column(
     if non_empty == 0:
         return short_col, True
 
+    if is_small_cell_suppressed(non_empty, enforce_k=enforce_k):
+        return (
+            f"  Column '{short_col}': {format_k_safe_count(non_empty, enforce_k=True)} active rows "
+            "(values suppressed for RA 10173 k-anonymity)",
+            False,
+        )
+
     if _AGE_HEADER_RE.search(col) and numeric_vals:
         brackets = Counter(_age_to_bracket(av) for av in numeric_vals if 0 < av < 120)
         avg_age = sum(numeric_vals) / len(numeric_vals)
         med_age = median(numeric_vals)
         bracket_str = ", ".join(
-            f"{k}={v} ({v / len(numeric_vals) * 100:.0f}%)"
+            (
+                f"{k}={format_k_safe_count(v, enforce_k=True)}"
+                if is_small_cell_suppressed(v, enforce_k=enforce_k)
+                else f"{k}={v} ({v / len(numeric_vals) * 100:.0f}%)"
+            )
             for k, v in sorted(brackets.items(), key=lambda kv: (-kv[1], kv[0]))
         )
+        range_part = (
+            ""
+            if enforce_k
+            else f", min={min(numeric_vals):.0f}, max={max(numeric_vals):.0f}"
+        )
         return (
-            f"  Column '{short_col}' ({non_empty} filled): avg={avg_age:.1f}, median={med_age:.1f}, "
-            f"min={min(numeric_vals):.0f}, max={max(numeric_vals):.0f} | Age Brackets: {bracket_str}",
+            f"  Column '{short_col}' ({format_k_safe_count(non_empty, enforce_k=enforce_k)} filled): "
+            f"avg={avg_age:.1f}, median={med_age:.1f}{range_part} | Age Brackets: {bracket_str}",
             False,
         )
 
@@ -2016,9 +2277,14 @@ def _profile_single_column(
         total_s = sum(numeric_vals)
         avg_s = total_s / len(numeric_vals)
         med_s = median(numeric_vals)
+        range_part = (
+            ""
+            if enforce_k
+            else f", min={min(numeric_vals):,.2f}, max={max(numeric_vals):,.2f}"
+        )
         return (
-            f"  Column '{short_col}': {non_empty} active rows | "
-            f"sum={total_s:,.2f}, avg={avg_s:,.2f}, median={med_s:,.2f}, min={min(numeric_vals):,.2f}, max={max(numeric_vals):,.2f}",
+            f"  Column '{short_col}': {format_k_safe_count(non_empty, enforce_k=enforce_k)} active rows | "
+            f"sum={total_s:,.2f}, avg={avg_s:,.2f}, median={med_s:,.2f}{range_part}",
             False,
         )
 
@@ -2030,15 +2296,22 @@ def _profile_single_column(
             and len(rows) > total_unique_clients
         )
         breakdown = ", ".join(
-            f"{k}={v} ({len(cat_clients.get(k, set()))} uniq)"
+            f"{k}={format_k_safe_count(v, enforce_k=enforce_k)} "
+            f"({format_k_safe_count(len(cat_clients.get(k, set())), enforce_k=enforce_k)} uniq)"
             if show_uniq and len(cat_clients.get(k, set())) < v
-            else f"{k}={v}"
+            else f"{k}={format_k_safe_count(v, enforce_k=enforce_k)}"
             for k, v in top_items
         )
-        return f"  Column '{short_col}' ({non_empty}/{len(rows)} rows): {breakdown}", False
+        return (
+            f"  Column '{short_col}' "
+            f"({format_k_safe_count(non_empty, enforce_k=enforce_k)}/{format_k_safe_count(len(rows), enforce_k=enforce_k)} rows): "
+            f"{breakdown}",
+            False,
+        )
 
     return (
-        f"  Column '{short_col}': {non_empty}/{len(rows)} active rows ({len(freq)} distinct values)",
+        f"  Column '{short_col}': {format_k_safe_count(non_empty, enforce_k=enforce_k)}/"
+        f"{format_k_safe_count(len(rows), enforce_k=enforce_k)} active rows ({len(freq)} distinct values)",
         False,
     )
 
@@ -2225,23 +2498,29 @@ def _build_compact_subset_profile(
     *,
     db_spec: InstitutionalDatabaseSpec | None = None,
     intent: SheetQueryIntent | None = None,
+    enforce_k: bool = False,
 ) -> list[str]:
     """Produces a compact, high-signal profile for query-filtered subsets without re-running heavy ML engines."""
     if not rows:
         return []
     lines: list[str] = []
-    lines.extend(_profile_date_rollups(rows, schema.primary_date, include_forecast=False))
+    lines.extend(
+        _profile_date_rollups(
+            rows, schema.primary_date, include_forecast=False, enforce_k=enforce_k
+        )
+    )
     has_person_name = has_person_identity_for_rows(rows, schema)
     total_unique = 0
     if has_person_name:
         uniq = _collect_scope_clients(rows, schema.primary_name, schema.headers)
         total_unique = len(uniq)
         if uniq:
-            display_names = [v for v in uniq.values() if v]
+            display_names = [v for v in uniq.values() if v] if not enforce_k else []
             sample = ", ".join(display_names[:10])
             suffix = f" (e.g., {sample})" if (display_names and len(display_names) <= 10) else ""
             lines.append(
-                f"  Unique Clients: {total_unique} unique clients across {len(rows)} matching rows{suffix}"
+                f"  Unique Clients: {format_k_safe_count(total_unique, enforce_k=enforce_k)} unique clients across "
+                f"{format_k_safe_count(len(rows), enforce_k=enforce_k)} matching rows{suffix}"
             )
     if schema.sex_col:
         sex_counts = Counter(
@@ -2250,11 +2529,15 @@ def _build_compact_subset_profile(
         lines.append(
             "  Total Rows by Sex: "
             + ", ".join(
-                f"{k}={v} ({v / len(rows) * 100:.1f}%)"
+                (
+                    f"{k}={format_k_safe_count(v, enforce_k=True)}"
+                    if is_small_cell_suppressed(v, enforce_k=enforce_k)
+                    else f"{k}={v} ({v / len(rows) * 100:.1f}%)"
+                )
                 for k, v in sorted(sex_counts.items())
             )
         )
-    if intent and intent.wants_db_specific and db_spec is not None:
+    if intent and intent.wants_db_specific and db_spec is not None and not enforce_k:
         lines.extend(
             build_db_specific_analytics_lines(
                 db_spec.db_number,
@@ -2271,7 +2554,7 @@ def _build_compact_subset_profile(
                 continue
             if _col_matches_query_terms(col, q_set):
                 col_line, is_empty = _profile_single_column(
-                    col, rows, schema, total_unique
+                    col, rows, schema, total_unique, enforce_k=enforce_k
                 )
                 if not is_empty and col_line:
                     lines.append(col_line)
@@ -2293,6 +2576,8 @@ def _profile_columns_for_intent(
         return []
     adapters = _get_ml_adapters()
     core_cols = (schema.primary_name, schema.primary_date, schema.admitted_col)
+    names_redacted = bool(wb.get("_namesRedacted"))
+    enforce_k = names_redacted
     is_tiny_wb = len(rows) <= 10 and not is_time_slice
     lines: list[str] = []
 
@@ -2302,13 +2587,16 @@ def _profile_columns_for_intent(
     if is_time_slice:
         lines.extend(
             _profile_date_rollups(
-                rows, schema.primary_date, include_forecast=intent.wants_forecast
+                rows,
+                schema.primary_date,
+                include_forecast=intent.wants_forecast,
+                enforce_k=enforce_k,
             )
         )
-    elif intent.wants_forecast:
+    elif intent.wants_forecast and not enforce_k:
         lines.extend(_build_forecast_only_lines(rows, schema.primary_date))
 
-    if intent.wants_db_specific or intent.wants_full_summary:
+    if (intent.wants_db_specific or intent.wants_full_summary) and not enforce_k:
         lines.extend(
             build_db_specific_analytics_lines(
                 db_spec.db_number if db_spec else None,
@@ -2323,9 +2611,9 @@ def _profile_columns_for_intent(
             lines.extend(build_subcart_cc_lines(rows, schema.headers, adapters))
 
     if intent.wants_dossiers or intent.wants_full_summary or is_tiny_wb:
-        lines.extend(_profile_admission_cohorts(rows, schema))
+        lines.extend(_profile_admission_cohorts(rows, schema, enforce_k=enforce_k))
 
-    if intent.wants_forecast:
+    if intent.wants_forecast and not enforce_k:
         lines.extend(
             build_graduation_and_bed_forecast_lines(
                 rows, schema.headers, core_cols, adapters
@@ -2337,7 +2625,6 @@ def _profile_columns_for_intent(
             )
         )
 
-    names_redacted = bool(wb.get("_namesRedacted"))
     total_unique_clients = 0
     if names_redacted:
         if has_person_identity_for_rows(rows, schema):
@@ -2373,7 +2660,7 @@ def _profile_columns_for_intent(
     if not is_time_slice and not names_redacted and (intent.wants_rankings or intent.wants_full_summary):
         lines.extend(_build_executive_rankings(rows, schema))
 
-    if not is_time_slice and (
+    if not is_time_slice and not names_redacted and (
         intent.wants_anomalies
         or (db_spec is not None and db_spec.db_number == 2 and intent.wants_full_summary)
     ):
@@ -2381,7 +2668,7 @@ def _profile_columns_for_intent(
             build_anomaly_and_kmg_audit_lines(rows, schema.headers, core_cols, adapters)
         )
 
-    if intent.wants_correlations and not is_time_slice:
+    if intent.wants_correlations and not is_time_slice and not names_redacted:
         lines.extend(
             build_multivariate_driver_and_cooccurrence_lines(
                 rows,
@@ -2415,7 +2702,7 @@ def _profile_columns_for_intent(
     empty_cols: list[str] = []
     for col in cols_to_profile:
         col_line, is_empty = _profile_single_column(
-            col, rows, schema, total_unique_clients
+            col, rows, schema, total_unique_clients, enforce_k=enforce_k
         )
         if is_empty and col_line:
             empty_cols.append(col_line)
@@ -2438,7 +2725,11 @@ def _profile_columns_for_intent(
             or is_time_slice
         )
     ):
-        lines.extend(_build_sex_crosstab_lines(rows, schema, scope_label=scope_label))
+        lines.extend(
+            _build_sex_crosstab_lines(
+                rows, schema, scope_label=scope_label, enforce_k=enforce_k
+            )
+        )
 
     return lines
 
@@ -2447,6 +2738,8 @@ def _profile_all_columns(
     rows: list[dict[str, str]],
     schema: WorkbookSchema,
     db_spec: InstitutionalDatabaseSpec | None = None,
+    *,
+    enforce_k: bool = False,
 ) -> list[str]:
     """Profiles 100% of active columns plus ML forecasts, occupancy/tranche rules, risk scores, anomalies, and statistical drivers."""
     if not rows:
@@ -2454,61 +2747,69 @@ def _profile_all_columns(
     adapters = _get_ml_adapters()
     core_cols = (schema.primary_name, schema.primary_date, schema.admitted_col)
 
-    lines = _profile_date_rollups(rows, schema.primary_date)
-    lines.extend(
-        build_db_specific_analytics_lines(
-            db_spec.db_number if db_spec else None,
-            rows,
-            schema.headers,
-            (schema.primary_name, schema.primary_date, schema.sex_col),
-            adapters,
+    lines = _profile_date_rollups(rows, schema.primary_date, enforce_k=enforce_k)
+    if not enforce_k:
+        lines.extend(
+            build_db_specific_analytics_lines(
+                db_spec.db_number if db_spec else None,
+                rows,
+                schema.headers,
+                (schema.primary_name, schema.primary_date, schema.sex_col),
+                adapters,
+            )
         )
-    )
-    lines.extend(_profile_admission_cohorts(rows, schema))
-    lines.extend(
-        build_graduation_and_bed_forecast_lines(
-            rows, schema.headers, core_cols, adapters
+    lines.extend(_profile_admission_cohorts(rows, schema, enforce_k=enforce_k))
+    if not enforce_k:
+        lines.extend(
+            build_graduation_and_bed_forecast_lines(
+                rows, schema.headers, core_cols, adapters
+            )
         )
-    )
-    lines.extend(
-        build_pharmacy_inventory_forecast_lines(
-            rows, schema.headers, schema.primary_date, adapters
+        lines.extend(
+            build_pharmacy_inventory_forecast_lines(
+                rows, schema.headers, schema.primary_date, adapters
+            )
         )
-    )
-    total_unique_clients, client_lines = _profile_client_attendance(rows, schema)
-    lines.extend(client_lines)
-    lines.extend(
-        build_disengagement_risk_lines(
-            rows,
-            schema.headers,
-            (schema.primary_name, schema.primary_date),
-            adapters,
-            db_number=db_spec.db_number if db_spec else None,
+        total_unique_clients, client_lines = _profile_client_attendance(rows, schema)
+        lines.extend(client_lines)
+        lines.extend(
+            build_disengagement_risk_lines(
+                rows,
+                schema.headers,
+                (schema.primary_name, schema.primary_date),
+                adapters,
+                db_number=db_spec.db_number if db_spec else None,
+            )
         )
-    )
-    lines.extend(_build_client_dossiers(rows, schema))
-    lines.extend(_build_executive_rankings(rows, schema))
-    lines.extend(_profile_csm_sqd_ratings(rows, schema))
-    if db_spec is None or db_spec.db_number != 2:
-        lines.extend(build_subcart_cc_lines(rows, schema.headers, adapters))
-    lines.extend(
-        build_anomaly_and_kmg_audit_lines(rows, schema.headers, core_cols, adapters)
-    )
-    lines.extend(
-        build_multivariate_driver_and_cooccurrence_lines(
-            rows,
-            schema.headers,
-            (schema.sex_col, schema.primary_name, schema.date_cols),
-            adapters,
+        lines.extend(_build_client_dossiers(rows, schema))
+        lines.extend(_build_executive_rankings(rows, schema))
+        lines.extend(_profile_csm_sqd_ratings(rows, schema))
+        if db_spec is None or db_spec.db_number != 2:
+            lines.extend(build_subcart_cc_lines(rows, schema.headers, adapters))
+        lines.extend(
+            build_anomaly_and_kmg_audit_lines(rows, schema.headers, core_cols, adapters)
         )
-    )
+        lines.extend(
+            build_multivariate_driver_and_cooccurrence_lines(
+                rows,
+                schema.headers,
+                (schema.sex_col, schema.primary_name, schema.date_cols),
+                adapters,
+            )
+        )
+    else:
+        total_unique_clients = (
+            len(_collect_scope_clients(rows, schema.primary_name, schema.headers))
+            if has_person_identity_for_rows(rows, schema)
+            else 0
+        )
 
     empty_cols: list[str] = []
     for col in schema.headers:
         if col == "_Tab":
             continue
         col_line, is_empty = _profile_single_column(
-            col, rows, schema, total_unique_clients
+            col, rows, schema, total_unique_clients, enforce_k=enforce_k
         )
         if is_empty and col_line:
             empty_cols.append(col_line)
@@ -2676,19 +2977,27 @@ def build_chart_candidates_context(
     if not rows:
         return []
 
+    enforce_k = bool(wb.get("_namesRedacted"))
+    safe_wb_title = sanitize_prompt_label(wb.get("workbookTitle", "Sheet"), 64) or "Sheet"
+    if is_small_cell_suppressed(len(rows), enforce_k=enforce_k):
+        return [
+            "\n[K-ANONYMITY PRIVACY GUARD]:",
+            f"  Scope: {safe_wb_title} — Fewer than {K_ANONYMITY_THRESHOLD} matching rows "
+            f"({format_k_safe_count(len(rows), enforce_k=True)}); subgroup chart data is suppressed for RA 10173 privacy.",
+        ]
+
     kpis: list[dict[str, str]] = [
-        {"label": "Active Rows", "value": f"{len(rows):,}"},
+        {"label": "Active Rows", "value": format_k_safe_count(len(rows), enforce_k=enforce_k)},
     ]
-    if schema.primary_name or resolve_split_name_columns(schema.headers) is not None:
+    if has_person_identity_for_rows(rows, schema):
         uniq = len(_collect_scope_clients(rows, schema.primary_name, schema.headers))
-        kpis.append({"label": "Unique Clients", "value": f"{uniq:,}"})
+        kpis.append({"label": "Unique Clients", "value": format_k_safe_count(uniq, enforce_k=enforce_k)})
     if schema.sex_col:
         sex_c = Counter(_normalize_sex(str(r.get(schema.sex_col, ""))) for r in rows)
         for s_name in ("Male", "Female"):
             if s_name in sex_c:
-                kpis.append({"label": s_name, "value": f"{sex_c[s_name]:,}"})
+                kpis.append({"label": s_name, "value": format_k_safe_count(sex_c[s_name], enforce_k=enforce_k)})
 
-    safe_wb_title = sanitize_prompt_label(wb.get("workbookTitle", "Sheet"), 64) or "Sheet"
     out = [
         "\n[PYTHON PRE-VERIFIED CHART DATA CANDIDATES (USE THESE EXACT NUMBERS IN YOUR ```chart JSON)]:",
         f"  Scope: {safe_wb_title} — {scope_label}",
@@ -2716,13 +3025,20 @@ def build_chart_candidates_context(
                 if _normalize_sex(str(r.get(schema.sex_col, ""))) == "Female"
                 and is_non_empty_entry(str(r.get(col, "")))
             )
-            if m_cnt + f_cnt > 0:
+            tot_cnt = m_cnt + f_cnt
+            if tot_cnt > 0:
+                if enforce_k and (
+                    is_small_cell_suppressed(tot_cnt, enforce_k=True)
+                    or is_small_cell_suppressed(m_cnt, enforce_k=True)
+                    or is_small_cell_suppressed(f_cnt, enforce_k=True)
+                ):
+                    continue
                 sex_service_series.append(
                     {
                         "label": compact_header_label(col, 28),
                         "Male": m_cnt,
                         "Female": f_cnt,
-                        "Total": m_cnt + f_cnt,
+                        "Total": tot_cnt,
                     }
                 )
         if sex_service_series:
@@ -2746,7 +3062,10 @@ def build_chart_candidates_context(
             cat_data = [
                 {"label": k, "value": v}
                 for k, v in sorted(c_freq.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
+                if not is_small_cell_suppressed(v, enforce_k=enforce_k)
             ]
+            if not cat_data:
+                continue
             out.append(
                 f"  Verified '{compact_header_label(col, 24)}' Category JSON: {json.dumps(cat_data, ensure_ascii=False)}"
             )
@@ -2758,10 +3077,15 @@ def build_chart_candidates_context(
         sanitize_prompt_label(r.get("_Tab", ""), 48) or "Primary Tab" for r in rows
     )
     if len(tab_counts) > 1:
-        tab_data = [{"label": k, "value": v} for k, v in tab_counts.items()]
-        out.append(
-            f"  Verified Multi-Tab Series JSON: {json.dumps(tab_data[:12], ensure_ascii=False)}"
-        )
+        tab_data = [
+            {"label": k, "value": v}
+            for k, v in tab_counts.items()
+            if not is_small_cell_suppressed(v, enforce_k=enforce_k)
+        ]
+        if tab_data:
+            out.append(
+                f"  Verified Multi-Tab Series JSON: {json.dumps(tab_data[:12], ensure_ascii=False)}"
+            )
 
     if schema.primary_date:
         ym_c = Counter(
@@ -2771,15 +3095,21 @@ def build_chart_candidates_context(
             if yr and mo
         )
         if 1 < len(ym_c) <= 12:
-            ym_data = [{"label": k, "value": v} for k, v in sorted(ym_c.items())]
-            out.append(
-                f"  Verified Monthly Series JSON: {json.dumps(ym_data, ensure_ascii=False)}"
-            )
-        forecast_pts = build_forecast_chart_series(ym_c)
-        if forecast_pts:
-            out.append(
-                f"  Verified Monthly Holt Forecast Series JSON: {json.dumps(forecast_pts, ensure_ascii=False)}"
-            )
+            ym_data = [
+                {"label": k, "value": v}
+                for k, v in sorted(ym_c.items())
+                if not is_small_cell_suppressed(v, enforce_k=enforce_k)
+            ]
+            if ym_data:
+                out.append(
+                    f"  Verified Monthly Series JSON: {json.dumps(ym_data, ensure_ascii=False)}"
+                )
+        if not (enforce_k and any(is_small_cell_suppressed(v, enforce_k=True) for v in ym_c.values())):
+            forecast_pts = build_forecast_chart_series(ym_c)
+            if forecast_pts:
+                out.append(
+                    f"  Verified Monthly Holt Forecast Series JSON: {json.dumps(forecast_pts, ensure_ascii=False)}"
+                )
     return out
 
 
@@ -2841,15 +3171,21 @@ def _get_cached_chat_static_workbook_lines(
         return cached
 
     lines: list[str] = []
+    enforce_k = bool(wb.get("_namesRedacted"))
+    if enforce_k:
+        lines.append(
+            f"  [K-ANONYMITY PRIVACY GUARD]: Subgroup counts between 1 and {K_ANONYMITY_THRESHOLD - 1} are suppressed "
+            f"as '< {K_ANONYMITY_THRESHOLD} (suppressed)' for RA 10173 privacy. Never deduce suppressed cells by subtraction."
+        )
     tab_rows: dict[str, list[dict[str, str]]] = defaultdict(list)
     for r in rows:
         tab_rows[sanitize_prompt_label(r.get("_Tab", ""), 48) or "Primary Tab"].append(r)
     has_person_name = has_person_identity_for_rows(rows, schema)
     if len(tab_rows) > 1:
         tab_summaries = [
-            f"{t_name}: {len(t_list)} rows"
+            f"{t_name}: {format_k_safe_count(len(t_list), enforce_k=enforce_k)} rows"
             + (
-                f" ({len(_collect_scope_clients(t_list, schema.primary_name, schema.headers))} unique clients)"
+                f" ({format_k_safe_count(len(_collect_scope_clients(t_list, schema.primary_name, schema.headers)), enforce_k=enforce_k)} unique clients)"
                 if has_person_name
                 else ""
             )
@@ -2858,7 +3194,9 @@ def _get_cached_chat_static_workbook_lines(
         lines.append("  Per-Tab Breakdown: " + " | ".join(tab_summaries))
 
     lines.extend(
-        _profile_date_rollups(rows, schema.primary_date, include_forecast=False)
+        _profile_date_rollups(
+            rows, schema.primary_date, include_forecast=False, enforce_k=enforce_k
+        )
     )
     if has_person_name:
         uniq = _collect_scope_clients(rows, schema.primary_name, schema.headers)
@@ -2869,7 +3207,9 @@ def _get_cached_chat_static_workbook_lines(
                 else compact_header_label(schema.primary_name or "Full Name", 32)
             )
             lines.append(
-                f"  Unique Clients in '{short_n}': {len(uniq)} unique clients across {len(rows)} rows"
+                f"  Unique Clients in '{short_n}': "
+                f"{format_k_safe_count(len(uniq), enforce_k=enforce_k)} unique clients across "
+                f"{format_k_safe_count(len(rows), enforce_k=enforce_k)} rows"
             )
 
     if schema.sex_col:
@@ -2882,13 +3222,17 @@ def _get_cached_chat_static_workbook_lines(
         lines.append(
             "  Total Rows by Sex: "
             + ", ".join(
-                f"{g}={len(groups[g])} ({len(groups[g]) / len(rows) * 100:.1f}%)"
+                (
+                    f"{g}={format_k_safe_count(len(groups[g]), enforce_k=True)}"
+                    if is_small_cell_suppressed(len(groups[g]), enforce_k=enforce_k)
+                    else f"{g}={len(groups[g])} ({len(groups[g]) / len(rows) * 100:.1f}%)"
+                )
                 for g in order
             )
         )
         if has_person_name:
             uniq_by_sex = [
-                f"{g}={len({pid for r in groups[g] if (pid := schema.extract_person_identity_key(r))})}"
+                f"{g}={format_k_safe_count(len({pid for r in groups[g] if (pid := schema.extract_person_identity_key(r))}), enforce_k=enforce_k)}"
                 for g in order
             ]
             lines.append("  Unique Clients by Sex: " + ", ".join(uniq_by_sex))
@@ -2937,36 +3281,51 @@ def _get_cached_base_workbook_lines(
         return cached
 
     base_lines: list[str] = []
+    enforce_k = bool(wb.get("_namesRedacted"))
+    if enforce_k:
+        base_lines.append(
+            f"  [K-ANONYMITY PRIVACY GUARD]: Subgroup counts between 1 and {K_ANONYMITY_THRESHOLD - 1} are suppressed "
+            f"as '< {K_ANONYMITY_THRESHOLD} (suppressed)' for RA 10173 privacy. Never deduce suppressed cells by subtraction."
+        )
     tab_rows: dict[str, list[dict[str, str]]] = defaultdict(list)
     for r in rows:
         tab_rows[sanitize_prompt_label(r.get("_Tab", ""), 48) or "Primary Tab"].append(r)
     if len(tab_rows) > 1:
         has_person_name = has_person_identity_for_rows(rows, schema)
         tab_summaries = [
-            f"{t_name}: {len(t_list)} rows"
+            f"{t_name}: {format_k_safe_count(len(t_list), enforce_k=enforce_k)} rows"
             + (
-                f" ({len(_collect_scope_clients(t_list, schema.primary_name, schema.headers))} unique clients)"
+                f" ({format_k_safe_count(len(_collect_scope_clients(t_list, schema.primary_name, schema.headers)), enforce_k=enforce_k)} unique clients)"
                 if has_person_name
                 else ""
             )
             for t_name, t_list in tab_rows.items()
         ]
         base_lines.append("  Per-Tab Breakdown: " + " | ".join(tab_summaries))
-        base_lines.extend(_build_tab_crosstab_lines(tab_rows, schema))
+        base_lines.extend(
+            _build_tab_crosstab_lines(tab_rows, schema, enforce_k=enforce_k)
+        )
 
-    base_lines.append(f"\n  [Overall All-Rows Profile ({len(rows)} rows)]:")
+    base_lines.append(
+        f"\n  [Overall All-Rows Profile ({format_k_safe_count(len(rows), enforce_k=enforce_k)} rows)]:"
+    )
     spec = match_institutional_database(
         workbook_title=str(wb.get("workbookTitle", "")),
         mention_key=str(wb.get("mentionKey", "")),
         headers=schema.headers,
         tab_names=wb.get("tabNames", ()),
     )
-    base_lines.extend(_profile_all_columns(rows, schema, db_spec=spec))
+    base_lines.extend(
+        _profile_all_columns(rows, schema, db_spec=spec, enforce_k=enforce_k)
+    )
 
     if schema.sex_col:
         base_lines.extend(
             _build_sex_crosstab_lines(
-                rows, schema, scope_label=f"All Dates ({len(rows)} rows)"
+                rows,
+                schema,
+                scope_label=f"All Dates ({format_k_safe_count(len(rows), enforce_k=enforce_k)} rows)",
+                enforce_k=enforce_k,
             )
         )
 
@@ -2988,21 +3347,24 @@ def _build_compact_workbook_summary_lines(
     rows: list[dict[str, str]],
     schema: WorkbookSchema,
     db_spec: InstitutionalDatabaseSpec | None = None,
+    *,
+    enforce_k: bool = False,
 ) -> list[str]:
     """Produces a compact multi-workbook summary (dates, unique clients, sex split, occupancy/PCSU, and CSM/SQD) to stay well within Free-Tier token budgets."""
     if not rows:
         return []
     adapters = _get_ml_adapters()
-    lines = _profile_date_rollups(rows, schema.primary_date)
-    lines.extend(
-        build_db_specific_analytics_lines(
-            db_spec.db_number if db_spec else None,
-            rows,
-            schema.headers,
-            (schema.primary_name, schema.primary_date, schema.sex_col),
-            adapters,
+    lines = _profile_date_rollups(rows, schema.primary_date, enforce_k=enforce_k)
+    if not enforce_k:
+        lines.extend(
+            build_db_specific_analytics_lines(
+                db_spec.db_number if db_spec else None,
+                rows,
+                schema.headers,
+                (schema.primary_name, schema.primary_date, schema.sex_col),
+                adapters,
+            )
         )
-    )
     if has_person_identity_for_rows(rows, schema):
         uniq_clients = _collect_scope_clients(rows, schema.primary_name, schema.headers)
         if uniq_clients:
@@ -3012,7 +3374,8 @@ def _build_compact_workbook_summary_lines(
                 else compact_header_label(schema.primary_name or "Full Name", 32)
             )
             lines.append(
-                f"  Unique Clients in '{label}': {len(uniq_clients)} unique clients across {len(rows)} rows"
+                f"  Unique Clients in '{label}': {format_k_safe_count(len(uniq_clients), enforce_k=enforce_k)} "
+                f"unique clients across {format_k_safe_count(len(rows), enforce_k=enforce_k)} rows"
             )
     if schema.sex_col:
         sex_counts = Counter(
@@ -3021,11 +3384,16 @@ def _build_compact_workbook_summary_lines(
         lines.append(
             "  Total Rows by Sex: "
             + ", ".join(
-                f"{k}={v} ({v / len(rows) * 100:.1f}%)"
+                (
+                    f"{k}={format_k_safe_count(v, enforce_k=True)}"
+                    if is_small_cell_suppressed(v, enforce_k=enforce_k)
+                    else f"{k}={v} ({v / len(rows) * 100:.1f}%)"
+                )
                 for k, v in sorted(sex_counts.items())
             )
         )
-    lines.extend(_profile_csm_sqd_ratings(rows, schema))
+    if not enforce_k:
+        lines.extend(_profile_csm_sqd_ratings(rows, schema))
     return lines
 
 
@@ -3134,9 +3502,10 @@ def build_static_workbook_analytics_prefix(
         exclusion_suffix = _format_exclusion_suffix(
             item.excluded_summary_count, item.excluded_template_count
         )
+        enforce_k_wb = bool(wb.get("_namesRedacted"))
         lines.append(
             f"\n=== PYTHON FULL-SHEET REPORT: {title} (@{mention}) — "
-            f"{len(item.active_rows)} Active Data Rows{exclusion_suffix}, "
+            f"{format_k_safe_count(len(item.active_rows), enforce_k=enforce_k_wb)} Active Data Rows{exclusion_suffix}, "
             f"{len(item.schema.headers)} Columns ==="
         )
         if chat_mode:
@@ -3166,7 +3535,7 @@ def build_static_workbook_analytics_prefix(
         if multi_compact:
             lines.extend(
                 _build_compact_workbook_summary_lines(
-                    item.active_rows, item.schema, db_spec=spec
+                    item.active_rows, item.schema, db_spec=spec, enforce_k=enforce_k_wb
                 )
             )
         else:
@@ -3233,6 +3602,7 @@ def _build_single_workbook_dynamic_lines(
     if not rows:
         return []
 
+    enforce_k = bool(item.workbook.get("_namesRedacted"))
     spec = match_institutional_database(
         workbook_title=str(item.workbook.get("workbookTitle", "")),
         mention_key=str(item.workbook.get("mentionKey", "")),
@@ -3245,7 +3615,9 @@ def _build_single_workbook_dynamic_lines(
         if multi_compact:
             if intent.wants_db_specific or intent.wants_full_summary:
                 wb_lines.extend(
-                    _build_compact_workbook_summary_lines(rows, schema, db_spec=spec)
+                    _build_compact_workbook_summary_lines(
+                        rows, schema, db_spec=spec, enforce_k=enforce_k
+                    )
                 )
             if (
                 intent.wants_forecast
@@ -3273,7 +3645,7 @@ def _build_single_workbook_dynamic_lines(
                         schema,
                         db_spec=spec,
                         intent=compact_intent,
-                        scope_label=f"All Dates ({len(rows)} rows)",
+                        scope_label=f"All Dates ({format_k_safe_count(len(rows), enforce_k=enforce_k)} rows)",
                         is_time_slice=False,
                     )
                 )
@@ -3285,7 +3657,7 @@ def _build_single_workbook_dynamic_lines(
                     schema,
                     db_spec=spec,
                     intent=intent,
-                    scope_label=f"All Dates ({len(rows)} rows)",
+                    scope_label=f"All Dates ({format_k_safe_count(len(rows), enforce_k=enforce_k)} rows)",
                     is_time_slice=False,
                 )
             )
@@ -3299,6 +3671,7 @@ def _build_single_workbook_dynamic_lines(
             db_spec=spec,
             chat_mode=chat_mode,
             intent=intent,
+            enforce_k=enforce_k,
         )
     )
     time_filters = _collect_workbook_time_filters(
@@ -3313,6 +3686,15 @@ def _build_single_workbook_dynamic_lines(
         filtered_rows, scope_desc = _filter_rows_by_time(
             rows, schema.date_cols, tf
         )
+        if is_small_cell_suppressed(len(filtered_rows), enforce_k=enforce_k):
+            wb_lines.append(
+                f"\n  [Filtered ({tf.format_label()}): {format_k_safe_count(len(filtered_rows), enforce_k=True)} matching rows]:"
+            )
+            wb_lines.append(
+                f"    {format_k_safe_count(len(filtered_rows), enforce_k=True)} matching rows "
+                "(details suppressed for RA 10173 k-anonymity)."
+            )
+            continue
         wb_lines.append(f"\n  [{scope_desc}]:")
         if not filtered_rows:
             wb_lines.append("    0 matching rows.")
@@ -3320,7 +3702,7 @@ def _build_single_workbook_dynamic_lines(
         if multi_compact:
             wb_lines.extend(
                 _build_compact_workbook_summary_lines(
-                    filtered_rows, schema, db_spec=spec
+                    filtered_rows, schema, db_spec=spec, enforce_k=enforce_k
                 )
             )
         elif chat_mode and intent is not None:
@@ -3337,12 +3719,17 @@ def _build_single_workbook_dynamic_lines(
             )
         else:
             wb_lines.extend(
-                _profile_all_columns(filtered_rows, schema, db_spec=spec)
+                _profile_all_columns(
+                    filtered_rows, schema, db_spec=spec, enforce_k=enforce_k
+                )
             )
             if schema.sex_col:
                 wb_lines.extend(
                     _build_sex_crosstab_lines(
-                        filtered_rows, schema, scope_label=scope_desc
+                        filtered_rows,
+                        schema,
+                        scope_label=scope_desc,
+                        enforce_k=enforce_k,
                     )
                 )
     return wb_lines

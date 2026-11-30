@@ -1,4 +1,4 @@
-import { memo, useMemo, type ReactNode } from 'react';
+import { memo, useMemo, useState, type ReactNode } from 'react';
 import {
   LayoutContent,
   VStack,
@@ -28,14 +28,18 @@ import { ClickableCard } from '@astryxdesign/core/ClickableCard';
 import { Markdown } from '@astryxdesign/core/Markdown';
 import { Timestamp } from '@astryxdesign/core/Timestamp';
 import { Button } from '@astryxdesign/core/Button';
+import { IconButton } from '@astryxdesign/core/IconButton';
 import {
   AcademicCapIcon,
   BeakerIcon,
+  CheckIcon,
   ChevronRightIcon,
   ClipboardDocumentCheckIcon,
+  ClipboardDocumentIcon,
   HandThumbDownIcon,
   HandThumbUpIcon,
   HeartIcon,
+  PencilIcon,
   ShieldCheckIcon,
   SparklesIcon,
   TableCellsIcon,
@@ -129,6 +133,48 @@ const AssistantMessageContent = memo(function AssistantMessageContent({
   );
 });
 
+function stripVisualFencesForCopy(markdown: string): string {
+  return markdown
+    .replace(/```(?:chart|dashboard)\b[\s\S]*?```/gi, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function extractMarkdownTableTsv(
+  markdown: string,
+  allowLargeTable: boolean,
+): string | null {
+  const cleaned = stripVisualFencesForCopy(markdown);
+  const lines = cleaned.split(/\r?\n/);
+  const tableRows: string[][] = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const raw = lines[i].trim();
+    if (!raw.startsWith('|') || !raw.endsWith('|')) {
+      if (tableRows.length >= 2) {
+        break;
+      }
+      tableRows.length = 0;
+      continue;
+    }
+    const cells = raw
+      .slice(1, -1)
+      .split('|')
+      .map(c => c.replace(/\*\*/g, '').trim());
+    if (cells.every(c => /^:?-{2,}:?$/.test(c))) {
+      continue;
+    }
+    tableRows.push(cells);
+  }
+  if (tableRows.length < 2) {
+    return null;
+  }
+  // Enforce RA 10173 20-row cap for non-admin table copy
+  if (!allowLargeTable && tableRows.length - 1 > 20) {
+    return null;
+  }
+  return tableRows.map(r => r.join('\t')).join('\n');
+}
+
 export interface ChatThreadViewProps {
   role: UserRole;
   isAuthenticated: boolean;
@@ -144,6 +190,7 @@ export interface ChatThreadViewProps {
   pendingRatingIds?: ReadonlySet<string>;
   composer: ReactNode;
   onSubmitPrompt: (prompt: string) => void;
+  onEditPrompt?: (prompt: string, attachedTokens?: string[]) => void;
   onSelectCitation: (citation: ChatTurn['sheetCitation'] | null) => void;
   onRateTurn?: (payload: {
     messageId: string;
@@ -177,11 +224,25 @@ export function ChatThreadView({
   pendingRatingIds,
   composer,
   onSubmitPrompt,
+  onEditPrompt,
   onSelectCitation,
   onRateTurn,
   onAdminDoubleCheck,
   onAdminCorrectAnswer,
 }: ChatThreadViewProps) {
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  const handleCopyText = (key: string, textToCopy: string) => {
+    if (!textToCopy || typeof navigator === 'undefined' || !navigator.clipboard) {
+      return;
+    }
+    void navigator.clipboard.writeText(textToCopy).then(() => {
+      setCopiedKey(key);
+      window.setTimeout(() => {
+        setCopiedKey(prev => (prev === key ? null : prev));
+      }, 1800);
+    });
+  };
   if (isZeroStateLanding) {
     return (
       <LayoutContent padding={6}>
@@ -304,6 +365,21 @@ export function ChatThreadView({
                     )}
                   </ChatMessageBubble>
 
+                  {turn.sender === 'user' && !isStreaming && onEditPrompt ? (
+                    <HStack gap={1} vAlign="center" hAlign="end">
+                      <IconButton
+                        label="Edit and resend prompt"
+                        tooltip="Edit & resend"
+                        variant="ghost"
+                        size="sm"
+                        icon={<Icon icon={PencilIcon} size="sm" />}
+                        onClick={() =>
+                          onEditPrompt(turn.text, turn.attachedTokens)
+                        }
+                      />
+                    </HStack>
+                  ) : null}
+
                   {(() => {
                     const isTurnStreaming =
                       isStreaming && turnIdx === allTurns.length - 1;
@@ -320,6 +396,12 @@ export function ChatThreadView({
                       hasReplyText &&
                       role === 'admin' &&
                       rawQuestion.trim().length > 0;
+                    const copyableAnswer = hasReplyText
+                      ? stripVisualFencesForCopy(turn.text)
+                      : '';
+                    const copyableTableTsv = hasReplyText
+                      ? extractMarkdownTableTsv(turn.text, role === 'admin')
+                      : null;
 
                     const isLatestAssistant =
                       hasReplyText && turnIdx === allTurns.length - 1;
@@ -327,6 +409,8 @@ export function ChatThreadView({
                       hasReplyText &&
                       Boolean(
                         turn.numericGrounding ||
+                          turn.privacyScope ||
+                          turn.sourceGrounding ||
                           turn.fastPath ||
                           turn.cacheHit ||
                           turn.implicitFlagged,
@@ -338,6 +422,7 @@ export function ChatThreadView({
                       turn.followUps.length > 0;
 
                     if (
+                      !hasReplyText &&
                       !canRateTurn &&
                       !showAdminTools &&
                       !hasBadges &&
@@ -347,9 +432,66 @@ export function ChatThreadView({
                     }
 
                     const isRatingBusy = Boolean(pendingRatingIds?.has(turn.id));
+                    const copyTextKey = `copy-txt-${turn.id}`;
+                    const copyTableKey = `copy-tbl-${turn.id}`;
                     return (
                       <VStack gap={1}>
                         <HStack gap={1} vAlign="center" wrap="wrap">
+                          {copyableAnswer ? (
+                            <IconButton
+                              label={
+                                copiedKey === copyTextKey
+                                  ? 'Copied answer'
+                                  : 'Copy answer'
+                              }
+                              tooltip={
+                                copiedKey === copyTextKey
+                                  ? 'Copied!'
+                                  : 'Copy answer'
+                              }
+                              variant="ghost"
+                              size="sm"
+                              icon={
+                                <Icon
+                                  icon={
+                                    copiedKey === copyTextKey
+                                      ? CheckIcon
+                                      : ClipboardDocumentIcon
+                                  }
+                                  size="sm"
+                                />
+                              }
+                              onClick={() =>
+                                handleCopyText(copyTextKey, copyableAnswer)
+                              }
+                            />
+                          ) : null}
+
+                          {copyableTableTsv ? (
+                            <Button
+                              label={
+                                copiedKey === copyTableKey
+                                  ? 'Table Copied'
+                                  : 'Copy Table'
+                              }
+                              variant="ghost"
+                              size="sm"
+                              icon={
+                                <Icon
+                                  icon={
+                                    copiedKey === copyTableKey
+                                      ? CheckIcon
+                                      : TableCellsIcon
+                                  }
+                                  size="sm"
+                                />
+                              }
+                              onClick={() =>
+                                handleCopyText(copyTableKey, copyableTableTsv)
+                              }
+                            />
+                          ) : null}
+
                           {canRateTurn ? (
                             <>
                               <ToggleButton
@@ -383,6 +525,15 @@ export function ChatThreadView({
                             </>
                           ) : null}
 
+                          {turn.sourceGrounding ? (
+                            <Token
+                              label={turn.sourceGrounding.label}
+                              size="sm"
+                              icon={<Icon icon={TableCellsIcon} size="sm" />}
+                              color="teal"
+                            />
+                          ) : null}
+
                           {turn.numericGrounding ? (
                             <Token
                               label={
@@ -393,6 +544,23 @@ export function ChatThreadView({
                               size="sm"
                               color={
                                 turn.numericGrounding.verified ? 'teal' : 'orange'
+                              }
+                            />
+                          ) : null}
+
+                          {turn.privacyScope ? (
+                            <Token
+                              label={turn.privacyScope.label}
+                              size="sm"
+                              icon={<Icon icon={ShieldCheckIcon} size="sm" />}
+                              color={
+                                turn.privacyScope.mode === 'aggregate_only'
+                                  ? 'blue'
+                                  : turn.privacyScope.mode === 'names_only'
+                                    ? 'orange'
+                                    : turn.privacyScope.mode === 'mixed'
+                                      ? 'purple'
+                                      : 'gray'
                               }
                             />
                           ) : null}

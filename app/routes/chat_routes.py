@@ -35,6 +35,7 @@ from app.routes.admin_routes import (
     refresh_sheet_links_from_google,
     sync_memory_cache_from_db,
 )
+from app.security_guard import record_security_audit_event
 from app.sheets_service import UserSheetAccessPolicy, sheet_service
 
 logger = logging.getLogger(__name__)
@@ -123,6 +124,7 @@ class ChatStreamRequest(BaseModel):
     context_tabs: list[str] = Field(default_factory=list, max_length=25)
     model: str = Field(default="gemini-3.5-flash-lite")
     thinking_level: str = Field(default="low")
+    answer_style: str = Field(default="concise", max_length=16)
     verify_mode: bool = Field(default=False)
     previous_answer: str = Field(default="", max_length=12000)
     force_sync: bool = Field(default=False)
@@ -728,6 +730,9 @@ def stream_chat(
         )
     )
     db.commit()
+    # Snapshot primitive identity fields before closing the request Session (never touch detached ORM inside stream callbacks)
+    audit_user_id = str(current_user.id)
+    audit_user_email = str(current_user.email)
     db_bind = db.get_bind()
     db.close()
 
@@ -772,8 +777,22 @@ def stream_chat(
         implicit_feedback_flagged=implicit_flagged,
         implicit_self_audit_hint=implicit_hint,
         access_policy=access_policy,
+        answer_style=(
+            "detailed"
+            if (payload.answer_style or "").strip().lower() == "detailed"
+            else "concise"
+        ),
         on_knowledge_used=lambda ids: knowledge_service.record_usage(db_bind, ids),
         on_retrieval_trace=_capture_trace,
+        on_security_event=lambda ev_type, sev, tgt, detail: record_security_audit_event(
+            db_bind,
+            event_type=ev_type,
+            severity=sev,
+            user_id=audit_user_id,
+            user_email=audit_user_email,
+            target_resource=tgt,
+            detail=detail,
+        ),
         on_complete=lambda text, int_id: _persist_assistant_turn(
             db_bind,
             conv_id,

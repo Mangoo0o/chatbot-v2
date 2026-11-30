@@ -31,6 +31,7 @@ from app.dashboard_presets import (
     fill_generic_charts,
 )
 from app.spell_normalizer import normalize_domain_spelling
+from app.security_guard import K_ANONYMITY_THRESHOLD, is_small_cell_suppressed
 from app.sheet_analytics import (
     PreparedWorkbook,
     TimeFilter,
@@ -750,6 +751,98 @@ def _serialize_dashboard_json(payload: dict[str, Any]) -> str:
     return encoded.replace("```", "` ` `")
 
 
+def _suppress_kpis_k_anonymity(kpis: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    safe_kpis: list[dict[str, Any]] = []
+    for kpi in kpis:
+        val_str = str(kpi.get("value", "")).strip()
+        if val_str.replace(",", "").isdigit():
+            num = int(val_str.replace(",", ""))
+            if is_small_cell_suppressed(num, enforce_k=True):
+                safe_kpis.append({**kpi, "value": f"< {K_ANONYMITY_THRESHOLD}"})
+                continue
+        safe_kpis.append(kpi)
+    return safe_kpis
+
+
+def _suppress_chart_k_anonymity(chart: dict[str, Any]) -> dict[str, Any]:
+    if chart.get("valueFormat", "number") != "number":
+        return chart
+    series_keys = [
+        str(s.get("key", "")) for s in (chart.get("series") or []) if isinstance(s, dict) and s.get("key")
+    ] or ["value"]
+    data = chart.get("data")
+    if not isinstance(data, list) or not data:
+        return chart
+    kept: list[dict[str, Any]] = []
+    suppressed_totals: dict[str, float] = {k: 0.0 for k in series_keys}
+    suppressed_rows = 0
+    for row in data:
+        if not isinstance(row, dict):
+            continue
+        row_total = sum(
+            float(row.get(k, 0) or 0)
+            for k in series_keys
+            if isinstance(row.get(k), (int, float))
+        )
+        if 0 < row_total < K_ANONYMITY_THRESHOLD:
+            suppressed_rows += 1
+            for k in series_keys:
+                v = row.get(k)
+                if isinstance(v, (int, float)):
+                    suppressed_totals[k] += float(v)
+            continue
+        clean_row = dict(row)
+        for k in series_keys:
+            v = clean_row.get(k)
+            if isinstance(v, (int, float)) and 0 < v < K_ANONYMITY_THRESHOLD:
+                clean_row[k] = 0
+        kept.append(clean_row)
+    if suppressed_rows > 0:
+        combined_sup = sum(suppressed_totals.values())
+        if combined_sup >= K_ANONYMITY_THRESHOLD:
+            rolled: dict[str, Any] = {str(chart.get("xKey", "label")): f"Other (< {K_ANONYMITY_THRESHOLD} each)"}
+            for k in series_keys:
+                rolled[k] = int(round(suppressed_totals[k]))
+            kept.append(rolled)
+    next_chart = {**chart, "data": kept}
+    if suppressed_rows > 0:
+        sub = str(next_chart.get("subtitle", "")).strip()
+        note = f"Subgroups < {K_ANONYMITY_THRESHOLD} suppressed for privacy"
+        next_chart["subtitle"] = f"{sub} · {note}" if sub else note
+    return next_chart
+
+
+def _apply_dashboard_k_anonymity(payload: dict[str, Any]) -> dict[str, Any]:
+    """Enforces k-anonymity (< 5 small-cell suppression) across dashboard KPIs, charts, and slices."""
+    out = dict(payload)
+    if isinstance(out.get("kpis"), list):
+        out["kpis"] = _suppress_kpis_k_anonymity(out["kpis"])
+    if isinstance(out.get("charts"), list):
+        out["charts"] = [
+            _suppress_chart_k_anonymity(ch)
+            for ch in out["charts"]
+            if isinstance(ch, dict)
+        ]
+        out["charts"] = [ch for ch in out["charts"] if ch.get("data")]
+    if isinstance(out.get("slices"), dict):
+        safe_slices: dict[str, Any] = {}
+        for sk, sv in out["slices"].items():
+            if not isinstance(sv, dict):
+                continue
+            s_copy = dict(sv)
+            if isinstance(s_copy.get("kpis"), list):
+                s_copy["kpis"] = _suppress_kpis_k_anonymity(s_copy["kpis"])
+            if isinstance(s_copy.get("charts"), list):
+                s_copy["charts"] = [
+                    _suppress_chart_k_anonymity(ch)
+                    for ch in s_copy["charts"]
+                    if isinstance(ch, dict)
+                ]
+            safe_slices[sk] = s_copy
+        out["slices"] = safe_slices
+    return out
+
+
 def build_deterministic_dashboard_response(
     workbooks: Sequence[dict[str, Any]],
     prepared: Sequence[PreparedWorkbook],
@@ -771,6 +864,21 @@ def build_deterministic_dashboard_response(
         payload, takeaway = _build_multi_workbook_dashboard_payload(
             workbooks, prepared, query, time_filter, fallback_queries
         )
+
+    has_redacted = any(bool(wb.get("_namesRedacted")) for wb in workbooks)
+    if has_redacted:
+        payload = _apply_dashboard_k_anonymity(payload)
+        total_active = sum(len(p.active_rows) for p in prepared)
+        if is_small_cell_suppressed(total_active, enforce_k=True):
+            return (
+                f"Fewer than {K_ANONYMITY_THRESHOLD} matching records are available in this anonymized view "
+                "(suppressed for patient privacy under Other Info Only k-anonymity rules)."
+            )
+        if not payload.get("charts"):
+            return (
+                f"Subgroup breakdowns have fewer than {K_ANONYMITY_THRESHOLD} records per category and are suppressed "
+                "for patient privacy under Other Info Only k-anonymity rules."
+            )
 
     if not payload.get("charts"):
         scope_text = time_filter.format_label() if time_filter.is_active else "the active sheets"

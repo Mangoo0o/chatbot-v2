@@ -93,7 +93,7 @@ def ensure_schema_migrations(target_engine: Engine) -> None:
         conn.execute(
             text(
                 "UPDATE users SET approval_status = 'approved' "
-                "WHERE approval_status IS NULL OR approval_status NOT IN ('approved', 'pending')"
+                "WHERE approval_status IS NULL OR approval_status NOT IN ('approved', 'pending', 'suspended')"
             )
         )
         conn.execute(
@@ -131,6 +131,13 @@ def ensure_schema_migrations(target_engine: Engine) -> None:
                 text(
                     "CREATE INDEX IF NOT EXISTS ix_user_sheet_permissions_user_sheet "
                     "ON user_sheet_permissions (user_id, sheet_link_id)"
+                )
+            )
+        if inspector.has_table("security_audit_logs"):
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_security_audit_created_event "
+                    "ON security_audit_logs (created_at, event_type)"
                 )
             )
         if inspector.has_table("verified_knowledge"):

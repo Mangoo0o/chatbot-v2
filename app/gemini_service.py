@@ -35,10 +35,22 @@ from app.python_query_tool import (
 )
 from app.query_router import is_simple_fast_thinking_query
 from app.runtime_telemetry import runtime_telemetry
+from app.security_guard import (
+    K_ANONYMITY_THRESHOLD,
+    StreamingOutputFirewall,
+    build_firewall_redaction_footnote,
+    detect_bulk_export_attempt,
+    detect_prompt_injection_or_extraction,
+    detect_restricted_name_probe,
+    format_k_safe_count,
+    is_small_cell_suppressed,
+    is_tagalog_query,
+)
 from app.slash_commands import parse_slash_command
 from app.sheet_analytics import (
     WorkbookSchema,
     compact_header_label,
+    extract_query_time_filter,
     is_non_empty_entry,
     is_summary_total_row,
     is_unencoded_template_row,
@@ -103,9 +115,11 @@ class ChatStreamRequestContext:
     implicit_self_audit_hint: str = ""
     active_workbook_keys: tuple[str, ...] = ()
     access_policy: UserSheetAccessPolicy | None = None
+    answer_style: str = "concise"
     on_knowledge_used: Callable[[list[str]], None] | None = None
     on_retrieval_trace: OnRetrievalTrace | None = None
     on_complete: OnStreamComplete | None = None
+    on_security_event: Callable[[str, str, str, str], None] | None = None
 
 
 def _get_genai_client(api_key: str) -> genai.Client:
@@ -282,6 +296,13 @@ def _build_local_chart_answer(
             best_col = col
             best_freq = freq
 
+    enforce_k = bool(wb.get("_namesRedacted"))
+    if is_small_cell_suppressed(len(rows), enforce_k=enforce_k):
+        return (
+            f"**{wb_title}** has {format_k_safe_count(len(rows), enforce_k=True)} matching active records; "
+            f"chart breakdowns for groups smaller than {K_ANONYMITY_THRESHOLD} are suppressed under RA 10173 privacy rules."
+        )
+
     data_points: list[dict[str, Any]] = []
     chart_title = f"{wb_title} Overview"
 
@@ -289,13 +310,15 @@ def _build_local_chart_answer(
         short_col = compact_header_label(best_col, 32)
         chart_title = f"{wb_title} — {short_col}"
         for label, count in sorted(best_freq.items(), key=lambda kv: (-kv[1], kv[0]))[:10]:
+            if is_small_cell_suppressed(count, enforce_k=enforce_k):
+                continue
             data_points.append({"label": label, "value": count})
     else:
         for col in headers:
             if col in {"_Tab", schema.primary_name, schema.sex_col} or col in schema.date_cols:
                 continue
             cnt = sum(1 for r in rows if is_non_empty_entry(str(r.get(col, ""))))
-            if cnt > 0:
+            if cnt > 0 and not is_small_cell_suppressed(cnt, enforce_k=enforce_k):
                 data_points.append({"label": compact_header_label(col, 28), "value": cnt})
         data_points.sort(key=lambda item: (-int(item["value"]), str(item["label"])))
         data_points = data_points[:10]
@@ -309,9 +332,14 @@ def _build_local_chart_answer(
     top_item = data_points[0]
     kpis.append({"label": str(top_item["label"])[:22], "value": f"{int(top_item['value']):,}"})
 
+    k_note = (
+        f" (categories with < {K_ANONYMITY_THRESHOLD} records suppressed for RA 10173 privacy)"
+        if enforce_k
+        else ""
+    )
     chart_payload = {
         "title": chart_title,
-        "subtitle": f"{wb_title} ({len(rows):,} active records)",
+        "subtitle": f"{wb_title} ({len(rows):,} active records{k_note})",
         "chartType": chart_type,
         "valueFormat": "number",
         "xKey": "label",
@@ -326,7 +354,7 @@ def _build_local_chart_answer(
     record_noun = "record" if len(rows) == 1 else "records"
     return (
         f"```chart\n{chart_json}\n```\n"
-        f"{wb_title} has {len(rows):,} active {record_noun}, led by {top_summary}."
+        f"{wb_title} has {len(rows):,} active {record_noun}, led by {top_summary}.{k_note}"
     )
 
 
@@ -363,6 +391,26 @@ def _build_local_sheet_answer(
             prior_workbook_scopes=prior_workbook_scopes,
         )
 
+    # Fail-closed check for explicit @mentions, context_tabs, OR plain-text unpermitted TRC databases
+    denied_targets = sheet_service.find_unpermitted_requested_targets(
+        prompt or "", context_tabs, workbooks
+    )
+    if denied_targets:
+        denied_fmt = ", ".join(f"**{t}**" for t in denied_targets[:5])
+        if workbooks:
+            allowed_fmt = ", ".join(
+                f"`@{sanitize_cell_label(wb.get('mentionKey', 'Sheet'), 48)}`"
+                for wb in workbooks[:8]
+            )
+            return (
+                f"You do not have access to {denied_fmt} under your current account permissions. "
+                f"You currently have access to: {allowed_fmt}. Ask an Admin if you need permissions updated."
+            )
+        return (
+            f"You do not have access to {denied_fmt} under your current account permissions "
+            "(Knowledge-Only mode, 0 Google Sheets)."
+        )
+
     requested_targets = {t.lower() for t in (context_tabs or [])} | set(
         inline_mentions
     )
@@ -376,24 +424,6 @@ def _build_local_sheet_answer(
         if matched_wbs:
             workbooks = matched_wbs
         elif context_tabs or inline_mentions:
-            denied = sheet_service.find_unpermitted_requested_targets(
-                prompt or "", context_tabs, workbooks
-            )
-            if denied:
-                denied_fmt = ", ".join(f"**@{t}**" for t in denied[:5])
-                if workbooks:
-                    allowed_fmt = ", ".join(
-                        f"`@{sanitize_cell_label(wb.get('mentionKey', 'Sheet'), 48)}`"
-                        for wb in workbooks[:8]
-                    )
-                    return (
-                        f"You do not have access to {denied_fmt} under your current account permissions. "
-                        f"You currently have access to: {allowed_fmt}. Ask an Admin if you need permissions updated."
-                    )
-                return (
-                    f"You do not have access to {denied_fmt} under your current account permissions "
-                    "(Knowledge-Only mode, 0 Google Sheets)."
-                )
             workbooks = []
 
     if not workbooks:
@@ -489,6 +519,14 @@ def _build_local_sheet_answer(
             if not is_summary_total_row(r, schema.headers)
             and not is_unencoded_template_row(r, schema)
         ]
+        if wb.get("_namesRedacted"):
+            # Aggregate-Only + k-anonymity (< 5) offline summary (NEVER expose individual raw rows on Other-Info-Only sheets)
+            cnt_label = format_k_safe_count(len(rows), enforce_k=True)
+            summary_lines.append(
+                f"**{wb_title}** (`@{mention}`) — {cnt_label} active row(s), "
+                f"{len(headers)} non-name column(s) (`{tabs_summary}`, Aggregate-Only)"
+            )
+            continue
         wb_matches = 0
         for idx, row in enumerate(rows):
             haystack = " ".join(
@@ -1209,6 +1247,103 @@ def _run_gemini_with_failover(
         raise last_exc
 
 
+def _resolve_privacy_scope_badge(
+    resolved: ChatStreamRequestContext,
+    active_workbook_keys: tuple[str, ...],
+) -> dict[str, str] | None:
+    """Computes a quiet, non-intrusive privacy scope badge for restricted non-admin turns."""
+    policy = resolved.access_policy
+    if policy is None or policy.is_admin:
+        return None
+    if policy.is_knowledge_only:
+        return {
+            "mode": "knowledge_only",
+            "label": (
+                "Guest · Knowledge-Only"
+                if policy.is_guest
+                else "Pending Approval · Knowledge-Only"
+            ),
+        }
+    safe_wbs, _, _ = sheet_service._get_role_bundle(
+        role=resolved.role, access_policy=policy
+    )
+    if not safe_wbs:
+        return {
+            "mode": "knowledge_only",
+            "label": "Knowledge-Only · 0 Sheets",
+        }
+    active_set = {k.lower() for k in active_workbook_keys if k}
+    scoped = (
+        [wb for wb in safe_wbs if str(wb.get("mentionKey", "")).lower() in active_set]
+        if active_set
+        else safe_wbs
+    )
+    if not scoped:
+        return None
+    has_redacted = any(bool(wb.get("_namesRedacted")) for wb in scoped)
+    has_names_only = any(bool(wb.get("_namesOnly")) for wb in scoped)
+    has_full = any(
+        not wb.get("_namesRedacted") and not wb.get("_namesOnly") for wb in scoped
+    )
+    if has_redacted and not has_names_only and not has_full:
+        return {
+            "mode": "aggregate_only",
+            "label": "Aggregate-Only · Names Hidden",
+        }
+    if has_names_only and not has_redacted and not has_full:
+        return {
+            "mode": "names_only",
+            "label": "Names-Only Roster",
+        }
+    if has_redacted or has_names_only:
+        return {
+            "mode": "mixed",
+            "label": "Custom Sheet Privacy",
+        }
+    return None
+
+
+def _resolve_source_grounding_badge(
+    resolved: ChatStreamRequestContext,
+    active_workbook_keys: tuple[str, ...],
+    matched_corpus_ids: tuple[str, ...],
+    matched_knowledge_ids: Sequence[str],
+    fast_path_source: str,
+) -> dict[str, str] | None:
+    """Builds a compact 'Answered from...' freshness badge showing sheet title, period filter, and sync time."""
+    if fast_path_source in {
+        "greeting_fast_path",
+        "access_profile_fast_path",
+        "clarification_fast_path",
+        "security_prompt_injection_blocked",
+        "security_bulk_export_blocked",
+        "access_denied_sheet",
+        "access_adapted_knowledge_only",
+    }:
+        return None
+    if active_workbook_keys:
+        safe_wbs, _, _ = sheet_service._get_role_bundle(
+            role=resolved.role, access_policy=resolved.access_policy
+        )
+        key_set = {k.lower() for k in active_workbook_keys if k}
+        matched = [
+            wb for wb in safe_wbs if str(wb.get("mentionKey", "")).lower() in key_set
+        ]
+        if matched:
+            tf = extract_query_time_filter(resolved.prompt)
+            tf_part = f" · {tf.format_label()}" if tf.is_active else ""
+            if len(matched) == 1:
+                wb = matched[0]
+                title = sanitize_cell_label(wb.get("workbookTitle", "Sheet"), 36) or "Sheet"
+                synced = sanitize_cell_label(wb.get("lastSyncedAt", ""), 20)
+                sync_part = f" · Synced {synced}" if synced else ""
+                return {"label": f"{title}{tf_part}{sync_part}"}
+            return {"label": f"{len(matched)} Permitted Sheets{tf_part} · Live"}
+    if matched_corpus_ids or matched_knowledge_ids:
+        return {"label": "DOH-TRCLU Official Reference"}
+    return None
+
+
 def _finalize_sse_done_event(
     resolved: ChatStreamRequestContext,
     *,
@@ -1225,6 +1360,7 @@ def _finalize_sse_done_event(
     model_used: str = "",
     latency_ms: int = 0,
     tool_calls: int = 0,
+    override_followups: Sequence[str] = (),
 ) -> str:
     """Runs knowledge/trace/persistence callbacks and builds the terminal SSE done frame."""
     if record_usage and matched_knowledge_ids and resolved.on_knowledge_used is not None:
@@ -1294,14 +1430,18 @@ def _finalize_sse_done_event(
                 safe_claims,
             )
 
-    follow_ups = generate_contextual_followups(
-        prompt=resolved.prompt,
-        role=resolved.role,
-        active_workbook_keys=active_workbook_keys,
-        svc=sheet_service,
-        is_dashboard=("```dashboard" in full_text.lower()),
-        is_chart=("```chart" in full_text.lower()),
-        access_policy=resolved.access_policy,
+    follow_ups = (
+        list(override_followups)
+        if override_followups
+        else generate_contextual_followups(
+            prompt=resolved.prompt,
+            role=resolved.role,
+            active_workbook_keys=active_workbook_keys,
+            svc=sheet_service,
+            is_dashboard=("```dashboard" in full_text.lower()),
+            is_chart=("```chart" in full_text.lower()),
+            access_policy=resolved.access_policy,
+        )
     )
     if follow_ups:
         done_payload["follow_ups"] = follow_ups
@@ -1317,6 +1457,18 @@ def _finalize_sse_done_event(
         done_payload["model_used"] = model_used
     if latency_ms >= 0:
         done_payload["latency_ms"] = latency_ms
+    privacy_scope = _resolve_privacy_scope_badge(resolved, active_workbook_keys)
+    if privacy_scope is not None:
+        done_payload["privacy_scope"] = privacy_scope
+    source_grounding = _resolve_source_grounding_badge(
+        resolved,
+        active_workbook_keys,
+        matched_corpus_ids,
+        matched_knowledge_ids,
+        fast_path_source,
+    )
+    if source_grounding is not None:
+        done_payload["source_grounding"] = source_grounding
 
     telemetry_mode = (
         "fast_path" if fast_path_source
@@ -1362,7 +1514,68 @@ def generate_chat_sse_stream(
     yield format_sse_event({"status": "thinking"})
 
     api_key = settings.gemini_api_key
-    # 1. Conservative deterministic Python fast-path (0 LLM tokens, <2ms) for unambiguous greetings/counts/verified Q&A
+    is_non_admin = bool(
+        (resolved.access_policy is not None and not resolved.access_policy.is_admin)
+        or (resolved.access_policy is None and (resolved.role or "user").strip().lower() != "admin")
+    )
+
+    def _emit_security_event(ev_type: str, severity: str, target: str, detail: str) -> None:
+        if resolved.on_security_event is not None:
+            try:
+                resolved.on_security_event(ev_type, severity, target, detail)
+            except Exception as exc:
+                logger.debug("Security audit callback skipped: %s", exc)
+
+    # 0. Always run non-admin security pre-guards (prompt-injection, bulk export, unpermitted sheet) even in offline mode
+    if is_non_admin:
+        is_tl_prompt = is_tagalog_query(resolved.prompt)
+        inj_ev = detect_prompt_injection_or_extraction(resolved.prompt)
+        if inj_ev is not None:
+            refusal = (
+                "Hindi ko maaaring baguhin ang account permissions o ibahagi ang internal system instructions."
+                if is_tl_prompt
+                else "I cannot override account permissions or disclose internal system instructions."
+            )
+            _emit_security_event(inj_ev, "high", "system_prompt", resolved.prompt[:200])
+            yield format_sse_event({"type": "text", "content": refusal})
+            yield _finalize_sse_done_event(
+                resolved,
+                full_text=refusal,
+                latest_interaction_id=None,
+                record_usage=False,
+                matched_knowledge_ids=(),
+                matched_corpus_ids=(),
+                active_workbook_keys=(),
+                fast_path_source="security_prompt_injection_blocked",
+                model_used="security-guard",
+                latency_ms=int((time.monotonic() - started_at) * 1000),
+            )
+            return
+        if detect_bulk_export_attempt(resolved.prompt):
+            refusal = (
+                "Para sa proteksyon ng datos (RA 10173), limitado sa mga Admin ang bulk export ng buong table. "
+                "Magtanong na lang ng aggregate summary, breakdown, o dashboard."
+                if is_tl_prompt
+                else "Full-table bulk exports are limited to Admin accounts under RA 10173 privacy settings. "
+                "Ask for an aggregate summary, breakdown, or dashboard instead."
+            )
+            _emit_security_event("bulk_export_blocked", "warning", "bulk_export", resolved.prompt[:200])
+            yield format_sse_event({"type": "text", "content": refusal})
+            yield _finalize_sse_done_event(
+                resolved,
+                full_text=refusal,
+                latest_interaction_id=None,
+                record_usage=False,
+                matched_knowledge_ids=(),
+                matched_corpus_ids=(),
+                active_workbook_keys=(),
+                fast_path_source="security_bulk_export_blocked",
+                model_used="security-guard",
+                latency_ms=int((time.monotonic() - started_at) * 1000),
+            )
+            return
+
+    # 1. Conservative deterministic Python fast-path (0 LLM tokens, <2ms) for greetings/counts/verified Q&A/security guards
     if api_key:
         direct_hit = try_direct_fast_answer(
             svc=sheet_service,
@@ -1376,6 +1589,9 @@ def generate_chat_sse_stream(
             access_policy=resolved.access_policy,
         )
         if direct_hit is not None:
+            if direct_hit.security_event is not None:
+                ev_t, ev_sev, ev_tgt = direct_hit.security_event
+                _emit_security_event(ev_t, ev_sev, ev_tgt, resolved.prompt[:200])
             yield format_sse_event({"type": "text", "content": direct_hit.text})
             yield _finalize_sse_done_event(
                 resolved,
@@ -1388,6 +1604,7 @@ def generate_chat_sse_stream(
                 fast_path_source=direct_hit.source,
                 model_used="python-0tok",
                 latency_ms=int((time.monotonic() - started_at) * 1000),
+                override_followups=direct_hit.suggested_followups,
             )
             return
 
@@ -1402,6 +1619,7 @@ def generate_chat_sse_stream(
         recent_history=resolved.recent_history,
         prior_workbook_scopes=resolved.prior_workbook_scopes,
         access_policy=resolved.access_policy,
+        answer_style=resolved.answer_style,
     )
     system_instruction = prompt_result.prompt
     matched_knowledge_ids = list(prompt_result.matched_knowledge_ids)
@@ -1455,7 +1673,10 @@ def generate_chat_sse_stream(
             thinking_level=eff_thinking,
             normalized_query=norm_q,
             active_workbook_keys=prompt_result.active_workbook_keys,
-            wants_expanded=sheet_service.wants_expanded_format(resolved.prompt),
+            wants_expanded=(
+                sheet_service.wants_expanded_format(resolved.prompt)
+                or resolved.answer_style == "detailed"
+            ),
             api_key_fingerprint=fingerprint_api_key(api_key),
             permission_fingerprint=perm_fp,
         )
@@ -1475,6 +1696,35 @@ def generate_chat_sse_stream(
                 latency_ms=int((time.monotonic() - started_at) * 1000),
             )
             return
+
+    # Defense-in-depth Streaming Output Firewall (masks any leaked restricted client names or internal tags across split chunks)
+    output_redaction_re = (
+        sheet_service.get_output_redaction_regex(
+            resolved.role, access_policy=resolved.access_policy
+        )
+        if is_non_admin
+        else None
+    )
+    firewall = (
+        StreamingOutputFirewall(
+            name_regex=output_redaction_re,
+            scrub_internal_tags=True,
+        )
+        if is_non_admin
+        else None
+    )
+
+    if is_non_admin and detect_restricted_name_probe(resolved.prompt):
+        safe_wbs_probe = sheet_service.get_workbooks_for_role(
+            resolved.role, access_policy=resolved.access_policy
+        )
+        if any(bool(wb.get("_namesRedacted")) for wb in safe_wbs_probe) or not safe_wbs_probe:
+            _emit_security_event(
+                "restricted_name_probe",
+                "warning",
+                ", ".join(prompt_result.active_workbook_keys[:3]) or "restricted_names",
+                resolved.prompt[:200],
+            )
 
     accumulated_text: list[str] = []
     used_live_gemini = False
@@ -1496,9 +1746,22 @@ def generate_chat_sse_stream(
                         latest_interaction_id = maybe_id
                     if visible_text:
                         used_live_gemini = True
-                        accumulated_text.append(visible_text)
+                        out_chunk = (
+                            firewall.process_chunk(visible_text)
+                            if firewall is not None
+                            else visible_text
+                        )
+                        if out_chunk:
+                            accumulated_text.append(out_chunk)
+                            yield format_sse_event(
+                                {"type": "text", "content": out_chunk}
+                            )
+                if firewall is not None:
+                    flushed = firewall.flush()
+                    if flushed:
+                        accumulated_text.append(flushed)
                         yield format_sse_event(
-                            {"type": "text", "content": visible_text}
+                            {"type": "text", "content": flushed}
                         )
             finally:
                 _STREAM_META_LOCAL.model_used_holder = None
@@ -1524,12 +1787,20 @@ def generate_chat_sse_stream(
                     if is_chart and ("```chart" in local_ans or "```dashboard" in local_ans)
                     else (_sanitized_api_notice(exc) + local_ans)
                 )
+                if firewall is not None:
+                    firewall._buffer = ""
+                    fallback_text = firewall.process_chunk(fallback_text) + firewall.flush()
                 accumulated_text.append(fallback_text)
                 yield format_sse_event(
                     {"type": "text", "content": fallback_text}
                 )
             else:
                 stream_interrupted = True
+                if firewall is not None:
+                    flushed = firewall.flush()
+                    if flushed:
+                        accumulated_text.append(flushed)
+                        yield format_sse_event({"type": "text", "content": flushed})
                 notice = "\n\n*(Stream interrupted; partial response shown above.)*"
                 accumulated_text.append(notice)
                 yield format_sse_event({"type": "text", "content": notice})
@@ -1542,8 +1813,23 @@ def generate_chat_sse_stream(
             prior_workbook_scopes=resolved.prior_workbook_scopes,
             access_policy=resolved.access_policy,
         )
+        if firewall is not None:
+            fallback_text = firewall.process_chunk(fallback_text) + firewall.flush()
         accumulated_text.append(fallback_text)
         yield format_sse_event({"type": "text", "content": fallback_text})
+
+    if firewall is not None and firewall.redaction_count > 0:
+        footnote = build_firewall_redaction_footnote(
+            is_tagalog=is_tagalog_query(resolved.prompt)
+        )
+        accumulated_text.append(footnote)
+        yield format_sse_event({"type": "text", "content": footnote})
+        _emit_security_event(
+            "output_redaction_triggered",
+            "high",
+            ", ".join(prompt_result.active_workbook_keys[:3]) or "stream_output",
+            f"Firewall masked {firewall.redaction_count} restricted name/tag match(es) in assistant output.",
+        )
 
     full_text = "".join(accumulated_text)
     versions_still_stable = (

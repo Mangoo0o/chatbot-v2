@@ -21,8 +21,11 @@ import {Icon} from '@astryxdesign/core/Icon';
 import {Timestamp} from '@astryxdesign/core/Timestamp';
 import {
   ArrowPathIcon,
+  CheckCircleIcon,
   CheckIcon,
+  NoSymbolIcon,
   ShieldCheckIcon,
+  ShieldExclamationIcon,
   TrashIcon,
 } from '@heroicons/react/24/outline';
 import type {UserRole} from '../data/clinicalData';
@@ -36,7 +39,7 @@ export interface ManagedUserAccount extends Record<string, unknown> {
   department?: string;
   role: UserRole;
   user_level: number;
-  approval_status: 'pending' | 'approved';
+  approval_status: 'pending' | 'approved' | 'suspended';
   approved_by?: string;
   approved_at?: string | null;
   permissions_version?: number;
@@ -45,6 +48,48 @@ export interface ManagedUserAccount extends Record<string, unknown> {
   permitted_other_info_count: number;
   total_sheet_count: number;
   created_at: string;
+}
+
+interface SecurityAuditEvent extends Record<string, unknown> {
+  id: string;
+  user_id?: string | null;
+  user_email: string;
+  event_type: string;
+  severity: 'info' | 'warning' | 'high';
+  target_resource: string;
+  detail: string;
+  actor_email: string;
+  created_at: string;
+}
+
+interface SecurityAuditSummary {
+  total: number;
+  high_count: number;
+  warning_count: number;
+  denied_count: number;
+}
+
+const AUDIT_EVENT_LABELS: Record<string, string> = {
+  access_denied_sheet: 'Unpermitted Sheet Blocked',
+  prompt_injection_blocked: 'Prompt Injection Blocked',
+  bulk_export_blocked: 'Bulk Export Blocked',
+  restricted_name_probe: 'Restricted Name Probe',
+  output_redaction_triggered: 'Output Firewall Redacted',
+  account_suspended: 'Account Suspended',
+  account_reactivated: 'Account Reactivated',
+  account_approved: 'Account Approved',
+  account_deleted: 'Account Deleted',
+  permission_changed: 'Permissions Updated',
+  suspended_login_blocked: 'Suspended Login Blocked',
+};
+
+function formatAuditEventLabel(eventType: string): string {
+  return (
+    AUDIT_EVENT_LABELS[eventType] ??
+    eventType
+      .replace(/_/g, ' ')
+      .replace(/\b\w/g, ch => ch.toUpperCase())
+  );
 }
 
 export interface UserManagementViewProps {
@@ -56,19 +101,32 @@ export function UserManagementView({
   currentUserId,
   onPendingCountChange,
 }: UserManagementViewProps) {
+  const [activeTab, setActiveTab] = useState<'users' | 'audit'>('users');
   const [users, setUsers] = useState<ManagedUserAccount[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [busyUserId, setBusyUserId] = useState<string | null>(null);
   const [confirmAction, setConfirmAction] = useState<
     | {kind: 'delete'; user: ManagedUserAccount}
     | {kind: 'promote_admin'; user: ManagedUserAccount}
+    | {kind: 'suspend'; user: ManagedUserAccount}
     | null
   >(null);
   const [permissionsTargetUser, setPermissionsTargetUser] =
     useState<ManagedUserAccount | null>(null);
-  const [filterMode, setFilterMode] = useState<'all' | 'pending' | 'approved'>(
-    'all',
-  );
+  const [filterMode, setFilterMode] = useState<
+    'all' | 'pending' | 'approved' | 'suspended'
+  >('all');
+  const [auditEvents, setAuditEvents] = useState<SecurityAuditEvent[]>([]);
+  const [auditSummary, setAuditSummary] = useState<SecurityAuditSummary>({
+    total: 0,
+    high_count: 0,
+    warning_count: 0,
+    denied_count: 0,
+  });
+  const [auditSeverityFilter, setAuditSeverityFilter] = useState<
+    'all' | 'high' | 'warning' | 'info'
+  >('all');
+  const [isLoadingAudit, setIsLoadingAudit] = useState<boolean>(false);
   const [statusBanner, setStatusBanner] = useState<
     {type: 'success' | 'warning' | 'error'; message: string} | undefined
   >(undefined);
@@ -112,14 +170,60 @@ export function UserManagementView({
     }
   }, [syncPendingCount]);
 
+  const fetchAuditLogs = useCallback(
+    async (severityOverride?: 'all' | 'high' | 'warning' | 'info') => {
+      setIsLoadingAudit(true);
+      const sev = severityOverride ?? auditSeverityFilter;
+      const params = new URLSearchParams({limit: '100'});
+      if (sev !== 'all') {
+        params.set('severity', sev);
+      }
+      try {
+        const res = await fetch(
+          `/api/admin/security/audit?${params.toString()}`,
+          {credentials: 'include'},
+        );
+        if (!res.ok) {
+          const err = (await res.json().catch(() => ({}))) as {detail?: string};
+          setStatusBanner({
+            type: 'error',
+            message:
+              err.detail ??
+              `Failed to load security audit log (HTTP ${res.status}).`,
+          });
+          return;
+        }
+        const data = (await res.json()) as {
+          events?: SecurityAuditEvent[];
+          summary?: SecurityAuditSummary;
+        };
+        if (Array.isArray(data.events)) {
+          setAuditEvents(data.events);
+        }
+        if (data.summary) {
+          setAuditSummary(data.summary);
+        }
+      } catch {
+        setStatusBanner({
+          type: 'error',
+          message: 'Unable to reach the server to load security audit logs.',
+        });
+      } finally {
+        setIsLoadingAudit(false);
+      }
+    },
+    [auditSeverityFilter],
+  );
+
   useEffect(() => {
     void fetchUsers();
-  }, [fetchUsers]);
+    void fetchAuditLogs('all');
+  }, [fetchUsers, fetchAuditLogs]);
 
   const handleUpdateUser = async (
     targetUser: ManagedUserAccount,
     nextRole: UserRole,
-    nextApproval: 'approved' | 'pending',
+    nextApproval: 'approved' | 'pending' | 'suspended',
   ) => {
     setBusyUserId(targetUser.id);
     setStatusBanner(undefined);
@@ -156,17 +260,23 @@ export function UserManagementView({
         syncPendingCount(nextList);
         return nextList;
       });
+      void fetchAuditLogs();
       const levelLabel =
         updatedUser.role === 'admin'
           ? 'Level 3 (Admin)'
           : updatedUser.role === 'staff'
             ? 'Level 2 (Staff)'
             : 'Level 1 (User)';
+      const statusLabel =
+        updatedUser.approval_status === 'suspended'
+          ? 'Suspended (Immediate Lockout)'
+          : updatedUser.approval_status === 'approved'
+            ? 'Approved'
+            : 'Pending';
       setStatusBanner({
-        type: 'success',
-        message: `Updated ${updatedUser.email} — ${
-          updatedUser.approval_status === 'approved' ? 'Accepted' : 'Pending'
-        } · ${levelLabel}.`,
+        type:
+          updatedUser.approval_status === 'suspended' ? 'warning' : 'success',
+        message: `Updated ${updatedUser.email} — ${statusLabel} · ${levelLabel}.`,
       });
     } catch {
       setStatusBanner({
@@ -202,6 +312,7 @@ export function UserManagementView({
         syncPendingCount(nextList);
         return nextList;
       });
+      void fetchAuditLogs();
       setStatusBanner({
         type: 'success',
         message: `Removed account ${targetUser.email}.`,
@@ -219,13 +330,21 @@ export function UserManagementView({
   const pendingCount = users.filter(
     u => u.approval_status === 'pending',
   ).length;
-  const approvedCount = users.length - pendingCount;
+  const approvedCount = users.filter(
+    u => u.approval_status === 'approved',
+  ).length;
+  const suspendedCount = users.filter(
+    u => u.approval_status === 'suspended',
+  ).length;
   const filteredUsers = users.filter(u => {
     if (filterMode === 'pending') {
       return u.approval_status === 'pending';
     }
     if (filterMode === 'approved') {
       return u.approval_status === 'approved';
+    }
+    if (filterMode === 'suspended') {
+      return u.approval_status === 'suspended';
     }
     return true;
   });
@@ -234,7 +353,7 @@ export function UserManagementView({
     {
       key: 'email',
       header: 'User Account',
-      width: proportional(1.4),
+      width: proportional(1.35),
       renderCell: row => (
         <VStack gap={0.5}>
           <Text type="label" weight="semibold">
@@ -267,18 +386,24 @@ export function UserManagementView({
       width: proportional(0.85),
       renderCell: row => {
         const isPending = row.approval_status === 'pending';
+        const isSuspended = row.approval_status === 'suspended';
+        const dotVariant = isSuspended
+          ? 'error'
+          : isPending
+            ? 'warning'
+            : 'success';
+        const statusText = isSuspended
+          ? 'Suspended'
+          : isPending
+            ? 'Pending'
+            : 'Approved';
         return (
           <VStack gap={0.5}>
             <HStack gap={1.5} vAlign="center">
-              <StatusDot
-                variant={isPending ? 'warning' : 'success'}
-                label={isPending ? 'Pending Approval' : 'Approved'}
-              />
-              <Text type="supporting">
-                {isPending ? 'Pending' : 'Approved'}
-              </Text>
+              <StatusDot variant={dotVariant} label={statusText} />
+              <Text type="supporting">{statusText}</Text>
             </HStack>
-            {!isPending && row.approved_by ? (
+            {!isPending && !isSuspended && row.approved_by ? (
               <Text type="supporting" color="secondary">
                 {`by ${String(row.approved_by)}`}
               </Text>
@@ -290,10 +415,24 @@ export function UserManagementView({
     {
       key: 'permitted_sheet_count',
       header: 'Sheet Access',
-      width: proportional(1.2),
+      width: proportional(1.15),
       renderCell: row => {
         const isPending = row.approval_status === 'pending';
-        const isApprovedAdmin = !isPending && row.role === 'admin';
+        const isSuspended = row.approval_status === 'suspended';
+        const isApprovedAdmin =
+          !isPending && !isSuspended && row.role === 'admin';
+        if (isSuspended) {
+          return (
+            <VStack gap={0.5}>
+              <Text type="supporting" color="secondary">
+                0 Sheets (Locked)
+              </Text>
+              <Text type="supporting" color="secondary">
+                Session blocked immediately
+              </Text>
+            </VStack>
+          );
+        }
         if (isApprovedAdmin) {
           return (
             <VStack gap={0.5}>
@@ -341,15 +480,16 @@ export function UserManagementView({
     {
       key: 'role',
       header: 'User Level',
-      width: proportional(1.5),
+      width: proportional(1.45),
       renderCell: row => {
         const isSelf = row.id === currentUserId;
+        const isSuspended = row.approval_status === 'suspended';
         return (
           <ToggleButtonGroup
             label={`User level for ${String(row.email)}`}
             type="single"
             size="sm"
-            isDisabled={busyUserId === row.id || isSelf}
+            isDisabled={busyUserId === row.id || isSelf || isSuspended}
             value={String(row.role)}
             onChange={nextVal => {
               if (
@@ -381,14 +521,26 @@ export function UserManagementView({
     {
       key: 'id',
       header: 'Actions',
-      width: proportional(1.15),
+      width: proportional(1.35),
       renderCell: row => {
         const isPending = row.approval_status === 'pending';
+        const isSuspended = row.approval_status === 'suspended';
         const isSelf = row.id === currentUserId;
         const isBusy = busyUserId === row.id;
         return (
-          <HStack gap={1.5} vAlign="center" hAlign="end" width="100%">
-            {isPending ? (
+          <HStack gap={1} vAlign="center" hAlign="end" width="100%">
+            {isSuspended ? (
+              <Button
+                label="Reactivate"
+                variant="primary"
+                size="sm"
+                isDisabled={isBusy}
+                icon={<Icon icon={CheckCircleIcon} size="sm" />}
+                onClick={() => {
+                  void handleUpdateUser(row, row.role, 'approved');
+                }}
+              />
+            ) : isPending ? (
               <Button
                 label="Review & Approve"
                 variant="primary"
@@ -411,6 +563,19 @@ export function UserManagementView({
                 }}
               />
             )}
+            {!isSuspended && !isPending ? (
+              <IconButton
+                label={`Suspend ${String(row.email)}`}
+                tooltip="Suspend account (immediate lockout)"
+                variant="ghost"
+                size="sm"
+                isDisabled={isSelf || isBusy}
+                icon={<Icon icon={NoSymbolIcon} size="sm" />}
+                onClick={() => {
+                  setConfirmAction({kind: 'suspend', user: row});
+                }}
+              />
+            ) : null}
             <IconButton
               label={`Remove ${String(row.email)}`}
               tooltip={isPending ? 'Reject & remove user' : 'Remove user'}
@@ -428,10 +593,83 @@ export function UserManagementView({
     },
   ];
 
+  const auditColumns: TableColumn<SecurityAuditEvent>[] = [
+    {
+      key: 'created_at',
+      header: 'Time',
+      width: proportional(0.9),
+      renderCell: row => (
+        <Timestamp value={String(row.created_at)} format="date_time" />
+      ),
+    },
+    {
+      key: 'severity',
+      header: 'Severity',
+      width: proportional(0.65),
+      renderCell: row => {
+        const sev = row.severity;
+        const variant =
+          sev === 'high' ? 'error' : sev === 'warning' ? 'warning' : 'accent';
+        const label =
+          sev === 'high' ? 'High' : sev === 'warning' ? 'Warning' : 'Info';
+        return (
+          <HStack gap={1.5} vAlign="center">
+            <StatusDot variant={variant} label={label} />
+            <Text type="supporting">{label}</Text>
+          </HStack>
+        );
+      },
+    },
+    {
+      key: 'event_type',
+      header: 'Security Event',
+      width: proportional(1.15),
+      renderCell: row => (
+        <VStack gap={0.5}>
+          <Text type="label" weight="semibold">
+            {formatAuditEventLabel(String(row.event_type))}
+          </Text>
+          {row.target_resource ? (
+            <Text type="supporting" color="secondary">
+              {String(row.target_resource)}
+            </Text>
+          ) : null}
+        </VStack>
+      ),
+    },
+    {
+      key: 'user_email',
+      header: 'Account',
+      width: proportional(1.15),
+      renderCell: row => (
+        <VStack gap={0.5}>
+          <Text type="supporting">
+            {row.user_email ? String(row.user_email) : 'System'}
+          </Text>
+          {row.actor_email ? (
+            <Text type="supporting" color="secondary">
+              {`by ${String(row.actor_email)}`}
+            </Text>
+          ) : null}
+        </VStack>
+      ),
+    },
+    {
+      key: 'detail',
+      header: 'Details',
+      width: proportional(1.8),
+      renderCell: row => (
+        <Text type="supporting" color="secondary">
+          {String(row.detail || '—')}
+        </Text>
+      ),
+    },
+  ];
+
   return (
     <LayoutContent padding={6}>
       <Center width="100%">
-        <Center width="100%" maxWidth={1120}>
+        <Center width="100%" maxWidth={1160}>
           <VStack gap={4} width="100%">
             <HStack
               gap={3}
@@ -441,41 +679,42 @@ export function UserManagementView({
               width="100%">
               <StackItem size="fill">
                 <VStack gap={0.5}>
-                  <Heading level={2}>User Management & Sheet Access</Heading>
+                  <Heading level={2}>
+                    {activeTab === 'users'
+                      ? 'User Management & Sheet Access'
+                      : 'Security & RBAC Audit Log'}
+                  </Heading>
                   <Text type="supporting" color="secondary">
-                    Approve new signups and configure per-sheet Client Names &
-                    Other Info permissions per account
+                    {activeTab === 'users'
+                      ? 'Approve signups, suspend accounts, and configure per-sheet Client Names & Other Info access'
+                      : 'Real-time log of blocked sheet access, prompt-injection guards, redaction firewall triggers, and admin changes'}
                   </Text>
                 </VStack>
               </StackItem>
 
-              <HStack gap={2} vAlign="center">
+              <HStack gap={2} vAlign="center" wrap="wrap">
                 <ToggleButtonGroup
-                  label="Filter user accounts"
+                  label="Admin security section"
                   type="single"
                   size="sm"
-                  value={filterMode}
+                  value={activeTab}
                   onChange={nextVal => {
-                    if (
-                      nextVal === 'all' ||
-                      nextVal === 'pending' ||
-                      nextVal === 'approved'
-                    ) {
-                      setFilterMode(nextVal);
+                    if (nextVal === 'users' || nextVal === 'audit') {
+                      setActiveTab(nextVal);
+                      if (nextVal === 'audit') {
+                        void fetchAuditLogs();
+                      }
                     }
                   }}>
-                  <ToggleButton value="all" label={`All (${users.length})`}>
-                    {`All (${users.length})`}
+                  <ToggleButton
+                    value="users"
+                    label={`User Accounts (${users.length})`}>
+                    {`User Accounts (${users.length})`}
                   </ToggleButton>
                   <ToggleButton
-                    value="pending"
-                    label={`Pending (${pendingCount})`}>
-                    {`Pending (${pendingCount})`}
-                  </ToggleButton>
-                  <ToggleButton
-                    value="approved"
-                    label={`Approved (${approvedCount})`}>
-                    {`Approved (${approvedCount})`}
+                    value="audit"
+                    label={`Security Audit (${auditSummary.total})`}>
+                    {`Security Audit (${auditSummary.total})`}
                   </ToggleButton>
                 </ToggleButtonGroup>
 
@@ -483,10 +722,14 @@ export function UserManagementView({
                   label="Refresh"
                   variant="secondary"
                   size="sm"
-                  isLoading={isLoading}
+                  isLoading={activeTab === 'users' ? isLoading : isLoadingAudit}
                   icon={<Icon icon={ArrowPathIcon} size="sm" />}
                   onClick={() => {
-                    void fetchUsers();
+                    if (activeTab === 'users') {
+                      void fetchUsers();
+                    } else {
+                      void fetchAuditLogs();
+                    }
                   }}
                 />
               </HStack>
@@ -502,16 +745,169 @@ export function UserManagementView({
               />
             ) : null}
 
-            {filteredUsers.length === 0 ? (
-              <Card variant="muted" padding={4}>
-                <Text type="supporting" color="secondary">
-                  {filterMode === 'pending'
-                    ? 'No user accounts are waiting for approval.'
-                    : 'No registered user accounts found.'}
-                </Text>
-              </Card>
+            {activeTab === 'users' ? (
+              <VStack gap={3} width="100%">
+                <HStack gap={2} vAlign="center" hAlign="between" width="100%" wrap="wrap">
+                  <ToggleButtonGroup
+                    label="Filter user accounts"
+                    type="single"
+                    size="sm"
+                    value={filterMode}
+                    onChange={nextVal => {
+                      if (
+                        nextVal === 'all' ||
+                        nextVal === 'pending' ||
+                        nextVal === 'approved' ||
+                        nextVal === 'suspended'
+                      ) {
+                        setFilterMode(nextVal);
+                      }
+                    }}>
+                    <ToggleButton value="all" label={`All (${users.length})`}>
+                      {`All (${users.length})`}
+                    </ToggleButton>
+                    <ToggleButton
+                      value="pending"
+                      label={`Pending (${pendingCount})`}>
+                      {`Pending (${pendingCount})`}
+                    </ToggleButton>
+                    <ToggleButton
+                      value="approved"
+                      label={`Approved (${approvedCount})`}>
+                      {`Approved (${approvedCount})`}
+                    </ToggleButton>
+                    <ToggleButton
+                      value="suspended"
+                      label={`Suspended (${suspendedCount})`}>
+                      {`Suspended (${suspendedCount})`}
+                    </ToggleButton>
+                  </ToggleButtonGroup>
+                </HStack>
+
+                {filteredUsers.length === 0 ? (
+                  <Card variant="muted" padding={4}>
+                    <Text type="supporting" color="secondary">
+                      {filterMode === 'pending'
+                        ? 'No user accounts are waiting for approval.'
+                        : filterMode === 'suspended'
+                          ? 'No suspended user accounts.'
+                          : 'No registered user accounts found.'}
+                    </Text>
+                  </Card>
+                ) : (
+                  <Table data={filteredUsers} columns={columns} />
+                )}
+              </VStack>
             ) : (
-              <Table data={filteredUsers} columns={columns} />
+              <VStack gap={3} width="100%">
+                <HStack gap={3} width="100%" wrap="wrap">
+                  <StackItem size="fill">
+                    <Card variant="muted" padding={3}>
+                      <VStack gap={0.5}>
+                        <Text type="supporting" color="secondary">
+                          Total Audit Events
+                        </Text>
+                        <Heading level={3}>{String(auditSummary.total)}</Heading>
+                      </VStack>
+                    </Card>
+                  </StackItem>
+                  <StackItem size="fill">
+                    <Card variant="muted" padding={3}>
+                      <VStack gap={0.5}>
+                        <HStack gap={1.5} vAlign="center">
+                          <StatusDot variant="error" label="High alerts" />
+                          <Text type="supporting" color="secondary">
+                            High-Severity Alerts
+                          </Text>
+                        </HStack>
+                        <Heading level={3}>
+                          {String(auditSummary.high_count)}
+                        </Heading>
+                      </VStack>
+                    </Card>
+                  </StackItem>
+                  <StackItem size="fill">
+                    <Card variant="muted" padding={3}>
+                      <VStack gap={0.5}>
+                        <HStack gap={1.5} vAlign="center">
+                          <StatusDot variant="warning" label="Warnings" />
+                          <Text type="supporting" color="secondary">
+                            Warnings
+                          </Text>
+                        </HStack>
+                        <Heading level={3}>
+                          {String(auditSummary.warning_count)}
+                        </Heading>
+                      </VStack>
+                    </Card>
+                  </StackItem>
+                  <StackItem size="fill">
+                    <Card variant="muted" padding={3}>
+                      <VStack gap={0.5}>
+                        <HStack gap={1.5} vAlign="center">
+                          <Icon
+                            icon={ShieldExclamationIcon}
+                            size="sm"
+                            color="accent"
+                          />
+                          <Text type="supporting" color="secondary">
+                            Blocked / Guarded
+                          </Text>
+                        </HStack>
+                        <Heading level={3}>
+                          {String(auditSummary.denied_count)}
+                        </Heading>
+                      </VStack>
+                    </Card>
+                  </StackItem>
+                </HStack>
+
+                <HStack gap={2} vAlign="center" hAlign="between" width="100%" wrap="wrap">
+                  <ToggleButtonGroup
+                    label="Filter security audit severity"
+                    type="single"
+                    size="sm"
+                    value={auditSeverityFilter}
+                    onChange={nextVal => {
+                      if (
+                        nextVal === 'all' ||
+                        nextVal === 'high' ||
+                        nextVal === 'warning' ||
+                        nextVal === 'info'
+                      ) {
+                        setAuditSeverityFilter(nextVal);
+                        void fetchAuditLogs(nextVal);
+                      }
+                    }}>
+                    <ToggleButton value="all" label="All Severities">
+                      All Severities
+                    </ToggleButton>
+                    <ToggleButton
+                      value="high"
+                      label={`High (${auditSummary.high_count})`}>
+                      {`High (${auditSummary.high_count})`}
+                    </ToggleButton>
+                    <ToggleButton
+                      value="warning"
+                      label={`Warning (${auditSummary.warning_count})`}>
+                      {`Warning (${auditSummary.warning_count})`}
+                    </ToggleButton>
+                    <ToggleButton value="info" label="Info">
+                      Info
+                    </ToggleButton>
+                  </ToggleButtonGroup>
+                </HStack>
+
+                {auditEvents.length === 0 ? (
+                  <Card variant="muted" padding={4}>
+                    <Text type="supporting" color="secondary">
+                      No security audit events recorded for this filter yet.
+                    </Text>
+                  </Card>
+                ) : (
+                  <Table data={auditEvents} columns={auditColumns} />
+                )}
+              </VStack>
             )}
           </VStack>
         </Center>
@@ -532,6 +928,7 @@ export function UserManagementView({
             syncPendingCount(nextList);
             return nextList;
           });
+          void fetchAuditLogs();
           setStatusBanner({
             type: 'success',
             message: summaryMessage,
@@ -551,22 +948,30 @@ export function UserManagementView({
             ? confirmAction.user.approval_status === 'pending'
               ? 'Reject & remove user?'
               : 'Remove user account?'
-            : 'Grant Admin privileges?'
+            : confirmAction?.kind === 'suspend'
+              ? 'Suspend user account?'
+              : 'Grant Admin privileges?'
         }
         subtitle={confirmAction?.user.email}
         description={
           confirmAction?.kind === 'delete'
             ? `Are you sure you want to permanently remove ${confirmAction.user.email}? This deletes their account and all saved consultation threads, and cannot be undone.`
-            : confirmAction
-              ? `Are you sure you want to promote ${confirmAction.user.email} to Level 3 · Admin? Admins can view all connected Google Sheets, manage sheet links, and approve or remove users.`
-              : ''
+            : confirmAction?.kind === 'suspend'
+              ? `Suspend ${confirmAction.user.email}? Their active session will be locked out immediately (HTTP 403), all Google Sheet access will be blocked, and their audit history will be preserved until you reactivate them.`
+              : confirmAction
+                ? `Are you sure you want to promote ${confirmAction.user.email} to Level 3 · Admin? Admins can view all connected Google Sheets, manage sheet links, and approve or remove users.`
+                : ''
         }
         confirmLabel={
           confirmAction?.kind === 'delete'
             ? 'Remove User'
-            : 'Grant Admin Access'
+            : confirmAction?.kind === 'suspend'
+              ? 'Suspend Account'
+              : 'Grant Admin Access'
         }
-        isDestructive={confirmAction?.kind === 'delete'}
+        isDestructive={
+          confirmAction?.kind === 'delete' || confirmAction?.kind === 'suspend'
+        }
         isLoading={
           confirmAction != null && busyUserId === confirmAction.user.id
         }
@@ -575,6 +980,8 @@ export function UserManagementView({
           const target = confirmAction;
           if (target.kind === 'delete') {
             await handleDeleteUser(target.user);
+          } else if (target.kind === 'suspend') {
+            await handleUpdateUser(target.user, target.user.role, 'suspended');
           } else {
             await handleUpdateUser(target.user, 'admin', 'approved');
           }

@@ -23,6 +23,7 @@ from app.auth import (
 from app.config import settings
 from app.database import get_db
 from app.models import Conversation, User
+from app.security_guard import record_security_audit_event
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
@@ -202,6 +203,22 @@ def login(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or password.",
         )
+    if (
+        getattr(user, "approval_status", "approved") or "approved"
+    ).strip().lower() == "suspended":
+        record_security_audit_event(
+            db,
+            event_type="suspended_login_blocked",
+            severity="warning",
+            user_id=user.id,
+            user_email=user.email,
+            target_resource="auth:login",
+            detail="Blocked login attempt for a suspended account.",
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This account has been suspended by an Administrator. Contact an Admin to restore access.",
+        )
 
     effective_role = get_effective_role(user)
     token = create_access_token(user.id, user.email, effective_role)
@@ -221,7 +238,10 @@ def resolve_session(
     """Returns the cookie-authenticated user, or provisions an isolated guest (never 401)."""
     try:
         user = get_current_user(request, db)
-    except HTTPException:
+    except HTTPException as exc:
+        if exc.status_code == status.HTTP_403_FORBIDDEN:
+            response.delete_cookie("hamaka_token")
+            response.delete_cookie("medaxis_token")
         return login_as_guest(request, response, db)
     effective_role = get_effective_role(user)
     token = create_access_token(user.id, user.email, effective_role)

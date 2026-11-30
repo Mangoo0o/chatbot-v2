@@ -29,7 +29,7 @@ export interface AuthSessionUser {
   full_name?: string;
   department?: string;
   role: UserRole;
-  approval_status?: 'approved' | 'pending';
+  approval_status?: 'approved' | 'pending' | 'suspended';
 }
 
 export interface AuthDialogProps {
@@ -115,9 +115,13 @@ export function AuthDialog({
         credentials: 'include',
       });
       if (!response.ok) {
+        const errPayload = (await response.json().catch(() => ({}))) as {
+          detail?: string;
+        };
         setStatusBanner({
           type: 'error',
-          message: 'Could not refresh your approval status.',
+          message:
+            errPayload.detail ?? 'Could not refresh your approval status.',
         });
         return;
       }
