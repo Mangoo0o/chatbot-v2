@@ -16,17 +16,12 @@ import {
   ToggleButtonGroup,
 } from '@astryxdesign/core/ToggleButton';
 import {Button} from '@astryxdesign/core/Button';
-import {IconButton} from '@astryxdesign/core/IconButton';
 import {Icon} from '@astryxdesign/core/Icon';
 import {Timestamp} from '@astryxdesign/core/Timestamp';
 import {
   ArrowPathIcon,
-  CheckCircleIcon,
-  CheckIcon,
-  NoSymbolIcon,
-  ShieldCheckIcon,
   ShieldExclamationIcon,
-  TrashIcon,
+  UserCircleIcon,
 } from '@heroicons/react/24/outline';
 import type {UserRole} from '../data/clinicalData';
 import {ConfirmDialog} from './ConfirmDialog';
@@ -260,6 +255,9 @@ export function UserManagementView({
         syncPendingCount(nextList);
         return nextList;
       });
+      setPermissionsTargetUser(prev =>
+        prev && prev.id === updatedUser.id ? updatedUser : prev,
+      );
       void fetchAuditLogs();
       const levelLabel =
         updatedUser.role === 'admin'
@@ -312,6 +310,9 @@ export function UserManagementView({
         syncPendingCount(nextList);
         return nextList;
       });
+      setPermissionsTargetUser(prev =>
+        prev && prev.id === targetUser.id ? null : prev,
+      );
       void fetchAuditLogs();
       setStatusBanner({
         type: 'success',
@@ -480,111 +481,58 @@ export function UserManagementView({
     {
       key: 'role',
       header: 'User Level',
-      width: proportional(1.45),
+      width: proportional(1.0),
       renderCell: row => {
-        const isSelf = row.id === currentUserId;
-        const isSuspended = row.approval_status === 'suspended';
-        return (
-          <ToggleButtonGroup
-            label={`User level for ${String(row.email)}`}
-            type="single"
-            size="sm"
-            isDisabled={busyUserId === row.id || isSelf || isSuspended}
-            value={String(row.role)}
-            onChange={nextVal => {
-              if (
-                (nextVal === 'user' ||
-                  nextVal === 'staff' ||
-                  nextVal === 'admin') &&
-                nextVal !== row.role
-              ) {
-                if (nextVal === 'admin') {
-                  setConfirmAction({kind: 'promote_admin', user: row});
-                } else {
-                  void handleUpdateUser(row, nextVal, row.approval_status);
-                }
+        const roleMeta =
+          row.role === 'admin'
+            ? {
+                variant: 'success' as const,
+                title: 'Level 3 · Admin',
+                sub: 'Full System Access',
               }
-            }}>
-            <ToggleButton value="user" label="Lvl 1 · User">
-              Lvl 1 · User
-            </ToggleButton>
-            <ToggleButton value="staff" label="Lvl 2 · Staff">
-              Lvl 2 · Staff
-            </ToggleButton>
-            <ToggleButton value="admin" label="Lvl 3 · Admin">
-              Lvl 3 · Admin
-            </ToggleButton>
-          </ToggleButtonGroup>
+            : row.role === 'staff'
+              ? {
+                  variant: 'accent' as const,
+                  title: 'Level 2 · Staff',
+                  sub: 'Staff Scope + Checked Sheets',
+                }
+              : {
+                  variant: 'neutral' as const,
+                  title: 'Level 1 · User',
+                  sub: 'Standard Scope + Checked Sheets',
+                };
+        return (
+          <VStack gap={0.5}>
+            <HStack gap={1.5} vAlign="center">
+              <StatusDot variant={roleMeta.variant} label={roleMeta.title} />
+              <Text type="label" weight="semibold">
+                {roleMeta.title}
+              </Text>
+            </HStack>
+            <Text type="supporting" color="secondary">
+              {roleMeta.sub}
+            </Text>
+          </VStack>
         );
       },
     },
     {
       key: 'id',
-      header: 'Actions',
-      width: proportional(1.35),
+      header: 'Profile',
+      width: proportional(0.95),
       renderCell: row => {
         const isPending = row.approval_status === 'pending';
-        const isSuspended = row.approval_status === 'suspended';
-        const isSelf = row.id === currentUserId;
         const isBusy = busyUserId === row.id;
         return (
           <HStack gap={1} vAlign="center" hAlign="end" width="100%">
-            {isSuspended ? (
-              <Button
-                label="Reactivate"
-                variant="primary"
-                size="sm"
-                isDisabled={isBusy}
-                icon={<Icon icon={CheckCircleIcon} size="sm" />}
-                onClick={() => {
-                  void handleUpdateUser(row, row.role, 'approved');
-                }}
-              />
-            ) : isPending ? (
-              <Button
-                label="Review & Approve"
-                variant="primary"
-                size="sm"
-                isDisabled={isBusy}
-                icon={<Icon icon={CheckIcon} size="sm" />}
-                onClick={() => {
-                  setPermissionsTargetUser(row);
-                }}
-              />
-            ) : (
-              <Button
-                label="Sheet Access"
-                variant="secondary"
-                size="sm"
-                isDisabled={isBusy}
-                icon={<Icon icon={ShieldCheckIcon} size="sm" />}
-                onClick={() => {
-                  setPermissionsTargetUser(row);
-                }}
-              />
-            )}
-            {!isSuspended && !isPending ? (
-              <IconButton
-                label={`Suspend ${String(row.email)}`}
-                tooltip="Suspend account (immediate lockout)"
-                variant="ghost"
-                size="sm"
-                isDisabled={isSelf || isBusy}
-                icon={<Icon icon={NoSymbolIcon} size="sm" />}
-                onClick={() => {
-                  setConfirmAction({kind: 'suspend', user: row});
-                }}
-              />
-            ) : null}
-            <IconButton
-              label={`Remove ${String(row.email)}`}
-              tooltip={isPending ? 'Reject & remove user' : 'Remove user'}
-              variant="ghost"
+            <Button
+              label={isPending ? 'Review Profile' : 'View Profile'}
+              variant={isPending ? 'primary' : 'secondary'}
               size="sm"
-              isDisabled={isSelf || isBusy}
-              icon={<Icon icon={TrashIcon} size="sm" />}
+              isDisabled={isBusy}
+              icon={<Icon icon={UserCircleIcon} size="sm" />}
               onClick={() => {
-                setConfirmAction({kind: 'delete', user: row});
+                setPermissionsTargetUser(row);
               }}
             />
           </HStack>
@@ -919,6 +867,10 @@ export function UserManagementView({
           permissionsTargetUser != null &&
           permissionsTargetUser.id === currentUserId
         }
+        isBusyAction={
+          permissionsTargetUser != null &&
+          busyUserId === permissionsTargetUser.id
+        }
         onClose={() => setPermissionsTargetUser(null)}
         onSaved={(updatedUser, summaryMessage) => {
           setUsers(prev => {
@@ -928,12 +880,18 @@ export function UserManagementView({
             syncPendingCount(nextList);
             return nextList;
           });
+          setPermissionsTargetUser(updatedUser);
           void fetchAuditLogs();
           setStatusBanner({
             type: 'success',
             message: summaryMessage,
           });
         }}
+        onRequestSuspend={u => setConfirmAction({kind: 'suspend', user: u})}
+        onRequestReactivate={u => {
+          void handleUpdateUser(u, u.role, 'approved');
+        }}
+        onRequestDelete={u => setConfirmAction({kind: 'delete', user: u})}
       />
 
       <ConfirmDialog
