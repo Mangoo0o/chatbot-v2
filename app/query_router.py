@@ -9,9 +9,34 @@ import re
 from types import MappingProxyType
 from typing import Any
 
+from app.dialogue_guard import (
+    detect_bare_slot_command,
+    is_clearly_out_of_scope,
+    is_gibberish_or_empty_signal,
+)
 from app.ml_types import sanitize_cell_label
 from app.semantic_rag import phonetic_name_skeleton, tokenize_with_concepts
 from app.spell_normalizer import normalize_domain_spelling
+
+INTENT_CATALOG: tuple[str, ...] = (
+    "greeting",
+    "fallback",
+    "clarify_slot",
+    "dashboard",
+    "chart",
+    "forecast",
+    "risk",
+    "anomaly",
+    "correlation",
+    "cross_workbook",
+    "terminology",
+    "lookup",
+    "summary",
+    "count",
+    "ranking",
+    "db_analytics",
+    "general",
+)
 
 _TOKEN_RE = re.compile(r"[a-z0-9]{2,}")
 _IDENT_TOKEN_RE = re.compile(r"[a-z0-9_]{3,}")
@@ -124,12 +149,24 @@ _RANKING_INTENT_RE = re.compile(
     r"compare|comparison|versus|\bvs\.?\b)\b",
     re.IGNORECASE,
 )
-_SEX_CROSSTAB_INTENT_RE = re.compile(
-    r"\b(?:separate\b.*(?:male|female|sex|gender)|(?:by|per)\s+(?:sex|gender)|"
-    r"sex\s+(?:breakdown|split)|gender\s+(?:breakdown|split)|all\s+(?:the\s+)?services|"
-    r"did\s+not\s+receive|province.*sex|age.*sex|location.*sex|phase.*sex)\b",
+_SEX_CROSSTAB_DIRECT_RE = re.compile(
+    r"\b(?:(?:by|per)\s+(?:sex|gender)|sex\s+(?:breakdown|split)|"
+    r"gender\s+(?:breakdown|split)|all\s+(?:the\s+)?services|did\s+not\s+receive)\b",
     re.IGNORECASE,
 )
+_SEX_SEPARATE_CUE_RE = re.compile(r"\bseparate\b", re.IGNORECASE)
+_SEX_ANY_GENDER_RE = re.compile(r"\b(?:male|female|sex|gender)\b", re.IGNORECASE)
+_SEX_DIM_CUE_RE = re.compile(r"\b(?:province|age|location|phase)\b", re.IGNORECASE)
+_SEX_WORD_RE = re.compile(r"\bsex\b", re.IGNORECASE)
+
+
+def _has_sex_crosstab_intent(text: str) -> bool:
+    """Linear O(N) sex-crosstab intent check without quadratic '.*' backtracking."""
+    if _SEX_CROSSTAB_DIRECT_RE.search(text):
+        return True
+    if _SEX_SEPARATE_CUE_RE.search(text) and _SEX_ANY_GENDER_RE.search(text):
+        return True
+    return bool(_SEX_DIM_CUE_RE.search(text) and _SEX_WORD_RE.search(text))
 _RAW_ROW_LOOKUP_RE = re.compile(
     r"\b(?:find|lookup|look\s+up|search|list\s+(?:all\s+)?(?:rows?|records?|entries|clients?|patients?|names?)|"
     r"show\s+(?:me\s+)?(?:the\s+)?(?:rows?|records?|entries|details?)|"
@@ -228,6 +265,128 @@ def normalize_column_stem(token: str) -> str:
     return low
 
 
+_NEGATION_SCOPE_RE = re.compile(
+    r"\b(?:excluding|exclude|except(?:\s+for)?|without|not|hindi|di|walang|maliban\s+sa|bukod\s+sa|madi|awan)\s+"
+    r"(?:the\s+|ang\s+|mga\s+)?([a-z0-9_-]{2,}(?:\s+(?:and|or|at|o)\s+[a-z0-9_-]{2,}|\s+[a-z0-9_-]{2,})?)",
+    re.IGNORECASE,
+)
+_NEGATION_SKIP_VERBS = frozenset(
+    {
+        "receive", "received", "have", "get", "got", "match", "include", "included",
+        "show", "list", "count", "find", "need", "want", "know", "only", "just",
+        "yet", "still", "been", "being", "any", "all",
+    }
+)
+_DASHBOARD_INTENT_RE = re.compile(r"\bdashbo?a?rds?\b", re.IGNORECASE)
+_CHART_INTENT_RE = re.compile(
+    r"\b(?:bar\s+chart|pie\s+chart|line\s+chart|area\s+chart|chart|graph|plot|tsart|grap)\b",
+    re.IGNORECASE,
+)
+_GREETING_INTENT_RE = re.compile(
+    r"^\s*(?:hi|hello|hey|good\s+(?:morning|afternoon|evening)|kumusta|kamusta|yo|thanks|thank\s+you|salamat)[!., ]*$",
+    re.IGNORECASE,
+)
+_COUNT_INTENT_RE = re.compile(
+    r"\b(?:how\s+m(?:a?n|na)y|total\s+count|count\b|total\s+(?:number|active|patients?|clients?|males?|females?)|"
+    r"what\s+is\s+the\s+(?:total|count|average|median|percentage|rate))\b",
+    re.IGNORECASE,
+)
+
+
+_NEGATION_GRAMMAR_STOPWORDS = frozenset(
+    {
+        "the", "and", "for", "from", "with", "that", "this", "are", "was", "were",
+        "into", "over", "under", "about", "ang", "mga", "sa", "ng", "na", "iti",
+    }
+)
+
+
+def extract_negated_terms(query: str) -> tuple[str, ...]:
+    """Extracts negated/excluded scope tokens (English/Tagalog/Ilocano) to prevent polarity blindness."""
+    normalized = normalize_bilingual_query(query or "")
+    if not normalized:
+        return ()
+    cleaned = normalized.replace("@", "")
+    negated: list[str] = []
+    for match in _NEGATION_SCOPE_RE.finditer(cleaned):
+        phrase = match.group(1).strip().lower()
+        tokens = [
+            t
+            for t in re.split(r"[^a-z0-9_]+", phrase)
+            if len(t) >= 3 or _ALNUM_CODE_RE.match(t)
+        ]
+        if not tokens or tokens[0] in _NEGATION_SKIP_VERBS:
+            continue
+        for tok in tokens:
+            if tok in {"and", "or"}:
+                continue
+            if tok in _NEGATION_GRAMMAR_STOPWORDS or tok in _NEGATION_SKIP_VERBS:
+                break
+            negated.append(tok)
+            if "_" in tok:
+                for part in tok.split("_"):
+                    if len(part) >= 3 and part not in _NEGATION_GRAMMAR_STOPWORDS:
+                        negated.append(part)
+            stem = normalize_column_stem(tok)
+            if stem != tok and len(stem) >= 3:
+                negated.append(stem)
+    return tuple(dict.fromkeys(negated))
+
+
+def _resolve_primary_intent(
+    *,
+    raw_q: str,
+    cleaned: str,
+    full_summary: bool,
+    forecast: bool,
+    risk: bool,
+    anomalies: bool,
+    correlations: bool,
+    cross_wb: bool,
+    terminology: bool,
+    explicit_lookup: bool,
+    is_chart: bool,
+    rankings: bool,
+    db_specific: bool,
+    dossiers: bool,
+    sex_crosstab: bool,
+) -> str:
+    """Maps query signals into a single canonical primary intent from INTENT_CATALOG."""
+    if _GREETING_INTENT_RE.match(cleaned):
+        return "greeting"
+    if detect_bare_slot_command(raw_q) is not None:
+        return "clarify_slot"
+    if is_gibberish_or_empty_signal(raw_q) or is_clearly_out_of_scope(raw_q):
+        return "fallback"
+    if _DASHBOARD_INTENT_RE.search(cleaned):
+        return "dashboard"
+    if is_chart or _CHART_INTENT_RE.search(cleaned):
+        return "chart"
+    if forecast:
+        return "forecast"
+    if risk:
+        return "risk"
+    if anomalies:
+        return "anomaly"
+    if correlations:
+        return "correlation"
+    if cross_wb:
+        return "cross_workbook"
+    if terminology:
+        return "terminology"
+    if explicit_lookup:
+        return "lookup"
+    if full_summary:
+        return "summary"
+    if _PURE_AGGREGATE_RE.search(cleaned) or _COUNT_INTENT_RE.search(cleaned):
+        return "count"
+    if rankings:
+        return "ranking"
+    if db_specific or dossiers or sex_crosstab:
+        return "db_analytics"
+    return "general"
+
+
 @dataclass(frozen=True, slots=True)
 class SheetQueryIntent:
     """Immutable intent flags controlling which analytics modules and row slices run for a query."""
@@ -246,6 +405,8 @@ class SheetQueryIntent:
     wants_raw_rows: bool = False
     wants_chart: bool = False
     query_terms: tuple[str, ...] = ()
+    primary_intent: str = "general"
+    negated_terms: tuple[str, ...] = ()
 
     @classmethod
     def from_query(
@@ -265,6 +426,7 @@ class SheetQueryIntent:
                 wants_db_specific=True,
                 wants_sex_crosstab=True,
                 wants_raw_rows=True,
+                primary_intent="summary",
             )
 
         combined = f"{raw_q} {fallback_query}".strip() if fallback_query else raw_q
@@ -272,6 +434,9 @@ class SheetQueryIntent:
         cleaned_combined = _MENTION_RE.sub("", combined).strip()
         # Preserve mention tokens as space-separated text for DB-specific matching (e.g., @Form_2_Yakap -> yakap)
         combined_with_mentions = combined.replace("@", " ").replace("_", " ")
+
+        negated = extract_negated_terms(raw_q)
+        negated_set = frozenset(negated)
 
         full_summary = bool(_FULL_SUMMARY_RE.search(cleaned))
         forecast = bool(_FORECAST_INTENT_RE.search(cleaned_combined))
@@ -290,7 +455,7 @@ class SheetQueryIntent:
         dossiers = full_summary or bool(_DOSSIER_INTENT_RE.search(cleaned_combined))
         rankings = full_summary or bool(_RANKING_INTENT_RE.search(cleaned_combined))
         sex_crosstab = full_summary or (
-            not is_chart and bool(_SEX_CROSSTAB_INTENT_RE.search(cleaned_combined))
+            not is_chart and _has_sex_crosstab_intent(cleaned_combined)
         )
 
         explicit_lookup = bool(_RAW_ROW_LOOKUP_RE.search(cleaned))
@@ -300,15 +465,33 @@ class SheetQueryIntent:
         raw_terms = [
             t
             for t in _NON_ALNUM_RE.split(cleaned_combined.lower())
-            if len(t) >= 3 and t not in _COLUMN_QUERY_STOPWORDS
+            if len(t) >= 3 and t not in _COLUMN_QUERY_STOPWORDS and t not in negated_set
         ]
         stemmed: list[str] = []
         for tok in raw_terms:
             stemmed.append(tok)
             st = normalize_column_stem(tok)
-            if st != tok and len(st) >= 3:
+            if st != tok and len(st) >= 3 and st not in negated_set:
                 stemmed.append(st)
         terms = tuple(dict.fromkeys(stemmed))[:24]
+
+        primary = _resolve_primary_intent(
+            raw_q=raw_q,
+            cleaned=cleaned,
+            full_summary=full_summary,
+            forecast=forecast,
+            risk=risk,
+            anomalies=anomalies,
+            correlations=correlations,
+            cross_wb=cross_wb,
+            terminology=terminology,
+            explicit_lookup=explicit_lookup,
+            is_chart=is_chart,
+            rankings=rankings,
+            db_specific=db_specific,
+            dossiers=dossiers,
+            sex_crosstab=sex_crosstab,
+        )
 
         return cls(
             wants_full_summary=full_summary,
@@ -325,6 +508,8 @@ class SheetQueryIntent:
             wants_raw_rows=raw_rows,
             wants_chart=is_chart,
             query_terms=terms,
+            primary_intent=primary,
+            negated_terms=negated,
         )
 
 

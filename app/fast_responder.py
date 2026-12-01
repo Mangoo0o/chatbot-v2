@@ -14,8 +14,9 @@ from typing import Any
 import json
 
 from app.dashboard_builder import build_deterministic_dashboard_response
+from app.dialogue_guard import try_dialogue_guard
 from app.knowledge_service import knowledge_service
-from app.query_router import normalize_bilingual_query
+from app.query_router import extract_negated_terms, normalize_bilingual_query
 from app.security_guard import (
     K_ANONYMITY_THRESHOLD,
     MAX_NON_ADMIN_NAMED_RECORDS_PER_TURN,
@@ -92,7 +93,7 @@ _SIMPLE_COUNT_QUERY_RE = re.compile(
     r"(?:(?P<sex>males?|females?|men|women)(?:\s+(?:(?:active|current|enrolled|admitted|registered)\s+)*(?:patients?|clients?|residents?|records?|entries|rows?))?"
     r"|(?P<noun>patients?|clients?|residents?|records?|entries|rows?))"
     r"(?:\s+(?:are\s+there|do\s+we\s+have|are|in\s+total|total))?"
-    r"(?:\s+(?:in|on|from|under|for)\s+(?:the\s+)?(?P<scope>[^?.,!]+))?\s*\??\s*$",
+    r"(?:\s+(?:in|on|from|under|for)\s+(?:the\s+)?(?P<scope>[^\s?.,!]+(?:\s+[^\s?.,!]+)*))?\s*\??\s*$",
     re.IGNORECASE,
 )
 
@@ -114,6 +115,7 @@ class ResponseCacheKey:
     wants_expanded: bool
     api_key_fingerprint: str
     permission_fingerprint: str = ""
+    ref_docs_cache_version: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,6 +139,7 @@ class DirectFastAnswer:
     active_workbook_keys: tuple[str, ...] = ()
     security_event: tuple[str, str, str] | None = None
     suggested_followups: tuple[str, ...] = ()
+    follow_ups: tuple[str, ...] = ()
 
 
 def normalize_query_for_cache(text: str) -> str:
@@ -154,6 +157,13 @@ def fingerprint_api_key(api_key: str) -> str:
     if not api_key:
         return "offline"
     return hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:12]
+
+
+_CACHE_DIGIT_TOKEN_RE = re.compile(r"\d+")
+_CACHE_ENTITY_LOOKUP_RE = re.compile(
+    r"\b(?:find|lookup|look\s+up|search|status\s+of|record\s+for|records\s+for|dossier|who\s+is|who\s+was)\b",
+    re.IGNORECASE,
+)
 
 
 class ExactResponseCache:
@@ -189,6 +199,11 @@ class ExactResponseCache:
             return exact
         if len(key.normalized_query) < 12:
             return None
+        # Never fuzzy-replay person/entity lookups to prevent cross-patient PHI bleed (e.g., Juan vs Juana)
+        if _CACHE_ENTITY_LOOKUP_RE.search(key.normalized_query):
+            return None
+        query_digits = tuple(_CACHE_DIGIT_TOKEN_RE.findall(key.normalized_query))
+        query_negated = extract_negated_terms(key.normalized_query)
         now = time.monotonic()
         best_sim = 0.0
         best_key: ResponseCacheKey | None = None
@@ -203,12 +218,17 @@ class ExactResponseCache:
                     or cand_key.permission_fingerprint != key.permission_fingerprint
                     or cand_key.sheet_cache_version != key.sheet_cache_version
                     or cand_key.knowledge_cache_version != key.knowledge_cache_version
+                    or cand_key.ref_docs_cache_version != key.ref_docs_cache_version
                     or cand_key.model_name != key.model_name
                     or cand_key.thinking_level != key.thinking_level
                     or cand_key.active_workbook_keys != key.active_workbook_keys
                     or cand_key.wants_expanded != key.wants_expanded
                     or cand_key.api_key_fingerprint != key.api_key_fingerprint
                 ):
+                    continue
+                if tuple(_CACHE_DIGIT_TOKEN_RE.findall(cand_key.normalized_query)) != query_digits:
+                    continue
+                if extract_negated_terms(cand_key.normalized_query) != query_negated:
                     continue
                 sim = char_trigram_similarity(
                     key.normalized_query, cand_key.normalized_query
@@ -1296,6 +1316,36 @@ def _try_restricted_name_probe_pivot(
     )
 
 
+def _try_guard_answer(
+    *,
+    svc: SheetService,
+    prompt: str,
+    role: str,
+    context_tabs: Sequence[str],
+    recent_history: Sequence[tuple[str, str]],
+    prior_workbook_scopes: Sequence[str],
+    access_policy: UserSheetAccessPolicy | None = None,
+) -> DirectFastAnswer | None:
+    """Wraps dialogue_guard results into an immutable 0-token DirectFastAnswer."""
+    guard = try_dialogue_guard(
+        svc=svc,
+        prompt=prompt,
+        role=role,
+        context_tabs=context_tabs,
+        recent_history=recent_history,
+        prior_workbook_scopes=prior_workbook_scopes,
+        access_policy=access_policy,
+    )
+    if guard is None:
+        return None
+    return DirectFastAnswer(
+        text=guard.text,
+        source=guard.source,
+        suggested_followups=guard.follow_ups,
+        follow_ups=guard.follow_ups,
+    )
+
+
 def try_direct_fast_answer(
     *,
     svc: SheetService,
@@ -1464,7 +1514,15 @@ def try_direct_fast_answer(
         )
         if single_chart_hit is not None:
             return single_chart_hit
-        return None
+        return _try_guard_answer(
+            svc=svc,
+            prompt=cleaned,
+            role=role,
+            context_tabs=context_tabs,
+            recent_history=recent_history,
+            prior_workbook_scopes=prior_workbook_scopes,
+            access_policy=access_policy,
+        )
 
     # 0c. Direct permission self-awareness query ("What sheets can I access?" / "Why are names hidden?")
     if _ACCESS_INQUIRY_RE.search(cleaned):
@@ -1474,7 +1532,15 @@ def try_direct_fast_answer(
         )
 
     if recent_history or svc.wants_expanded_format(bilingual_clean):
-        return None
+        return _try_guard_answer(
+            svc=svc,
+            prompt=cleaned,
+            role=role,
+            context_tabs=context_tabs,
+            recent_history=recent_history,
+            prior_workbook_scopes=prior_workbook_scopes,
+            access_policy=access_policy,
+        )
 
     # 1. Pure casual greetings & acknowledgments (adapted to user's actual sheet access & language)
     if _PURE_GREETING_RE.match(cleaned):
@@ -1517,10 +1583,23 @@ def try_direct_fast_answer(
         return vk_hit
 
     # 3. Unambiguous single-workbook total / male / female count (respects RBAC + Patients vs Clients)
-    return _try_exact_single_workbook_count(
+    count_hit = _try_exact_single_workbook_count(
         svc=svc,
         role=role,
         prompt=cleaned,
         context_tabs=context_tabs,
+        access_policy=access_policy,
+    )
+    if count_hit is not None:
+        return count_hit
+
+    # 4. RBAC-safe 2-step fallback & bare-command slot-filling clarification (0 tokens)
+    return _try_guard_answer(
+        svc=svc,
+        prompt=cleaned,
+        role=role,
+        context_tabs=context_tabs,
+        recent_history=recent_history,
+        prior_workbook_scopes=prior_workbook_scopes,
         access_policy=access_policy,
     )

@@ -76,11 +76,29 @@ class RuntimeTelemetry:
         fast_events = [e for e in snapshot if e.mode == "fast_path"]
         cache_events = [e for e in snapshot if e.mode == "cache_hit"]
         live_events = [e for e in snapshot if e.mode == "live_gemini"]
-        zero_token_count = len(fast_events) + len(cache_events)
+        fallback_events = [e for e in snapshot if e.mode == "fallback"]
+        clarification_turns = sum(
+            1 for e in snapshot if e.source == "dialogue_slot_clarify"
+        )
+        escalation_turns = sum(
+            1 for e in snapshot if e.source == "dialogue_fallback_2"
+        )
+        zero_token_events = [
+            *fast_events,
+            *cache_events,
+            *(e for e in fallback_events if e.model_used == "python-0tok"),
+        ]
+        zero_token_count = len(zero_token_events)
+        fallback_rate = (
+            round((len(fallback_events) / total) * 100.0, 1) if total else 0.0
+        )
+        containment_rate = (
+            round(((total - escalation_turns) / total) * 100.0, 1) if total else 100.0
+        )
 
         avg_ms = round(sum(e.latency_ms for e in snapshot) / total) if total else 0
         fast_avg_ms = (
-            round(sum(e.latency_ms for e in (*fast_events, *cache_events)) / zero_token_count)
+            round(sum(e.latency_ms for e in zero_token_events) / zero_token_count)
             if zero_token_count
             else 0
         )
@@ -110,6 +128,10 @@ class RuntimeTelemetry:
             "fast_path_turns": len(fast_events),
             "cache_hit_turns": len(cache_events),
             "live_gemini_turns": len(live_events),
+            "fallback_turns": len(fallback_events),
+            "clarification_turns": clarification_turns,
+            "fallback_rate": fallback_rate,
+            "containment_rate": containment_rate,
             "zero_token_rate": zero_token_rate,
             "avg_latency_ms": avg_ms,
             "fast_avg_latency_ms": fast_avg_ms,

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import logging
 import re
@@ -34,6 +34,7 @@ from app.python_query_tool import (
     run_filtered_sheet_query,
 )
 from app.query_router import is_simple_fast_thinking_query
+from app.reference_docs_service import reference_docs_service
 from app.runtime_telemetry import runtime_telemetry
 from app.security_guard import (
     K_ANONYMITY_THRESHOLD,
@@ -1470,8 +1471,10 @@ def _finalize_sse_done_event(
     if source_grounding is not None:
         done_payload["source_grounding"] = source_grounding
 
+    is_dialogue_fallback = fast_path_source in {"dialogue_fallback_1", "dialogue_fallback_2"}
     telemetry_mode = (
-        "fast_path" if fast_path_source
+        "fallback" if is_dialogue_fallback
+        else "fast_path" if fast_path_source
         else "cache_hit" if cache_hit
         else "live_gemini" if used_live_gemini
         else "fallback"
@@ -1604,13 +1607,14 @@ def generate_chat_sse_stream(
                 fast_path_source=direct_hit.source,
                 model_used="python-0tok",
                 latency_ms=int((time.monotonic() - started_at) * 1000),
-                override_followups=direct_hit.suggested_followups,
+                override_followups=direct_hit.suggested_followups or direct_hit.follow_ups,
             )
             return
 
     # Snapshot cache versions BEFORE prompt build to prevent TOCTOU tagging of pre-update prompts under a newer version
     sheet_ver_before = sheet_service.get_cache_version()
     kb_ver_before = knowledge_service.get_cache_version()
+    ref_docs_ver_before = reference_docs_service.get_cache_version()
 
     prompt_result = sheet_service.build_system_instruction_with_metadata(
         role=resolved.role,
@@ -1620,6 +1624,10 @@ def generate_chat_sse_stream(
         prior_workbook_scopes=resolved.prior_workbook_scopes,
         access_policy=resolved.access_policy,
         answer_style=resolved.answer_style,
+    )
+    resolved = replace(
+        resolved,
+        active_workbook_keys=prompt_result.active_workbook_keys,
     )
     system_instruction = prompt_result.prompt
     matched_knowledge_ids = list(prompt_result.matched_knowledge_ids)
@@ -1641,6 +1649,7 @@ def generate_chat_sse_stream(
     versions_stable_for_read = (
         sheet_service.get_cache_version() == sheet_ver_before
         and knowledge_service.get_cache_version() == kb_ver_before
+        and reference_docs_service.get_cache_version() == ref_docs_ver_before
     )
     if (
         api_key
@@ -1669,6 +1678,7 @@ def generate_chat_sse_stream(
             role=(resolved.role or "user").strip().lower(),
             sheet_cache_version=sheet_ver_before,
             knowledge_cache_version=kb_ver_before,
+            ref_docs_cache_version=ref_docs_ver_before,
             model_name=eff_model,
             thinking_level=eff_thinking,
             normalized_query=norm_q,
@@ -1835,6 +1845,7 @@ def generate_chat_sse_stream(
     versions_still_stable = (
         sheet_service.get_cache_version() == sheet_ver_before
         and knowledge_service.get_cache_version() == kb_ver_before
+        and reference_docs_service.get_cache_version() == ref_docs_ver_before
     )
     if (
         cache_key is not None
