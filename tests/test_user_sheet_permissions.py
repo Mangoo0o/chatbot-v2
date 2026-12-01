@@ -1492,4 +1492,90 @@ def test_advanced_query_recognition_eight_upgrades() -> None:
     assert "Mendoza" not in dym_lines
 
 
+def test_signup_pending_and_one_time_approval_notification_flow(monkeypatch) -> None:
+    """Verifies fresh signup pending metadata, Admin approval notification payload, and cross-device POST /api/auth/ack-approval."""
+    from app import sheets_service
+
+    sample_wb = _sample_k_safe_residential_workbook()
+    monkeypatch.setattr(
+        sheets_service.sheet_service,
+        "fetch_workbook_from_google",
+        lambda **_kw: sample_wb,
+    )
+
+    with _make_client() as client:
+        admin_headers = _login_admin(client)
+
+        # Connect one sheet so permitted_sheet_count can be verified
+        add_res = client.post(
+            "/api/admin/sheets/links",
+            json={
+                "workbook_title": "Form 4 v2 - Residential",
+                "mention_key": "Form_4_Residential",
+                "shared_url": "https://docs.google.com/spreadsheets/d/1AbCdEfGhIjKlMnOpQrStUvWxYz123456/edit",
+                "access_scope": "admin",
+            },
+            headers=admin_headers,
+        )
+        assert add_res.status_code == 200
+        sheet_id = add_res.json()["workbooks"][0]["id"]
+
+        # 1. Fresh signup returns pending status with 0 permitted sheets and no approved_at
+        signup_res = client.post(
+            "/api/auth/signup",
+            json={
+                "email": "new.nurse@trclu.gov.ph",
+                "password": "securepassword123",
+                "full_name": "Ana Villanueva",
+                "department": "Nursing Service",
+            },
+        )
+        assert signup_res.status_code == 201
+        signup_user = signup_res.json()["user"]
+        user_id = signup_user["id"]
+        user_headers = {"Authorization": f"Bearer {signup_res.json()['access_token']}"}
+        assert signup_user["approval_status"] == "pending"
+        assert signup_user["approved_at"] is None
+        assert signup_user["approval_notified_at"] is None
+        assert signup_user["permitted_sheet_count"] == 0
+
+        # 2. Admin approves user & grants 1 sheet -> /api/auth/me exposes approved_at, approved_by, permitted_sheet_count=1, approval_notified_at=None
+        perm_res = client.put(
+            f"/api/admin/users/{user_id}/permissions",
+            json={
+                "role": "staff",
+                "approve_user": True,
+                "permissions": [
+                    {
+                        "sheet_link_id": sheet_id,
+                        "can_view_names": False,
+                        "can_view_other_info": True,
+                    }
+                ],
+            },
+            headers=admin_headers,
+        )
+        assert perm_res.status_code == 200
+
+        me_before_ack = client.get("/api/auth/me", headers=user_headers)
+        assert me_before_ack.status_code == 200
+        me_data = me_before_ack.json()
+        assert me_data["approval_status"] == "approved"
+        assert me_data["role"] == "staff"
+        assert me_data["approved_at"] is not None
+        assert me_data["approved_by"] != ""
+        assert me_data["approval_notified_at"] is None
+        assert me_data["permitted_sheet_count"] == 1
+
+        # 3. User acknowledges one-time approval notification -> persisted across sessions/devices
+        ack_res = client.post("/api/auth/ack-approval", headers=user_headers)
+        assert ack_res.status_code == 200
+        assert ack_res.json()["approval_notified_at"] is not None
+
+        me_after_ack = client.get("/api/auth/me", headers=user_headers)
+        assert me_after_ack.status_code == 200
+        assert me_after_ack.json()["approval_notified_at"] is not None
+
+
+
 

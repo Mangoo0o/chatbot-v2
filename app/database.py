@@ -81,6 +81,7 @@ def ensure_schema_migrations(target_engine: Engine) -> None:
             ("permissions_version", "ALTER TABLE users ADD COLUMN permissions_version INTEGER NOT NULL DEFAULT 1"),
             ("approved_by", "ALTER TABLE users ADD COLUMN approved_by VARCHAR(255) NOT NULL DEFAULT ''"),
             ("approved_at", "ALTER TABLE users ADD COLUMN approved_at TIMESTAMP NULL"),
+            ("approval_notified_at", "ALTER TABLE users ADD COLUMN approval_notified_at TIMESTAMP NULL"),
         )
         for col_name, ddl in user_additions:
             if col_name not in existing_cols:

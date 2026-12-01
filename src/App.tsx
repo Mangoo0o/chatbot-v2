@@ -26,6 +26,8 @@ import {
 } from '@astryxdesign/core/Typeahead';
 import {DropdownMenu, DropdownMenuItem} from '@astryxdesign/core/DropdownMenu';
 import {Dialog, DialogHeader} from '@astryxdesign/core/Dialog';
+import {Banner} from '@astryxdesign/core/Banner';
+import {Card} from '@astryxdesign/core/Card';
 import {Token} from '@astryxdesign/core/Token';
 import {StatusDot} from '@astryxdesign/core/StatusDot';
 import {Button} from '@astryxdesign/core/Button';
@@ -46,6 +48,8 @@ import {
   LinkIcon,
   SunIcon,
   MoonIcon,
+  CheckCircleIcon,
+  ShieldCheckIcon,
 } from '@heroicons/react/24/outline';
 import {
   MODE_SUGGESTIONS,
@@ -153,6 +157,10 @@ export default function App({
   const [isLogoutConfirmOpen, setIsLogoutConfirmOpen] =
     useState<boolean>(false);
   const [isLoggingOut, setIsLoggingOut] = useState<boolean>(false);
+  const [isCheckingApproval, setIsCheckingApproval] = useState<boolean>(false);
+  const [pendingCheckNote, setPendingCheckNote] = useState<string | null>(null);
+  const [ackedApprovalIds, setAckedApprovalIds] = useState<string[]>([]);
+  const [isAckingApproval, setIsAckingApproval] = useState<boolean>(false);
   const [workbookPendingRemove, setWorkbookPendingRemove] =
     useState<GoogleSheetWorkbookConfig | null>(null);
   const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() =>
@@ -558,6 +566,111 @@ export default function App({
     currentUser != null &&
     !isGuestAccount &&
     currentUser.approval_status === 'pending';
+
+  const isApprovalWelcomeOpen =
+    currentUser != null &&
+    !isGuestAccount &&
+    currentUser.approval_status === 'approved' &&
+    Boolean(currentUser.approved_at) &&
+    !currentUser.approval_notified_at &&
+    !isAuthOpen &&
+    !ackedApprovalIds.includes(currentUser.id);
+
+  const checkPendingApprovalStatus = useCallback(
+    async (manual = false) => {
+      if (!isPendingAccount) {
+        return;
+      }
+      if (manual) {
+        setIsCheckingApproval(true);
+        setPendingCheckNote(null);
+      }
+      try {
+        const res = await fetch('/api/auth/me', {credentials: 'include'});
+        if (res.status === 403 || res.status === 401) {
+          setCurrentUser(null);
+          return;
+        }
+        if (!res.ok) {
+          if (manual) {
+            setPendingCheckNote('Could not refresh status right now.');
+          }
+          return;
+        }
+        const profile = (await res.json()) as AuthSessionUser;
+        if (profile.approval_status !== 'pending') {
+          setPendingCheckNote(null);
+          setCurrentUser(profile);
+          if (profile.approval_status === 'approved') {
+            announce(
+              'Your HAMAKA account has been approved! Your workspace access is now active.',
+              'polite',
+            );
+          }
+        } else if (manual) {
+          setPendingCheckNote(
+            'Still awaiting Admin review — we check automatically and will notify you here once approved.',
+          );
+        }
+      } catch {
+        if (manual) {
+          setPendingCheckNote('Unable to reach server to check status.');
+        }
+      } finally {
+        if (manual) {
+          setIsCheckingApproval(false);
+        }
+      }
+    },
+    [isPendingAccount, announce],
+  );
+
+  useEffect(() => {
+    if (!isPendingAccount) {
+      setPendingCheckNote(null);
+      return;
+    }
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void checkPendingApprovalStatus(false);
+      }
+    }, 25000);
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void checkPendingApprovalStatus(false);
+      }
+    };
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+    return () => {
+      window.clearInterval(intervalId);
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+    };
+  }, [isPendingAccount, checkPendingApprovalStatus]);
+
+  const handleAcknowledgeApproval = async () => {
+    if (!currentUser || isAckingApproval) {
+      return;
+    }
+    const uid = currentUser.id;
+    setIsAckingApproval(true);
+    setAckedApprovalIds(prev => (prev.includes(uid) ? prev : [...prev, uid]));
+    try {
+      const res = await fetch('/api/auth/ack-approval', {
+        method: 'POST',
+        credentials: 'include',
+      });
+      if (res.ok) {
+        const updated = (await res.json()) as AuthSessionUser;
+        setCurrentUser(updated);
+      }
+    } catch {
+      // Local acknowledgement already dismissed the dialog cleanly
+    } finally {
+      setIsAckingApproval(false);
+    }
+  };
 
   const permittedRowSummary =
     workbooks.length > 0
@@ -1543,73 +1656,117 @@ export default function App({
         <Layout
           height="fill"
           header={
-            <LayoutHeader>
-              <HStack gap={2} vAlign="center" hAlign="between" width="100%">
-                <HStack gap={2} vAlign="center">
-                  <StatusDot
-                    variant={workbooks.length > 0 ? 'success' : 'neutral'}
-                    label={permittedRowSummary}
-                  />
-                  {isUserManagementOpen && role === 'admin' ? (
-                    <Heading level={1}>User Management & Access Levels</Heading>
-                  ) : isKnowledgeMemoryOpen && role === 'admin' ? (
-                    <Heading level={1}>HAMAKA Verified Memory</Heading>
-                  ) : isZeroStateLanding ? (
-                    <Text type="supporting" color="secondary">
-                      {`${activeModelConfig.fullLabel} · ${permittedRowSummary}`}
-                    </Text>
-                  ) : (
-                    <Heading level={1}>{activeThread?.title}</Heading>
-                  )}
-                </HStack>
-                <HStack gap={1.5} vAlign="center">
-                  {onToggleThemeMode ? (
+            <VStack gap={0} width="100%">
+              <LayoutHeader>
+                <HStack gap={2} vAlign="center" hAlign="between" width="100%">
+                  <HStack gap={2} vAlign="center">
+                    <StatusDot
+                      variant={
+                        isPendingAccount
+                          ? 'warning'
+                          : workbooks.length > 0
+                            ? 'success'
+                            : 'neutral'
+                      }
+                      label={permittedRowSummary}
+                    />
+                    {isUserManagementOpen && role === 'admin' ? (
+                      <Heading level={1}>User Management & Access Levels</Heading>
+                    ) : isKnowledgeMemoryOpen && role === 'admin' ? (
+                      <Heading level={1}>HAMAKA Verified Memory</Heading>
+                    ) : isZeroStateLanding ? (
+                      <Text type="supporting" color="secondary">
+                        {`${activeModelConfig.fullLabel} · ${permittedRowSummary}`}
+                      </Text>
+                    ) : (
+                      <Heading level={1}>{activeThread?.title}</Heading>
+                    )}
+                  </HStack>
+                  <HStack gap={1.5} vAlign="center">
+                    {onToggleThemeMode ? (
+                      <IconButton
+                        label={
+                          themeMode === 'dark'
+                            ? 'Switch to Light mode'
+                            : 'Switch to Dark mode'
+                        }
+                        tooltip={
+                          themeMode === 'dark' ? 'Light mode' : 'Dark mode'
+                        }
+                        variant="ghost"
+                        size="sm"
+                        icon={
+                          <Icon
+                            icon={themeMode === 'dark' ? SunIcon : MoonIcon}
+                            size="sm"
+                          />
+                        }
+                        onClick={() => {
+                          onToggleThemeMode();
+                          announce(
+                            themeMode === 'dark'
+                              ? 'Switched to Light mode'
+                              : 'Switched to Dark mode',
+                            'polite',
+                          );
+                        }}
+                      />
+                    ) : null}
+                    <Button
+                      label={currentUser ? currentUser.role.toUpperCase() : 'Sign In'}
+                      variant={currentUser ? 'ghost' : 'primary'}
+                      size="sm"
+                      icon={<Icon icon={UserCircleIcon} size="sm" />}
+                      onClick={() => setIsAuthOpen(true)}
+                    />
                     <IconButton
-                      label={
-                        themeMode === 'dark'
-                          ? 'Switch to Light mode'
-                          : 'Switch to Dark mode'
-                      }
-                      tooltip={
-                        themeMode === 'dark' ? 'Light mode' : 'Dark mode'
-                      }
+                      label="New consultation"
+                      tooltip="New chat"
                       variant="ghost"
                       size="sm"
-                      icon={
-                        <Icon
-                          icon={themeMode === 'dark' ? SunIcon : MoonIcon}
-                          size="sm"
-                        />
-                      }
+                      icon={<Icon icon={PencilSquareIcon} size="sm" />}
+                      onClick={handleStartNewChat}
+                    />
+                  </HStack>
+                </HStack>
+              </LayoutHeader>
+              {isPendingAccount ? (
+                <LayoutHeader hasDivider>
+                  <HStack
+                    gap={2}
+                    vAlign="center"
+                    hAlign="between"
+                    wrap="wrap"
+                    width="100%">
+                    <HStack gap={2} vAlign="center">
+                      <StatusDot
+                        variant="warning"
+                        label="Account pending approval"
+                      />
+                      <VStack gap={0.5}>
+                        <Text type="label" weight="semibold">
+                          Account Pending Admin Approval · Knowledge-Only Mode
+                        </Text>
+                        <Text type="supporting" color="secondary">
+                          {pendingCheckNote ??
+                            'Your registration is being processed by a TRCLU Admin. Live Google Sheets will unlock automatically once approved.'}
+                        </Text>
+                      </VStack>
+                    </HStack>
+                    <Button
+                      label="Check Status"
+                      variant="secondary"
+                      size="sm"
+                      isLoading={isCheckingApproval}
+                      icon={<Icon icon={ArrowPathIcon} size="sm" />}
                       onClick={() => {
-                        onToggleThemeMode();
-                        announce(
-                          themeMode === 'dark'
-                            ? 'Switched to Light mode'
-                            : 'Switched to Dark mode',
-                          'polite',
-                        );
+                        void checkPendingApprovalStatus(true);
                       }}
                     />
-                  ) : null}
-                  <Button
-                    label={currentUser ? currentUser.role.toUpperCase() : 'Sign In'}
-                    variant={currentUser ? 'ghost' : 'primary'}
-                    size="sm"
-                    icon={<Icon icon={UserCircleIcon} size="sm" />}
-                    onClick={() => setIsAuthOpen(true)}
-                  />
-                  <IconButton
-                    label="New consultation"
-                    tooltip="New chat"
-                    variant="ghost"
-                    size="sm"
-                    icon={<Icon icon={PencilSquareIcon} size="sm" />}
-                    onClick={handleStartNewChat}
-                  />
-                </HStack>
-              </HStack>
-            </LayoutHeader>
+                  </HStack>
+                </LayoutHeader>
+              ) : null}
+            </VStack>
           }
           end={
             activeMonograph != null && !isMobileViewport ? (
@@ -1745,6 +1902,92 @@ export default function App({
         onAuthSuccess={user => setCurrentUser(user)}
         onRequestLogout={() => setIsLogoutConfirmOpen(true)}
       />
+
+      <Dialog
+        isOpen={isApprovalWelcomeOpen}
+        onOpenChange={open => {
+          if (!open) {
+            void handleAcknowledgeApproval();
+          }
+        }}
+        width={480}
+        purpose="info">
+        {currentUser ? (
+          <VStack gap={4} width="100%">
+            <DialogHeader
+              title="Your Account Has Been Approved!"
+              subtitle="Your HAMAKA workspace access is now active"
+              onOpenChange={open => {
+                if (!open) {
+                  void handleAcknowledgeApproval();
+                }
+              }}
+            />
+
+            <Banner
+              status="success"
+              title="A DOH-TRCLU Administrator has approved your account registration."
+              collapsible={false}
+            />
+
+            <Card variant="muted" padding={4}>
+              <VStack gap={3} width="100%">
+                <HStack gap={2} vAlign="center">
+                  <Icon icon={ShieldCheckIcon} size="md" color="accent" />
+                  <VStack gap={0.5}>
+                    <Text type="label" weight="semibold">
+                      {currentUser.role === 'admin'
+                        ? 'Level 3 · Admin'
+                        : currentUser.role === 'staff'
+                          ? 'Level 2 · Staff'
+                          : 'Level 1 · User'}
+                    </Text>
+                    <Text type="supporting" color="secondary">
+                      {currentUser.approved_by
+                        ? `Approved by ${currentUser.approved_by}`
+                        : 'Verified DOH-TRCLU Account'}
+                    </Text>
+                  </VStack>
+                </HStack>
+
+                <Divider />
+
+                <HStack gap={1.5} vAlign="center">
+                  <StatusDot variant="success" label="Approved" />
+                  <Text type="supporting">
+                    {(() => {
+                      const sheetCnt = Math.max(
+                        workbooks.length,
+                        Number(currentUser.permitted_sheet_count ?? 0),
+                      );
+                      if (currentUser.role === 'admin') {
+                        return `Full access to all ${sheetCnt} connected Google Sheet(s) and Admin tools.`;
+                      }
+                      if (sheetCnt > 0) {
+                        return `${sheetCnt} connected Google Sheet(s) are now unlocked and ready in your @ menu.`;
+                      }
+                      return 'Knowledge-Only Mode is active. Ask a TRCLU Admin if your work requires access to specific Google Sheets.';
+                    })()}
+                  </Text>
+                </HStack>
+              </VStack>
+            </Card>
+
+            <HStack gap={2} hAlign="end" vAlign="center" width="100%">
+              <Button
+                label="Start Using HAMAKA"
+                variant="primary"
+                size="md"
+                isLoading={isAckingApproval}
+                icon={<Icon icon={CheckCircleIcon} size="sm" />}
+                onClick={() => {
+                  void handleAcknowledgeApproval();
+                }}
+              />
+            </HStack>
+          </VStack>
+        ) : null}
+      </Dialog>
 
       {role === 'admin' ? (
         <TeachCorrectionDialog

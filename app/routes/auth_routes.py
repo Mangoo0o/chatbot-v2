@@ -18,11 +18,12 @@ from app.auth import (
     get_current_user,
     get_effective_role,
     hash_password,
+    is_guest_email,
     verify_password,
 )
 from app.config import settings
 from app.database import get_db
-from app.models import Conversation, User
+from app.models import Conversation, SheetLink, User, UserSheetPermission
 from app.security_guard import record_security_audit_event
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
@@ -92,6 +93,10 @@ class UserProfileResponse(BaseModel):
     department: str = ""
     role: str
     approval_status: str = "approved"
+    approved_by: str = ""
+    approved_at: str | None = None
+    approval_notified_at: str | None = None
+    permitted_sheet_count: int = 0
 
 
 class AuthTokenResponse(BaseModel):
@@ -123,15 +128,52 @@ def _set_auth_cookie(request: Request, response: Response, token: str) -> None:
     )
 
 
-def _serialize_profile(user: User, effective_role: str | None = None) -> UserProfileResponse:
+def _count_permitted_sheets_for_user(
+    db: Session | None,
+    user: User,
+    effective_role: str,
+    approval_status: str,
+) -> int:
+    if db is None or is_guest_email(getattr(user, "email", "")) or approval_status != "approved":
+        return 0
+    if effective_role == "admin":
+        return int(db.query(SheetLink).count())
+    return int(
+        db.query(UserSheetPermission)
+        .filter(
+            UserSheetPermission.user_id == user.id,
+            (UserSheetPermission.can_view_names.is_(True))
+            | (UserSheetPermission.can_view_other_info.is_(True)),
+        )
+        .count()
+    )
+
+
+def _serialize_profile(
+    user: User,
+    effective_role: str | None = None,
+    *,
+    db: Session | None = None,
+) -> UserProfileResponse:
     role_val = effective_role if effective_role is not None else get_effective_role(user)
+    approval_val = (getattr(user, "approval_status", "approved") or "approved").strip().lower()
+    approved_at_dt = getattr(user, "approved_at", None)
+    notified_at_dt = getattr(user, "approval_notified_at", None)
     return UserProfileResponse(
         id=user.id,
         email=user.email,
         full_name=(getattr(user, "full_name", "") or "").strip(),
         department=(getattr(user, "department", "") or "").strip(),
         role=role_val,
-        approval_status=getattr(user, "approval_status", "approved") or "approved",
+        approval_status=approval_val,
+        approved_by=(getattr(user, "approved_by", "") or "").strip(),
+        approved_at=approved_at_dt.isoformat() if approved_at_dt is not None else None,
+        approval_notified_at=(
+            notified_at_dt.isoformat() if notified_at_dt is not None else None
+        ),
+        permitted_sheet_count=_count_permitted_sheets_for_user(
+            db, user, role_val, approval_val
+        ),
     )
 
 
@@ -177,7 +219,7 @@ def signup(
     _set_auth_cookie(request, response, token)
     return AuthTokenResponse(
         access_token=token,
-        user=_serialize_profile(user, effective_role="user"),
+        user=_serialize_profile(user, effective_role="user", db=db),
     )
 
 
@@ -225,7 +267,7 @@ def login(
     _set_auth_cookie(request, response, token)
     return AuthTokenResponse(
         access_token=token,
-        user=_serialize_profile(user, effective_role=effective_role),
+        user=_serialize_profile(user, effective_role=effective_role, db=db),
     )
 
 
@@ -248,7 +290,7 @@ def resolve_session(
     _set_auth_cookie(request, response, token)
     return AuthTokenResponse(
         access_token=token,
-        user=_serialize_profile(user, effective_role=effective_role),
+        user=_serialize_profile(user, effective_role=effective_role, db=db),
     )
 
 
@@ -315,6 +357,26 @@ def logout(response: Response) -> LogoutResponse:
 
 
 @router.get("/me", response_model=UserProfileResponse)
-def get_me(current_user: User = Depends(get_current_user)) -> UserProfileResponse:
-    """Returns the currently authenticated user profile."""
-    return _serialize_profile(current_user)
+def get_me(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> UserProfileResponse:
+    """Returns the currently authenticated user profile with live approval status and sheet count."""
+    return _serialize_profile(current_user, db=db)
+
+
+@router.post("/ack-approval", response_model=UserProfileResponse)
+def acknowledge_approval_notice(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> UserProfileResponse:
+    """Marks the one-time account approval notification as seen across devices."""
+    if (
+        getattr(current_user, "approval_status", "approved") == "approved"
+        and getattr(current_user, "approved_at", None) is not None
+        and getattr(current_user, "approval_notified_at", None) is None
+    ):
+        current_user.approval_notified_at = datetime.now(timezone.utc)
+        db.commit()
+        db.refresh(current_user)
+    return _serialize_profile(current_user, db=db)

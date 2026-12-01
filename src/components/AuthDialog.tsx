@@ -20,6 +20,8 @@ import {
   UserIcon,
   BuildingOffice2Icon,
   ArrowPathIcon,
+  ClockIcon,
+  CheckCircleIcon,
 } from '@heroicons/react/24/outline';
 import type {UserRole} from '../data/clinicalData';
 
@@ -30,6 +32,10 @@ export interface AuthSessionUser {
   department?: string;
   role: UserRole;
   approval_status?: 'approved' | 'pending' | 'suspended';
+  approved_by?: string;
+  approved_at?: string | null;
+  approval_notified_at?: string | null;
+  permitted_sheet_count?: number;
 }
 
 export interface AuthDialogProps {
@@ -64,9 +70,19 @@ export function AuthDialog({
   const [department, setDepartment] = useState<string>('');
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [isCheckingStatus, setIsCheckingStatus] = useState<boolean>(false);
+  const [justSignedUpUser, setJustSignedUpUser] =
+    useState<AuthSessionUser | null>(null);
   const [statusBanner, setStatusBanner] = useState<
     {type: 'error' | 'success' | 'info'; message: string} | undefined
   >(undefined);
+
+  const handleDialogOpenChange = (open: boolean) => {
+    if (!open) {
+      setJustSignedUpUser(null);
+      setStatusBanner(undefined);
+    }
+    onOpenChange(open);
+  };
 
   const isGuestSession =
     currentUser != null &&
@@ -203,7 +219,14 @@ export function AuthDialog({
       setFullName('');
       setDepartment('');
       onAuthSuccess(payload.user);
-      onOpenChange(false);
+      if (
+        mode === 'signup' &&
+        payload.user.approval_status === 'pending'
+      ) {
+        setJustSignedUpUser(payload.user);
+      } else {
+        handleDialogOpenChange(false);
+      }
     } catch {
       setStatusBanner({
         type: 'error',
@@ -217,10 +240,82 @@ export function AuthDialog({
   return (
     <Dialog
       isOpen={isOpen}
-      onOpenChange={onOpenChange}
-      width={460}
-      purpose={isSignedInAccount ? 'info' : 'form'}>
-      {isSignedInAccount && currentUser ? (
+      onOpenChange={handleDialogOpenChange}
+      width={480}
+      purpose={isSignedInAccount || justSignedUpUser != null ? 'info' : 'form'}>
+      {justSignedUpUser ? (
+        <VStack gap={4} width="100%">
+          <DialogHeader
+            title="Account Submitted for Approval"
+            subtitle="Your registration is now being processed by a TRCLU Admin"
+            onOpenChange={handleDialogOpenChange}
+          />
+
+          <Banner
+            status="info"
+            title="Your account has been created and is waiting for Admin review. We will automatically notify you here as soon as it is approved."
+            collapsible={false}
+          />
+
+          <Card variant="muted" padding={4}>
+            <VStack gap={3} width="100%">
+              <HStack gap={2} vAlign="center" width="100%">
+                <Icon icon={ClockIcon} size="md" color="accent" />
+                <VStack gap={0.5}>
+                  <Text type="label" weight="semibold">
+                    {justSignedUpUser.full_name || justSignedUpUser.email}
+                  </Text>
+                  <Text type="supporting" color="secondary">
+                    {[
+                      justSignedUpUser.email,
+                      justSignedUpUser.department || null,
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </Text>
+                </VStack>
+              </HStack>
+
+              <HStack gap={1.5} vAlign="center">
+                <StatusDot variant="warning" label="Pending Admin Approval" />
+                <Text type="supporting" weight="semibold">
+                  Pending Admin Approval · Knowledge-Only Mode
+                </Text>
+              </HStack>
+            </VStack>
+          </Card>
+
+          <Card variant="muted" padding={3}>
+            <VStack gap={1.5} width="100%">
+              <Text type="label" weight="semibold">
+                What happens next?
+              </Text>
+              <Text type="supporting" color="secondary">
+                1. A DOH-TRCLU Administrator will verify your details and assign
+                your role level and Google Sheet access.
+              </Text>
+              <Text type="supporting" color="secondary">
+                2. While waiting, you can already ask DOH-TRCLU policy, manual,
+                fee, and procedure questions in Knowledge-Only Mode.
+              </Text>
+              <Text type="supporting" color="secondary">
+                3. Once approved, HAMAKA will automatically notify you and
+                unlock your permitted Google Sheets.
+              </Text>
+            </VStack>
+          </Card>
+
+          <HStack gap={2} hAlign="end" vAlign="center" width="100%">
+            <Button
+              label="Continue in Knowledge-Only Mode"
+              variant="primary"
+              size="md"
+              icon={<Icon icon={CheckCircleIcon} size="sm" />}
+              onClick={() => handleDialogOpenChange(false)}
+            />
+          </HStack>
+        </VStack>
+      ) : isSignedInAccount && currentUser ? (
         <VStack gap={4}>
           <DialogHeader
             title="Account & Session"

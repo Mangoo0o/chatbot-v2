@@ -734,6 +734,8 @@ def update_user_role(
     if user.approval_status == "approved" and not was_approved:
         user.approved_by = current_user.email
         user.approved_at = datetime.now(timezone.utc)
+        if prev_status == "pending":
+            user.approval_notified_at = None
     user.permissions_version = int(getattr(user, "permissions_version", 1) or 1) + 1
 
     try:
@@ -918,6 +920,8 @@ def update_user_sheet_permissions(
     if user.approval_status == "approved" and not was_approved:
         user.approved_by = current_user.email
         user.approved_at = now
+        if prev_status == "pending":
+            user.approval_notified_at = None
     user.permissions_version = int(getattr(user, "permissions_version", 1) or 1) + 1
 
     try:
