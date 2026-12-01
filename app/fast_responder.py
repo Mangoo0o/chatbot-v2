@@ -127,6 +127,7 @@ class CachedAnswerEntry:
     matched_corpus_ids: tuple[str, ...]
     active_workbook_keys: tuple[str, ...]
     stored_at: float
+    follow_ups: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

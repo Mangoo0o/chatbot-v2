@@ -25,6 +25,11 @@ from app.fast_responder import (
     normalize_query_for_cache,
     try_direct_fast_answer,
 )
+from app.followup_extractor import (
+    FOLLOWUP_DIRECTIVE,
+    StreamingFollowupStripper,
+    filter_followups_for_answer,
+)
 from app.knowledge_service import knowledge_service
 from app.ml_types import sanitize_cell_label
 from app.numeric_verifier import NumericVerificationResult, verify_numeric_grounding
@@ -777,22 +782,30 @@ def _resolve_effective_model(
     return FLASH_LITE_MODEL
 
 
+_MULTI_ITEM_OUTPUT_RE = re.compile(
+    r"\b(?:pricelist|price\s+list|discount\s+tiers?|tiers?|requirements?|classifications?|"
+    r"all\s+fees|all\s+(?:the\s+)?services|schedule\s+of\s+fees|citizen'?s\s+charter)\b",
+    re.IGNORECASE,
+)
+
+
 def _resolve_max_output_tokens(
     ctx: ChatStreamRequestContext,
     *,
     effective_model: str = "",
     effective_thinking: str = "",
 ) -> int:
-    """Caps concise Flash-Lite turns at 512 tokens; gives reasoning/charts 2048 and multi-chart dashboards 3072."""
+    """Caps MINIMAL-thinking single-fact Flash-Lite turns at 512; gives active thinking/lists/charts 2048 and dashboards 3072."""
     if sheet_service.is_dashboard_request(ctx.prompt):
         return 3072
     norm_thinking = (effective_thinking or "").strip().lower()
     if (
         ctx.verify_mode
-        or norm_thinking in {"medium", "high"}
+        or norm_thinking in {"low", "medium", "high"}
         or (effective_model and effective_model != FLASH_LITE_MODEL)
         or sheet_service.wants_expanded_format(ctx.prompt)
         or sheet_service.is_chart_request(ctx.prompt)
+        or bool(_MULTI_ITEM_OUTPUT_RE.search(ctx.prompt or ""))
         or len((ctx.prompt or "").strip()) > 220
     ):
         return 2048
@@ -1361,7 +1374,7 @@ def _finalize_sse_done_event(
     model_used: str = "",
     latency_ms: int = 0,
     tool_calls: int = 0,
-    override_followups: Sequence[str] = (),
+    override_followups: Sequence[str] | None = None,
 ) -> str:
     """Runs knowledge/trace/persistence callbacks and builds the terminal SSE done frame."""
     if record_usage and matched_knowledge_ids and resolved.on_knowledge_used is not None:
@@ -1433,7 +1446,7 @@ def _finalize_sse_done_event(
 
     follow_ups = (
         list(override_followups)
-        if override_followups
+        if override_followups is not None
         else generate_contextual_followups(
             prompt=resolved.prompt,
             role=resolved.role,
@@ -1442,6 +1455,7 @@ def _finalize_sse_done_event(
             is_dashboard=("```dashboard" in full_text.lower()),
             is_chart=("```chart" in full_text.lower()),
             access_policy=resolved.access_policy,
+            answer_text=full_text,
         )
     )
     if follow_ups:
@@ -1607,7 +1621,9 @@ def generate_chat_sse_stream(
                 fast_path_source=direct_hit.source,
                 model_used="python-0tok",
                 latency_ms=int((time.monotonic() - started_at) * 1000),
-                override_followups=direct_hit.suggested_followups or direct_hit.follow_ups,
+                override_followups=(
+                    direct_hit.suggested_followups or direct_hit.follow_ups or None
+                ),
             )
             return
 
@@ -1704,6 +1720,9 @@ def generate_chat_sse_stream(
                 cache_hit=True,
                 model_used="cache-0tok",
                 latency_ms=int((time.monotonic() - started_at) * 1000),
+                override_followups=(
+                    cached_entry.follow_ups if cached_entry.follow_ups else None
+                ),
             )
             return
 
@@ -1742,6 +1761,12 @@ def generate_chat_sse_stream(
     latest_interaction_id: str | None = None
     model_used_holder: list[str] = [_resolve_effective_model(resolved, active_workbook_keys=prompt_result.active_workbook_keys)]
     tool_call_counter: list[int] = [0]
+    followup_stripper = StreamingFollowupStripper()
+    live_system_instruction = (
+        system_instruction
+        if sheet_service.is_dashboard_request(resolved.prompt)
+        else system_instruction + FOLLOWUP_DIRECTIVE
+    )
 
     if api_key:
         try:
@@ -1750,16 +1775,19 @@ def generate_chat_sse_stream(
             _STREAM_META_LOCAL.tool_call_counter = tool_call_counter
             try:
                 for visible_text, maybe_id in _run_gemini_with_failover(
-                    client, resolved, system_instruction
+                    client, resolved, live_system_instruction
                 ):
                     if maybe_id:
                         latest_interaction_id = maybe_id
                     if visible_text:
                         used_live_gemini = True
-                        out_chunk = (
+                        fw_chunk = (
                             firewall.process_chunk(visible_text)
                             if firewall is not None
                             else visible_text
+                        )
+                        out_chunk = (
+                            followup_stripper.process_chunk(fw_chunk) if fw_chunk else ""
                         )
                         if out_chunk:
                             accumulated_text.append(out_chunk)
@@ -1767,12 +1795,20 @@ def generate_chat_sse_stream(
                                 {"type": "text", "content": out_chunk}
                             )
                 if firewall is not None:
-                    flushed = firewall.flush()
-                    if flushed:
-                        accumulated_text.append(flushed)
-                        yield format_sse_event(
-                            {"type": "text", "content": flushed}
-                        )
+                    flushed_fw = firewall.flush()
+                    if flushed_fw:
+                        out_fw = followup_stripper.process_chunk(flushed_fw)
+                        if out_fw:
+                            accumulated_text.append(out_fw)
+                            yield format_sse_event(
+                                {"type": "text", "content": out_fw}
+                            )
+                flushed_fu = followup_stripper.flush()
+                if flushed_fu:
+                    accumulated_text.append(flushed_fu)
+                    yield format_sse_event(
+                        {"type": "text", "content": flushed_fu}
+                    )
             finally:
                 _STREAM_META_LOCAL.model_used_holder = None
                 _STREAM_META_LOCAL.tool_call_counter = None
@@ -1809,8 +1845,14 @@ def generate_chat_sse_stream(
                 if firewall is not None:
                     flushed = firewall.flush()
                     if flushed:
-                        accumulated_text.append(flushed)
-                        yield format_sse_event({"type": "text", "content": flushed})
+                        out_fw = followup_stripper.process_chunk(flushed)
+                        if out_fw:
+                            accumulated_text.append(out_fw)
+                            yield format_sse_event({"type": "text", "content": out_fw})
+                flushed_tail = followup_stripper.flush()
+                if flushed_tail:
+                    accumulated_text.append(flushed_tail)
+                    yield format_sse_event({"type": "text", "content": flushed_tail})
                 notice = "\n\n*(Stream interrupted; partial response shown above.)*"
                 accumulated_text.append(notice)
                 yield format_sse_event({"type": "text", "content": notice})
@@ -1842,6 +1884,17 @@ def generate_chat_sse_stream(
         )
 
     full_text = "".join(accumulated_text)
+    extracted_override: list[str] | None = None
+    if used_live_gemini and followup_stripper.saw_marker:
+        extracted_override = filter_followups_for_answer(
+            candidates=followup_stripper.extracted_followups,
+            prompt=resolved.prompt,
+            answer_text=full_text,
+            role=resolved.role,
+            svc=sheet_service,
+            access_policy=resolved.access_policy,
+            max_items=3,
+        )
     versions_still_stable = (
         sheet_service.get_cache_version() == sheet_ver_before
         and knowledge_service.get_cache_version() == kb_ver_before
@@ -1862,6 +1915,7 @@ def generate_chat_sse_stream(
                 matched_corpus_ids=matched_corpus_ids,
                 active_workbook_keys=prompt_result.active_workbook_keys,
                 stored_at=time.monotonic(),
+                follow_ups=tuple(extracted_override) if extracted_override else (),
             ),
         )
 
@@ -1878,4 +1932,5 @@ def generate_chat_sse_stream(
         model_used=model_used_holder[0],
         latency_ms=int((time.monotonic() - started_at) * 1000),
         tool_calls=tool_call_counter[0],
+        override_followups=extracted_override,
     )

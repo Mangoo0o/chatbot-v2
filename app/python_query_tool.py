@@ -390,6 +390,73 @@ def build_sheet_analytics_tool() -> types.Tool:
     )
 
 
+_NON_FOLLOWUP_ANSWER_RE = re.compile(
+    r"^(?:hello!|hi!|you're welcome|walang anuman|i cannot override|hindi ko maaaring|"
+    r"you are currently browsing|naka-\*\*guest|full-table bulk exports are limited|"
+    r"para sa proteksyon ng datos|>\s*\*\*gemini api notice)",
+    re.IGNORECASE,
+)
+
+
+def _extract_answer_grounded_topic_followups(
+    answer_text: str,
+    *,
+    is_tl: bool,
+) -> list[str]:
+    """Derives follow-up questions strictly from topics actually discussed in `answer_text`."""
+    clean = re.sub(r"```(?:chart|dashboard)[\s\S]*?```", "", answer_text or "", flags=re.IGNORECASE)
+    low = clean.lower()
+    out: list[str] = []
+
+    if any(k in low for k in ("maifip", "social classification", "indigent", "discount tier", "class a", "class d")):
+        out.append(
+            "Anong mga dokumento ang kailangan para sa MAIFIP / Social Classification discount?"
+            if is_tl
+            else "What documents are required to apply for MAIFIP / Social Classification discount?"
+        )
+    if any(k in low for k in ("pricelist", "₱", "php", "drug test", "dde", "clinical abstract", "ctc", "fee")):
+        out.append(
+            "Ano ang mga hakbang at requirements para sa Drug Dependency Examination (DDE)?"
+            if is_tl
+            else "What are the step-by-step requirements for Drug Dependency Examination (DDE)?"
+        )
+        out.append(
+            "Paano mag-request at mag-claim ng official certificates sa DOH-TRCLU?"
+            if is_tl
+            else "How do I request and claim official DOH-TRCLU certificates?"
+        )
+    if any(k in low for k in ("residential", "meddetox", "detox", "withdrawal", "rehab")):
+        out.append(
+            "Ano ang admission requirements para sa Residential rehabilitation program?"
+            if is_tl
+            else "What are the admission requirements for the Residential Program?"
+        )
+        out.append(
+            "Ano ang mga phases at haba ng Residential rehabilitation program?"
+            if is_tl
+            else "What are the phases and duration of the Residential Program?"
+        )
+    if any(k in low for k in ("discharge", "aftercare", "outpatient", "opd", "relapse")):
+        out.append(
+            "Anong aftercare o follow-up services ang ibinibigay pagkatapos ma-discharge?"
+            if is_tl
+            else "What aftercare and follow-up services apply after discharge?"
+        )
+    if any(k in low for k in ("yakap", "fpe", "tranche", "capitation", "enlistment")):
+        out.append(
+            "How are YAKAP Tranche 1 and Tranche 2 capitation payments tracked?"
+        )
+    if any(k in low for k in ("sqd", "csm", "subcart", "citizen's charter", "pacd")):
+        out.append(
+            "How is the Client Satisfaction Measurement (CSM / SQD0-SQD8) scored?"
+        )
+    if any(k in low for k in ("patients", "clients", "terminolog", "institutional database")):
+        out.append(
+            "Which of the 14 TRC institutional databases track Patients vs Clients?"
+        )
+    return out
+
+
 def generate_contextual_followups(
     *,
     prompt: str,
@@ -399,9 +466,16 @@ def generate_contextual_followups(
     is_dashboard: bool = False,
     is_chart: bool = False,
     access_policy: UserSheetAccessPolicy | None = None,
+    answer_text: str = "",
 ) -> list[str]:
-    """Deterministically generates 2-3 high-value 1-click bilingual follow-up prompts tailored to permitted access."""
+    """Deterministically generates 2-3 high-value 1-click bilingual follow-up prompts tailored to the answer and permitted access."""
+    from app.followup_extractor import filter_followups_for_answer
+
     prompt_low = (prompt or "").lower()
+    ans_stripped = (answer_text or "").strip()
+    if ans_stripped and _NON_FOLLOWUP_ANSWER_RE.match(ans_stripped):
+        return []
+    ans_low = ans_stripped.lower()
     is_tl = is_tagalog_query(prompt)
     suggestions: list[str] = []
     safe_wbs = svc.get_workbooks_for_role(role=role, access_policy=access_policy)
@@ -425,6 +499,7 @@ def generate_contextual_followups(
                 tab_names=matched_wb.get("tabNames") or (),
             )
             db_num = db_spec.db_number if db_spec else 0
+            covered = f"{prompt_low} {ans_low}"
 
             if is_names_only:
                 suggestions.extend(
@@ -440,7 +515,7 @@ def generate_contextual_followups(
                         f"Pa-dashboard para sa {mention}" if is_tl else f"Make a dashboard for {mention}"
                     )
                 if db_num == 6:  # Form 4 Residential
-                    if "sex" not in prompt_low and "male" not in prompt_low and "babae" not in prompt_low:
+                    if not any(k in covered for k in ("sex", "male", "female", "babae", "lalaki")):
                         suggestions.append(
                             f"Ipakita ang sex at province breakdown sa {mention}"
                             if is_tl
@@ -451,7 +526,7 @@ def generate_contextual_followups(
                         if is_tl
                         else f"Compare {mention} this month vs. last month"
                     )
-                    if "occupancy" not in prompt_low:
+                    if "occupancy" not in covered:
                         suggestions.append(f"Check residential occupancy rate and dorm distribution in {mention}")
                 elif db_num == 13:  # Pharmacy
                     suggestions.append(
@@ -465,12 +540,15 @@ def generate_contextual_followups(
                         else f"List low-stock medicines in {mention}"
                     )
                 elif db_num == 2:  # SubCART
-                    suggestions.append(f"Show CSM SQD ratings and satisfaction breakdown in {mention}")
+                    if "sqd" not in covered:
+                        suggestions.append(f"Show CSM SQD ratings and satisfaction breakdown in {mention}")
                     suggestions.append(f"Summarize logged client concerns in {mention}")
                 elif db_num == 10:  # Social Class
-                    suggestions.append(f"Show MAIFIP coverage and discount tier breakdown in {mention}")
+                    if "maifip" not in covered:
+                        suggestions.append(f"Show MAIFIP coverage and discount tier breakdown in {mention}")
+                    suggestions.append(f"Compare social classification tiers by month in {mention}")
                 else:
-                    if not is_chart:
+                    if not is_chart and not any(k in covered for k in ("sex", "male", "female")):
                         suggestions.append(
                             f"Pa-chart ng {mention} ayon sa kasarian"
                             if is_tl
@@ -485,6 +563,20 @@ def generate_contextual_followups(
                         suggestions.append(f"Check data anomalies or duplicates in {mention}")
                     else:
                         suggestions.append(f"Show aggregate status breakdown for {mention}")
+
+    if not suggestions and ans_stripped:
+        suggestions.extend(
+            _extract_answer_grounded_topic_followups(ans_stripped, is_tl=is_tl)
+        )
+        return filter_followups_for_answer(
+            candidates=suggestions,
+            prompt=prompt,
+            answer_text=ans_stripped,
+            role=role,
+            svc=svc,
+            access_policy=access_policy,
+            max_items=3,
+        )
 
     if not suggestions:
         if any(kw in prompt_low for kw in ("fee", "price", "cost", "magkano", "bayad")):
@@ -531,13 +623,15 @@ def generate_contextual_followups(
                 ]
             )
 
-    deduped: list[str] = []
-    for s in suggestions:
-        if s.lower() != prompt_low.strip() and s not in deduped:
-            deduped.append(s)
-        if len(deduped) >= 3:
-            break
-    return deduped
+    return filter_followups_for_answer(
+        candidates=suggestions,
+        prompt=prompt,
+        answer_text=ans_stripped,
+        role=role,
+        svc=svc,
+        access_policy=access_policy,
+        max_items=3,
+    )
 
 
 def _parse_date_simple(raw: str) -> datetime | None:

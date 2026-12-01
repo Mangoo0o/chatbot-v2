@@ -405,16 +405,6 @@ export function ChatThreadView({
 
                     const isLatestAssistant =
                       hasReplyText && turnIdx === allTurns.length - 1;
-                    const hasBadges =
-                      hasReplyText &&
-                      Boolean(
-                        turn.numericGrounding ||
-                          turn.privacyScope ||
-                          turn.sourceGrounding ||
-                          turn.fastPath ||
-                          turn.cacheHit ||
-                          turn.implicitFlagged,
-                      );
                     const hasFollowUps =
                       isLatestAssistant &&
                       !isStreaming &&
@@ -425,7 +415,6 @@ export function ChatThreadView({
                       !hasReplyText &&
                       !canRateTurn &&
                       !showAdminTools &&
-                      !hasBadges &&
                       !hasFollowUps
                     ) {
                       return null;
@@ -523,66 +512,6 @@ export function ChatThreadView({
                                 }
                               />
                             </>
-                          ) : null}
-
-                          {turn.sourceGrounding ? (
-                            <Token
-                              label={turn.sourceGrounding.label}
-                              size="sm"
-                              icon={<Icon icon={TableCellsIcon} size="sm" />}
-                              color="teal"
-                            />
-                          ) : null}
-
-                          {turn.numericGrounding ? (
-                            <Token
-                              label={
-                                turn.numericGrounding.verified
-                                  ? 'Verified from Live Sheet'
-                                  : `Needs Double-Check (${turn.numericGrounding.ungrounded_claims.length})`
-                              }
-                              size="sm"
-                              color={
-                                turn.numericGrounding.verified ? 'teal' : 'orange'
-                              }
-                            />
-                          ) : null}
-
-                          {turn.privacyScope ? (
-                            <Token
-                              label={turn.privacyScope.label}
-                              size="sm"
-                              icon={<Icon icon={ShieldCheckIcon} size="sm" />}
-                              color={
-                                turn.privacyScope.mode === 'aggregate_only'
-                                  ? 'blue'
-                                  : turn.privacyScope.mode === 'names_only'
-                                    ? 'orange'
-                                    : turn.privacyScope.mode === 'mixed'
-                                      ? 'purple'
-                                      : 'gray'
-                              }
-                            />
-                          ) : null}
-
-                          {turn.fastPath || turn.cacheHit ? (
-                            <Token
-                              label={
-                                turn.cacheHit
-                                  ? 'Cached · 0 Tokens'
-                                  : 'Instant · 0 Tokens'
-                              }
-                              size="sm"
-                              color="green"
-                            />
-                          ) : null}
-
-                          {turn.implicitFlagged ? (
-                            <Token
-                              label="Auto-rechecked"
-                              size="sm"
-                              color="orange"
-                            />
                           ) : null}
 
                           {turn.numericGrounding &&
