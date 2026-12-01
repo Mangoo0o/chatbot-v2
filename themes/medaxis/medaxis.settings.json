@@ -1,16 +1,11 @@
 {
   "name": "medaxis",
   "like": "neutral",
-  "mode": "dark-only",
+  "mode": "both",
   "settings": [
     {
       "thing": "accent",
       "value": "#4C8DF6",
-      "source": "dial"
-    },
-    {
-      "thing": "neutral",
-      "value": "#0B0D11",
       "source": "dial"
     },
     {
@@ -31,18 +26,6 @@
       "axis": "weight"
     },
     {
-      "thing": "background-image",
-      "value": "radial-gradient(56% 50% at 50% 48%, rgba(36, 68, 168, 0.36) 0%, rgba(20, 38, 102, 0.17) 42%, rgba(9, 11, 16, 0) 76%)",
-      "source": "property",
-      "on": "layout"
-    },
-    {
-      "thing": "background-color",
-      "value": "#12141A",
-      "source": "property",
-      "on": "side-nav"
-    },
-    {
       "thing": "border-radius",
       "value": "28px",
       "source": "property",
@@ -61,27 +44,11 @@
       "on": "side-nav-item"
     },
     {
-      "thing": "--color-background-popover",
-      "value": "#1B1E26",
-      "source": "token",
-      "note": "no part of this Core reads --color-background-popover, and no token it feeds is read, so it changes nothing you see now; it is set as asked because a dial writes it too"
-    },
-    {
-      "thing": "--color-background-body",
-      "value": "#090B10",
-      "source": "token"
-    },
-    {
-      "thing": "--color-background-surface",
-      "value": "#111319",
-      "source": "token"
-    },
-    {
       "thing": "text-size",
       "value": "large",
       "source": "dial"
     }
   ],
   "lifted": [],
-  "palette": "857266d7a5e6d0085eb71013d4040e3265b27462de568f5835342a83fafaae2e"
+  "palette": "57e86cd147927655a8497714c269123af7cb1b14c0a962794445f52112234f0d"
 }

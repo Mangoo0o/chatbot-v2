@@ -8,16 +8,29 @@ export const medaxisTheme = defineTheme({
   extends: medaxisSettings,
   name: 'medaxis',
   tokens: {
-    '--color-background-body': ['#090B10', '#090B10'],
-    '--color-background-surface': ['#11141C', '#11141C'],
-    '--color-background-card': ['#141822', '#141822'],
-    '--color-background-popover': ['#181C26', '#181C26'],
-    '--color-border': ['rgba(255, 255, 255, 0.14)', 'rgba(255, 255, 255, 0.14)'],
+    '--color-background-body': ['#F6F8FC', '#090B10'],
+    '--color-background-surface': ['#FFFFFF', '#11141C'],
+    '--color-background-card': ['#FFFFFF', '#141822'],
+    '--color-background-popover': ['#FFFFFF', '#181C26'],
+    '--color-background-muted': ['#EEF2F8', '#15181C'],
+    '--color-border': [
+      'rgba(15, 23, 42, 0.12)',
+      'rgba(255, 255, 255, 0.14)',
+    ],
+    '--color-accent': ['#2563EB', '#4C8DF6'],
+    '--color-accent-muted': ['#DBEAFE', '#10428F'],
+    '--color-on-accent': ['#FFFFFF', '#0B0D11'],
+    '--color-text-accent': ['#1D4ED8', '#A6C8FF'],
+    '--color-icon-accent': ['#2563EB', '#A6C8FF'],
+    '--color-text-secondary': ['#475569', '#9B9EA3'],
+    '--color-icon-secondary': ['#475569', '#9B9EA3'],
+    '--focus-outline-color': ['#2563EB', '#4C8DF6'],
     '--font-family-code': "'JetBrains Mono', ui-monospace, monospace",
   },
   components: {
     'side-nav': {
       base: {
+        backgroundColor: 'light-dark(#F0F4FA, #12141A)',
         transition:
           'width 240ms cubic-bezier(0.22, 1, 0.36, 1), min-width 240ms cubic-bezier(0.22, 1, 0.36, 1)',
         willChange: 'width',
@@ -32,9 +45,9 @@ export const medaxisTheme = defineTheme({
     },
     'layout': {
       base: {
-        backgroundColor: '#090B10',
+        backgroundColor: 'light-dark(#F6F8FC, #090B10)',
         backgroundImage:
-          'radial-gradient(56% 50% at 50% 48%, rgba(36, 68, 168, 0.36) 0%, rgba(20, 38, 102, 0.17) 42%, rgba(9, 11, 16, 0) 76%)',
+          'radial-gradient(56% 50% at 50% 48%, light-dark(rgba(37, 99, 235, 0.08), rgba(36, 68, 168, 0.36)) 0%, light-dark(rgba(37, 99, 235, 0.03), rgba(20, 38, 102, 0.17)) 42%, light-dark(rgba(246, 248, 252, 0), rgba(9, 11, 16, 0)) 76%)',
         backgroundAttachment: 'fixed',
       },
     },
@@ -46,11 +59,13 @@ export const medaxisTheme = defineTheme({
     'toggle-button': {
       base: {
         borderRadius: '9999px',
-        border: '1px solid rgba(255, 255, 255, 0.14)',
+        border:
+          '1px solid light-dark(rgba(15, 23, 42, 0.14), rgba(255, 255, 255, 0.14))',
       },
       'isPressed:true': {
-        backgroundColor: 'rgba(76, 141, 246, 0.24)',
-        borderColor: '#4C8DF6',
+        backgroundColor:
+          'light-dark(rgba(37, 99, 235, 0.12), rgba(76, 141, 246, 0.24))',
+        borderColor: 'light-dark(#2563EB, #4C8DF6)',
       },
     },
     'chat-message-bubble': {

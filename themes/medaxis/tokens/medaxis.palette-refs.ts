@@ -3,12 +3,9 @@
 // theme ships no shade it does not use.
 // prettier-ignore
 export const medaxisPaletteRefs = {
-  neutral: {
-    light: {5: '#0b0d11', 10: '#15181c', 35: '#505257', 60: '#8e9196', 65: '#9b9ea3', 80: '#c4c6cb', 100: '#ffffff'},
-    dark: {5: '#0b0d11', 10: '#15181c', 35: '#505257', 65: '#9b9ea3', 80: '#c4c6cb', 100: '#ffffff'},
-  },
   accent: {
     light: {30: '#003f9b', 60: '#4c8df6', 80: '#a6c8ff'},
     dark: {30: '#10428f', 60: '#4c8df6', 80: '#a6c8ff'},
   },
+  black: '#000000',
 };

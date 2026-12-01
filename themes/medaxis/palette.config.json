@@ -19,26 +19,6 @@
           "policy": "exact"
         }
       ]
-    },
-    {
-      "id": "neutral",
-      "name": "Neutral",
-      "seed": "#0b0d11",
-      "kind": "neutral",
-      "anchors": [
-        {
-          "mode": "light",
-          "stop": 5,
-          "color": "#0b0d11",
-          "policy": "exact"
-        },
-        {
-          "mode": "dark",
-          "stop": 5,
-          "color": "#0b0d11",
-          "policy": "exact"
-        }
-      ]
     }
   ]
 }

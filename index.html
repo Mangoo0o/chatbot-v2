@@ -6,6 +6,20 @@
     <meta name="page-type" content="software" />
     <meta name="site-kind" content="software" />
     <meta name="theme-color" content="#090b10" />
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem('hamaka_theme_mode');
+          var mode = saved === 'light' || saved === 'dark' ? saved : 'dark';
+          document.documentElement.setAttribute('data-theme', mode);
+          document.documentElement.style.colorScheme = mode;
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) {
+            meta.setAttribute('content', mode === 'light' ? '#f6f8fc' : '#090b10');
+          }
+        } catch (e) {}
+      })();
+    </script>
     <meta
       name="description"
       content="HAMAKA — Gemini 3.8 Flash clinical assistant with Python-enforced Google Sheet RBAC boundaries and hidden clinical reasoning." />
@@ -17,22 +31,32 @@
       rel="stylesheet"
       href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" />
     <style>
-      :root {
+      :root,
+      html[data-theme="dark"] {
         color-scheme: dark;
         caret-color: #4c8df6;
         scrollbar-color: #282c37 #090b10;
       }
-      ::selection {
+      html[data-theme="light"] {
+        color-scheme: light;
+        caret-color: #2563eb;
+        scrollbar-color: #cbd5e1 #f6f8fc;
+      }
+      html[data-theme="dark"] ::selection {
         background-color: rgba(76, 141, 246, 0.32);
         color: #ffffff;
+      }
+      html[data-theme="light"] ::selection {
+        background-color: rgba(37, 99, 235, 0.18);
+        color: #0f172a;
       }
       table, td, th, code {
         font-variant-numeric: tabular-nums;
       }
       .astryx-toggle-button[data-is-pressed="true"],
       .astryx-toggle-button[aria-pressed="true"] {
-        background-color: rgba(76, 141, 246, 0.24) !important;
-        border-color: #4c8df6 !important;
+        background-color: light-dark(rgba(37, 99, 235, 0.12), rgba(76, 141, 246, 0.24)) !important;
+        border-color: light-dark(#2563eb, #4c8df6) !important;
       }
       .astryx-side-nav,
       .astryx-side-nav *,

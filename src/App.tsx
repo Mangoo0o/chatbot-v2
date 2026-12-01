@@ -44,6 +44,8 @@ import {
   ArrowPathIcon,
   XMarkIcon,
   LinkIcon,
+  SunIcon,
+  MoonIcon,
 } from '@heroicons/react/24/outline';
 import {
   MODE_SUGGESTIONS,
@@ -109,7 +111,17 @@ const slashCommandTrigger: ChatComposerTrigger = {
   }),
 };
 
-export default function App() {
+export type ThemeMode = 'light' | 'dark';
+
+export interface AppProps {
+  themeMode?: ThemeMode;
+  onToggleThemeMode?: () => void;
+}
+
+export default function App({
+  themeMode = 'dark',
+  onToggleThemeMode,
+}: AppProps = {}) {
   const [currentUser, setCurrentUser] = useState<AuthSessionUser | null>(null);
   const [authChecked, setAuthChecked] = useState<boolean>(false);
   const [isAuthOpen, setIsAuthOpen] = useState<boolean>(false);
@@ -1551,6 +1563,35 @@ export default function App() {
                   )}
                 </HStack>
                 <HStack gap={1.5} vAlign="center">
+                  {onToggleThemeMode ? (
+                    <IconButton
+                      label={
+                        themeMode === 'dark'
+                          ? 'Switch to Light mode'
+                          : 'Switch to Dark mode'
+                      }
+                      tooltip={
+                        themeMode === 'dark' ? 'Light mode' : 'Dark mode'
+                      }
+                      variant="ghost"
+                      size="sm"
+                      icon={
+                        <Icon
+                          icon={themeMode === 'dark' ? SunIcon : MoonIcon}
+                          size="sm"
+                        />
+                      }
+                      onClick={() => {
+                        onToggleThemeMode();
+                        announce(
+                          themeMode === 'dark'
+                            ? 'Switched to Light mode'
+                            : 'Switched to Dark mode',
+                          'polite',
+                        );
+                      }}
+                    />
+                  ) : null}
                   <Button
                     label={currentUser ? currentUser.role.toUpperCase() : 'Sign In'}
                     variant={currentUser ? 'ghost' : 'primary'}
