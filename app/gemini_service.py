@@ -812,13 +812,20 @@ def _resolve_max_output_tokens(
     return 512
 
 
+_DEEP_REASONING_CUES_RE = re.compile(
+    r"\b(?:forecast|predict|projection|anomal|outlier|reconcil|correlat|differential|"
+    r"diagnos|withdrawal|dropout|disengagement|risk|audit|cross[\s-]*sheet|continuum|funnel)\b",
+    re.IGNORECASE,
+)
+
+
 def _resolve_effective_thinking_level(
     ctx: ChatStreamRequestContext,
     effective_model: str,
     *,
     fast_api: bool = False,
 ) -> str:
-    """Selects adaptive thinking budget: honors explicit medium/high, caps simple turns to low/MINIMAL."""
+    """Selects adaptive thinking budget: honors explicit medium/high, keeps LOW snappy unless deep reasoning is needed."""
     if ctx.verify_mode:
         return "HIGH" if fast_api else "high"
 
@@ -834,11 +841,28 @@ def _resolve_effective_thinking_level(
         return "MINIMAL" if fast_api else "low"
 
     if requested_thinking in ALLOWED_THINKING_LEVELS:
-        if fast_api and effective_model == FLASH_REASONING_MODEL and requested_thinking == "low":
+        if (
+            fast_api
+            and effective_model == FLASH_REASONING_MODEL
+            and requested_thinking == "low"
+            and (
+                ctx.implicit_feedback_flagged
+                or bool(_DEEP_REASONING_CUES_RE.search(ctx.prompt or ""))
+            )
+        ):
             return "MEDIUM"
         return requested_thinking.upper() if fast_api else requested_thinking
     if fast_api:
-        return "MEDIUM" if effective_model == FLASH_REASONING_MODEL else "MINIMAL"
+        if effective_model == FLASH_REASONING_MODEL:
+            return (
+                "MEDIUM"
+                if (
+                    ctx.implicit_feedback_flagged
+                    or bool(_DEEP_REASONING_CUES_RE.search(ctx.prompt or ""))
+                )
+                else "LOW"
+            )
+        return "MINIMAL"
     if effective_model == "gemini-4-hydrogen":
         return "low"
     return settings.gemini_thinking_level or "medium"
@@ -991,6 +1015,13 @@ def _extract_function_calls_from_chunk(chunk: Any) -> list[Any]:
     return out
 
 
+_TOOL_REQUIRED_MATH_RE = re.compile(
+    r"\b(?:average|avg|median|sum|percentage\s+change|growth|q[1-4]\s+(?:vs|versus|compared)|"
+    r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+(?:vs|versus|compared))\b",
+    re.IGNORECASE,
+)
+
+
 def _stream_fast_generate_content(
     client: genai.Client,
     ctx: ChatStreamRequestContext,
@@ -1003,9 +1034,20 @@ def _stream_fast_generate_content(
         ctx, model_name, fast_api=True
     )
     has_sheet_ctx = "[DETERMINISTIC PYTHON FULL-SHEET ANALYTICS" in system_instruction
+    already_precomputed_subset = (
+        "[Query-Matched Subset Analytics" in system_instruction
+        or "[Same-Column Comparison & OR Union" in system_instruction
+    )
+    needs_custom_tool = bool(
+        _TOOL_REQUIRED_MATH_RE.search(ctx.prompt or "")
+        or (
+            not already_precomputed_subset
+            and _TOOL_QUERY_CUES_RE.search(ctx.prompt or "")
+        )
+    )
     enable_python_tool = bool(
         has_sheet_ctx
-        and _TOOL_QUERY_CUES_RE.search(ctx.prompt or "")
+        and needs_custom_tool
         and hasattr(types, "Tool")
         and hasattr(types, "FunctionDeclaration")
     )
@@ -1738,6 +1780,7 @@ def generate_chat_sse_stream(
         StreamingOutputFirewall(
             name_regex=output_redaction_re,
             scrub_internal_tags=True,
+            tail_hold_chars=32 if output_redaction_re is not None else 16,
         )
         if is_non_admin
         else None
@@ -1762,9 +1805,21 @@ def generate_chat_sse_stream(
     model_used_holder: list[str] = [_resolve_effective_model(resolved, active_workbook_keys=prompt_result.active_workbook_keys)]
     tool_call_counter: list[int] = [0]
     followup_stripper = StreamingFollowupStripper()
+    skip_llm_followups = bool(
+        sheet_service.is_dashboard_request(resolved.prompt)
+        or (
+            bool(prompt_result.active_workbook_keys)
+            and not matched_corpus_ids
+            and is_simple_fast_thinking_query(
+                resolved.prompt,
+                verify_mode=resolved.verify_mode,
+                implicit_flagged=resolved.implicit_feedback_flagged,
+            )
+        )
+    )
     live_system_instruction = (
         system_instruction
-        if sheet_service.is_dashboard_request(resolved.prompt)
+        if skip_llm_followups
         else system_instruction + FOLLOWUP_DIRECTIVE
     )
 

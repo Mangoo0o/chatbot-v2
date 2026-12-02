@@ -796,6 +796,8 @@ def rank_corpus_sections_semantically(
     corpus: Sequence[TSection],
     lexical_scores: Sequence[int],
     min_combined_score: float = 8.0,
+    *,
+    allow_dense_embedding: bool = True,
 ) -> list[tuple[float, int, TSection]]:
     """Ranks DOH-TRCLU reference sections via Okapi BM25F + Concept Cosine + Dense Embedding RRF."""
     if not corpus:
@@ -849,10 +851,13 @@ def rank_corpus_sections_semantically(
     top_local = sorted_local[0] if sorted_local else 0.0
     second_local = sorted_local[1] if len(sorted_local) > 1 else 0.0
     top_lex = max(lexical_scores, default=0)
-    needs_dense = (
-        top_lex <= 8
-        or top_local < 32.0
-        or (top_local < 50.0 and (top_local - second_local) < 6.0)
+    needs_dense = bool(
+        allow_dense_embedding
+        and (
+            top_lex <= 5
+            or top_local < 24.0
+            or (top_local < 40.0 and (top_local - second_local) < 4.0)
+        )
     )
     q_dense = get_query_dense_embedding(query) if needs_dense else ()
     corpus_dense = _ensure_corpus_dense_index(corpus) if q_dense else ()

@@ -350,7 +350,7 @@ class StreamingOutputFirewall:
 
     name_regex: re.Pattern[str] | None = None
     scrub_internal_tags: bool = True
-    tail_hold_chars: int = 64
+    tail_hold_chars: int = 32
     replacement_token: str = FIREWALL_REDACTED_TOKEN
     _buffer: str = ""
     redaction_count: int = 0

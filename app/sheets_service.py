@@ -3330,6 +3330,7 @@ class SheetService:
                 effective_kb_query,
                 max_sections=1 if requested_targets else 2,
                 max_chars_per_section=2500 if requested_targets else 3500,
+                allow_dense_embedding=False,
             )
             lines.append("")
             lines.append(

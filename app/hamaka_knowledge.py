@@ -878,6 +878,8 @@ def retrieve_reference_context_with_ids(
     query: str,
     max_sections: int = 3,
     max_chars_per_section: int = 5500,
+    *,
+    allow_dense_embedding: bool = True,
 ) -> tuple[str, tuple[str, ...]]:
     """Retrieves highest-scoring reference excerpts with decisive-hit pruning and paragraph windowing."""
     tokens = [
@@ -894,6 +896,7 @@ def retrieve_reference_context_with_ids(
         corpus=corpus,
         lexical_scores=lexical_scores,
         min_combined_score=8.0,
+        allow_dense_embedding=allow_dense_embedding,
     )
     if not scored:
         return "", ()

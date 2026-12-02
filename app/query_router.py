@@ -187,8 +187,14 @@ _COMPLEX_THINKING_RE = re.compile(
 )
 _SIMPLE_FACT_OR_COUNT_RE = re.compile(
     r"^\s*(?:hi|hello|hey|good\s+(?:morning|afternoon|evening)|thanks|thank\s+you|salamat|"
-    r"how\s+much|how\s+many|what\s+is\s+the\s+(?:fee|price|cost|total|count|meaning|target)|"
-    r"what\s+does\s+.{2,40}\s+mean|who\s+(?:is|has|created|made|built)|find\b|lookup\b|count\b)\b",
+    r"how\s+much|how\s+many|what\s+(?:is|are)\s+(?:the\s+)?(?:fee|fees|price|cost|total|count|meaning|target|requirements?|steps?|schedule|eligibility|patients?|clients?)|"
+    r"what\s+does\s+.{2,40}\s+mean|who\s+(?:is|are|has|created|made|built|can|availed)|"
+    r"provide\s+(?:me\s+)?(?:a\s+)?(?:list|count|table|breakdown)|"
+    r"give\s+(?:me\s+)?(?:a\s+)?(?:list|count|table|breakdown|the\s+price)|"
+    r"show\s+(?:me\s+)?(?:the\s+|all\s+)?(?:list|patients?|clients?|records?|rows?|count|total|medicines?|stocks?)|"
+    r"list\s+(?:all\s+|the\s+)?(?:patients?|clients?|records?|rows?|medicines?|services?)|"
+    r"check\b|find\b|lookup\b|look\s+up\b|count\b|patients?\s+(?:from|in|not|without|under|over|aged|staying)|"
+    r"clients?\s+(?:from|in|not|without|under|over|aged))\b",
     re.IGNORECASE,
 )
 

@@ -2273,6 +2273,7 @@ def _build_query_value_filter_lines(
 
     matched_filters: list[tuple[str, str, list[dict[str, str]]]] = []
     seen_col_filters: set[tuple[str, str]] = set()
+    exact_matched_tokens: set[str] = set()
 
     # 1. Numeric predicates (Age, clinical age shortcuts, Dorm Stay, Stock/Quantity)
     numeric_preds = _build_numeric_predicate_filter_lines(rows, schema, cleaned_q)
@@ -2340,6 +2341,9 @@ def _build_query_value_filter_lines(
                 )
             if matched and 0 < len(bucket) < len(rows):
                 seen_col_filters.add((col, low_v))
+                exact_matched_tokens.update(
+                    t for t in _NON_ALNUM_RE.split(low_v) if len(t) >= 4
+                )
                 if _is_value_negated_in_query(cleaned_q, low_v):
                     b_ids = {id(r) for r in bucket}
                     inv_rows = [r for r in rows if id(r) not in b_ids]
@@ -2361,6 +2365,7 @@ def _build_query_value_filter_lines(
             ]
             if 0 < len(sub_rows) < len(rows):
                 seen_col_filters.add((col, q_tok))
+                exact_matched_tokens.add(q_tok)
                 if _is_value_negated_in_query(cleaned_q, q_tok):
                     s_ids = {id(r) for r in sub_rows}
                     inv_rows = [r for r in rows if id(r) not in s_ids]
@@ -2372,8 +2377,8 @@ def _build_query_value_filter_lines(
                     matched_filters.append((col, f"contains '{q_tok}'", sub_rows))
                 continue
 
-            # Typo-tolerant & phonetic matching against live encoded values on permitted columns
-            if len(q_tok) < 5 or len(val_buckets) > 400:
+            # Typo-tolerant & phonetic matching against live encoded values on permitted columns (skip tokens already matched cleanly)
+            if q_tok in exact_matched_tokens or len(q_tok) < 5 or len(val_buckets) > 400:
                 continue
             max_d = 1 if len(q_tok) <= 6 else 2
             q_skel = phonetic_name_skeleton(q_tok) if col in schema.name_cols else ""
