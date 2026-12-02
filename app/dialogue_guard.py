@@ -111,6 +111,25 @@ _FALLBACK_1_MARKER = "I didn't quite match that to a DOH-TRCLU topic or connecte
 _FALLBACK_OOS_MARKER = "outside DOH-TRCLU's clinical & census scope"
 _FALLBACK_2_MARKER = "I'm still having trouble matching your request"
 
+_FRAGMENT_GREETING_OR_ACK_RE = re.compile(
+    r"^(?:hi|hello|hey|yo|good\s+(?:morning|afternoon|evening|day)|"
+    r"kumusta|kamusta|magandang\s+(?:umaga|hapon|gabi|araw)|"
+    r"thanks|thank\s+you|salamat|maraming\s+salamat|ty|ok|okay|yes|no|oo|hindi|sure|got\s+it|noted)[!.,?\s]*$",
+    re.IGNORECASE,
+)
+_FRAGMENT_VERB_OR_QWORD_RE = re.compile(
+    r"\b(?:how|what|why|who|when|where|which|can|could|would|should|do|does|did|is|are|was|were|"
+    r"show|list|count|find|search|lookup|make|create|build|plot|chart|graph|compare|explain|define|"
+    r"summarize|summary|check|give|tell|help|export|dump|ignore|pretend|"
+    r"ilan|ilang|sino|ano|anong|bakit|paano|saan|magkano|ipakita|ibigay|ilista|bilangin|hanapin|gumawa)\b",
+    re.IGNORECASE,
+)
+_FRAGMENT_NAME_COL_HINTS = (
+    "name", "client", "patient", "pwud", "enrollee", "resident", "beneficiary",
+    "contact", "phone", "mobile", "address", "birthday", "birth", "remarks", "notes",
+)
+_BARE_SINGLE_MENTION_RE = re.compile(r"^@[a-zA-Z0-9_-]+[?!.\s]*$")
+
 
 @dataclass(frozen=True, slots=True)
 class DialogueGuardResult:
@@ -615,6 +634,323 @@ def _build_slot_clarify_response(
     )
 
 
+def _build_single_sheet_mini_card(
+    wb: dict[str, Any],
+    prep: Any,
+    *,
+    is_tl: bool,
+) -> DialogueGuardResult:
+    """Builds a 0-token, RA 10173 k-safe mini live card + 3 chips for a 1-3 word sheet anchor."""
+    from app.sheet_analytics import (
+        _collect_scope_clients,
+        _normalize_sex,
+        find_latest_encoded_date,
+        has_person_identity_for_rows,
+    )
+
+    title = sanitize_cell_label(str(wb.get("workbookTitle", "Sheet")), 48) or "Sheet"
+    raw_mk = sanitize_cell_label(str(wb.get("mentionKey", "")), 44)
+    mk = _SAFE_MENTION_KEY_RE.sub("_", raw_mk).strip("_") or "Sheet"
+    enf_k = bool(wb.get("_namesRedacted"))
+    is_names_only = bool(wb.get("_namesOnly"))
+    active_rows = prep.active_rows
+    schema = prep.schema
+
+    row_lbl = format_k_safe_count(len(active_rows), enforce_k=enf_k)
+    uniq_lbl = (
+        format_k_safe_count(
+            len(_collect_scope_clients(active_rows, schema.primary_name, schema.headers)),
+            enforce_k=enf_k,
+        )
+        if has_person_identity_for_rows(active_rows, schema)
+        else "—"
+    )
+    latest_dt = (
+        find_latest_encoded_date(active_rows, schema.date_cols)
+        if schema.date_cols
+        else None
+    )
+    dt_lbl = latest_dt.isoformat() if latest_dt is not None else "—"
+
+    sex_line = ""
+    if not is_names_only and schema.sex_col and active_rows:
+        m_cnt = sum(1 for r in active_rows if _normalize_sex(str(r.get(schema.sex_col, ""))) == "Male")
+        f_cnt = sum(1 for r in active_rows if _normalize_sex(str(r.get(schema.sex_col, ""))) == "Female")
+        if m_cnt or f_cnt:
+            m_lbl = format_k_safe_count(m_cnt, enforce_k=enf_k)
+            f_lbl = format_k_safe_count(f_cnt, enforce_k=enf_k)
+            sex_line = (
+                f"\n- **Kasarian (Sex):** Male: {m_lbl} · Female: {f_lbl}"
+                if is_tl
+                else f"\n- **Sex Split:** Male: {m_lbl} · Female: {f_lbl}"
+            )
+
+    noun = _entity_plural_for_wb(wb)
+    if is_tl:
+        text = (
+            f"Narito ang mabilisang snapshot para sa **{title}** (`@{mk}`):\n"
+            f"- **Active Records:** {row_lbl} | **Unique na Indibidwal:** {uniq_lbl}\n"
+            f"- **Pinakabagong Petsa:** {dt_lbl}{sex_line}\n\n"
+            "*Ano ang gusto mong gawin sa sheet na ito? Pumili sa ibaba o magtanong ng filter/breakdown.*"
+        )
+    else:
+        text = (
+            f"Here is a quick live snapshot for **{title}** (`@{mk}`):\n"
+            f"- **Active Records:** {row_lbl} | **Unique Individuals:** {uniq_lbl}\n"
+            f"- **Latest Encoded Date:** {dt_lbl}{sex_line}\n\n"
+            "*What would you like to explore in this sheet? Pick a quick option below or ask any filter/question.*"
+        )
+
+    if is_names_only:
+        chips = (
+            f"How many active {noun} in @{mk}?",
+            f"List active entries in @{mk}",
+            "Show DOH-TRCLU 2026 official pricelist",
+        )
+    else:
+        chips = (
+            f"Make a dashboard for @{mk}",
+            f"Break down @{mk} {noun} by sex and province",
+            f"Compare monthly trends in @{mk}",
+        )
+    return DialogueGuardResult(
+        text=text,
+        source="dialogue_topic_anchor",
+        follow_ups=chips,
+        intent="topic_anchor",
+        is_escalation=False,
+    )
+
+
+def _try_topic_anchor_response(
+    *,
+    svc: SheetService,
+    prompt: str,
+    role: str,
+    is_tl: bool,
+    access_policy: Any | None = None,
+) -> DialogueGuardResult | None:
+    """Resolves 1-3 word bare noun/topic fragments (#1) and 50/50 dual-track TRC terms (#5) with 0 LLM tokens."""
+    from app.query_router import match_dual_track_topic, strip_conversational_wrappers
+    from app.security_guard import is_filtered_count_suppressed
+    from app.sheet_analytics import (
+        _collect_scope_clients,
+        _filter_rows_by_time,
+        _normalize_sex,
+        extract_query_time_filter,
+        find_latest_encoded_date,
+        has_person_identity_for_rows,
+        match_institutional_database,
+    )
+
+    cleaned = strip_conversational_wrappers(prompt or "").strip().strip("?!.")
+    if not cleaned or _FRAGMENT_GREETING_OR_ACK_RE.match(cleaned):
+        return None
+    words = cleaned.split()
+    if len(words) > 3 or _FRAGMENT_VERB_OR_QWORD_RE.search(cleaned):
+        return None
+
+    safe_wbs, prepared_wbs, _ = svc._get_role_bundle(
+        role=role, access_policy=access_policy
+    )
+
+    # RBAC fail-closed: if user typed an unpermitted @mention or unpermitted TRC DB name, let access_denied_sheet handle it
+    if svc.find_unpermitted_requested_targets(f"count {cleaned}", None, safe_wbs):
+        return None
+
+    # Case A: Bare single @Mention or single permitted workbook title/alias (e.g., "form 4", "pharmacy", "@Form_4_Residential")
+    if _BARE_SINGLE_MENTION_RE.match(cleaned):
+        resolved_mk = svc.resolve_fuzzy_permitted_mention(cleaned, safe_wbs)
+        if resolved_mk:
+            for wb, prep in zip(safe_wbs, prepared_wbs):
+                if str(wb.get("mentionKey", "")).lower() == resolved_mk.lower():
+                    return _build_single_sheet_mini_card(wb, prep, is_tl=is_tl)
+        return None
+
+    if safe_wbs:
+        title_hits = svc._match_workbooks_by_title(cleaned, safe_wbs)
+        if len(title_hits) == 1:
+            target_id = id(title_hits[0])
+            for wb, prep in zip(safe_wbs, prepared_wbs):
+                if id(wb) == target_id:
+                    return _build_single_sheet_mini_card(wb, prep, is_tl=is_tl)
+
+    # Case B (#5 Dual-Track): 50/50 ambiguous TRC term spanning both live sheet metrics and official policy
+    dual_spec = match_dual_track_topic(cleaned)
+    if dual_spec is not None:
+        policy_note = dual_spec.policy_summary_tl if is_tl else dual_spec.policy_summary_en
+        policy_chip = dual_spec.policy_chip_tl if is_tl else dual_spec.policy_chip_en
+
+        matching_pairs: list[tuple[dict[str, Any], Any]] = []
+        if dual_spec.preferred_db_nums and safe_wbs:
+            for wb, prep in zip(safe_wbs, prepared_wbs):
+                db_spec = match_institutional_database(
+                    workbook_title=str(wb.get("workbookTitle", "")),
+                    mention_key=str(wb.get("mentionKey", "")),
+                    headers=wb.get("headers") or (),
+                    tab_names=wb.get("tabNames") or (),
+                )
+                if db_spec is not None and db_spec.db_number in dual_spec.preferred_db_nums:
+                    matching_pairs.append((wb, prep))
+
+        if matching_pairs:
+            wb0, prep0 = matching_pairs[0]
+            raw_mk0 = sanitize_cell_label(str(wb0.get("mentionKey", "")), 44)
+            mk0 = _SAFE_MENTION_KEY_RE.sub("_", raw_mk0).strip("_") or "Sheet"
+            title0 = sanitize_cell_label(str(wb0.get("workbookTitle", "Sheet")), 44) or "Sheet"
+            enf_k0 = bool(wb0.get("_namesRedacted"))
+            cnt0 = format_k_safe_count(len(prep0.active_rows), enforce_k=enf_k0)
+            uniq0 = (
+                format_k_safe_count(
+                    len(_collect_scope_clients(prep0.active_rows, prep0.schema.primary_name, prep0.schema.headers)),
+                    enforce_k=enf_k0,
+                )
+                if has_person_identity_for_rows(prep0.active_rows, prep0.schema)
+                else "—"
+            )
+            dt0 = (
+                find_latest_encoded_date(prep0.active_rows, prep0.schema.date_cols)
+                if prep0.schema.date_cols
+                else None
+            )
+            dt_lbl0 = dt0.isoformat() if dt0 is not None else "—"
+            if is_tl:
+                text = (
+                    f"**Live Snapshot (`@{mk0}` — {title0}):** {cnt0} active records ({uniq0} unique; pinakabagong petsa: {dt_lbl0}).\n\n"
+                    f"**Opisyal na DOH-TRCLU Gabay ({dual_spec.key.upper()}):** {policy_note}\n\n"
+                    "*Pumili kung live sheet breakdown o opisyal na patakaran/detalye ang gusto mong tingnan:*"
+                )
+            else:
+                text = (
+                    f"**Live Sheet Snapshot (`@{mk0}` — {title0}):** {cnt0} active records ({uniq0} unique; latest date: {dt_lbl0}).\n\n"
+                    f"**Official DOH-TRCLU Context ({dual_spec.key.upper()}):** {policy_note}\n\n"
+                    "*Pick whether you want the live sheet breakdown or the official policy details below:*"
+                )
+            chips_list = [
+                f"Summarize {dual_spec.key} breakdown in @{mk0}",
+                policy_chip,
+                f"Make a dashboard for @{mk0}" if not wb0.get("_namesOnly") else f"How many active {_entity_plural_for_wb(wb0)} in @{mk0}?",
+            ]
+            return DialogueGuardResult(
+                text=text,
+                source="dialogue_dual_track_anchor",
+                follow_ups=tuple(dict.fromkeys(chips_list))[:3],
+                intent="topic_anchor",
+                is_escalation=False,
+            )
+
+        # Knowledge-only or no matching permitted sheet -> concise policy highlight + clickable deep-dive chips
+        if is_tl:
+            text = (
+                f"**DOH-TRCLU Gabay ({dual_spec.key.upper()}):** {policy_note}\n\n"
+                "*Pumili ng mabilisang detalye sa ibaba:*"
+            )
+        else:
+            text = (
+                f"**DOH-TRCLU Quick Guide ({dual_spec.key.upper()}):** {policy_note}\n\n"
+                "*Pick a quick follow-up below for full details:*"
+            )
+        chips_ko = tuple(
+            dict.fromkeys(
+                [
+                    policy_chip,
+                    "Show DOH-TRCLU 2026 official pricelist",
+                    "Explain TRC Patients vs Clients terminology",
+                ]
+            )
+        )[:3]
+        return DialogueGuardResult(
+            text=text,
+            source="dialogue_dual_track_anchor",
+            follow_ups=chips_ko,
+            intent="topic_anchor",
+            is_escalation=False,
+        )
+
+    # Case C: Permitted non-name data value or time period fragment (e.g., "la union", "march 2026", "2025", "females")
+    if not safe_wbs:
+        return None
+    low_clean = cleaned.lower()
+    tf = extract_query_time_filter(cleaned)
+    target_sex = (
+        "Male"
+        if low_clean in {"male", "males", "men", "lalaki"}
+        else ("Female" if low_clean in {"female", "females", "women", "babae"} else "")
+    )
+    hit_rows_summary: list[tuple[str, str, str, bool]] = []
+    for wb, prep in zip(safe_wbs[:8], prepared_wbs[:8]):
+        if wb.get("_namesOnly"):
+            continue
+        enf_k = bool(wb.get("_namesRedacted"))
+        schema = prep.schema
+        matched_cnt = 0
+        if tf.is_active and schema.date_cols:
+            sub_rows, _ = _filter_rows_by_time(prep.active_rows, schema.date_cols, tf)
+            matched_cnt = len(sub_rows)
+        elif target_sex and schema.sex_col:
+            matched_cnt = sum(
+                1 for r in prep.active_rows if _normalize_sex(str(r.get(schema.sex_col, ""))) == target_sex
+            )
+        else:
+            # Strict non-name, non-PII categorical exact value check (zero name-oracle risk)
+            for col in schema.headers:
+                if col == "_Tab" or col in schema.name_cols or col in schema.date_cols:
+                    continue
+                col_low = col.lower()
+                if any(h in col_low for h in _FRAGMENT_NAME_COL_HINTS):
+                    continue
+                col_hits = sum(
+                    1 for r in prep.active_rows if str(r.get(col, "")).strip().lower() == low_clean
+                )
+                if col_hits > matched_cnt:
+                    matched_cnt = col_hits
+        if matched_cnt > 0:
+            raw_mk = sanitize_cell_label(str(wb.get("mentionKey", "")), 44)
+            mk = _SAFE_MENTION_KEY_RE.sub("_", raw_mk).strip("_") or "Sheet"
+            title = sanitize_cell_label(str(wb.get("workbookTitle", "Sheet")), 44) or "Sheet"
+            cnt_lbl = (
+                "< 5 (suppressed)"
+                if is_filtered_count_suppressed(matched_cnt, enforce_k=enf_k)
+                else f"{matched_cnt:,}"
+            )
+            hit_rows_summary.append((mk, title, cnt_lbl, enf_k))
+
+    if not hit_rows_summary:
+        return None
+
+    label_disp = tf.format_label() if tf.is_active else (target_sex or sanitize_cell_label(cleaned, 36))
+    tbl = [
+        "| Permitted Sheet | Matching Rows |" if not is_tl else "| Permitted Sheet | Tumugmang Records |",
+        "|---|---:|",
+        *(f"| **{title}** (`@{mk}`) | {cnt_lbl} |" for mk, title, cnt_lbl, _ in hit_rows_summary),
+    ]
+    top_mk = hit_rows_summary[0][0]
+    if is_tl:
+        text = (
+            f"Narito ang mabilisang bilang para sa **{label_disp}** sa iyong permitted sheet(s):\n\n"
+            + "\n".join(tbl)
+            + "\n\n*Pumili ng drill-down sa ibaba o sabihin kung anong breakdown ang kailangan mo.*"
+        )
+    else:
+        text = (
+            f"Here is a quick match summary for **{label_disp}** across your permitted sheet(s):\n\n"
+            + "\n".join(tbl)
+            + "\n\n*Pick a drill-down below or tell me which breakdown or chart you'd like.*"
+        )
+    chips_val = (
+        f"Break down @{top_mk} for {label_disp} by sex",
+        f"Make a bar chart of @{top_mk} for {label_disp}",
+        f"Summarize @{top_mk} for {label_disp}",
+    )
+    return DialogueGuardResult(
+        text=text,
+        source="dialogue_topic_anchor",
+        follow_ups=chips_val,
+        intent="topic_anchor",
+        is_escalation=False,
+    )
+
+
 def try_dialogue_guard(
     *,
     svc: SheetService,
@@ -625,7 +961,7 @@ def try_dialogue_guard(
     prior_workbook_scopes: Sequence[str] = (),
     access_policy: Any | None = None,
 ) -> DialogueGuardResult | None:
-    """Applies proactive pulse/help, 2-step bilingual fallback, and bare-command slot clarification."""
+    """Applies proactive pulse/help, 1-3 word topic anchors, semantic pulse fallback, 2-step fallback, and bare-command clarification."""
     cleaned = (prompt or "").strip()
     if not cleaned or cleaned.startswith("/"):
         return None
@@ -669,16 +1005,50 @@ def try_dialogue_guard(
                     access_policy=access_policy,
                 )
 
-    # Slot-filling clarification ONLY on bare Turn-1 commands with no history or sheet scope
-    if recent_history or prior_workbook_scopes or has_explicit_scope:
-        return None
-    action_kind = detect_bare_slot_command(cleaned)
-    if action_kind is not None:
-        return _build_slot_clarify_response(
-            svc=svc,
-            role=role,
-            action_kind=action_kind,
-            is_tl=is_tl,
-            access_policy=access_policy,
+    # Bare Turn-1 action commands ('chart', 'count', 'lookup', 'compare') stay in slot clarification
+    if not recent_history and not prior_workbook_scopes and not has_explicit_scope:
+        action_kind = detect_bare_slot_command(cleaned)
+        if action_kind is not None:
+            return _build_slot_clarify_response(
+                svc=svc,
+                role=role,
+                action_kind=action_kind,
+                is_tl=is_tl,
+                access_policy=access_policy,
+            )
+
+    # #1 & #5: 1-3 word bare topic anchor (sheet, dual-track TRC topic, or safe categorical/date value) on Turn 1
+    if not recent_history and not prior_workbook_scopes and not context_tabs:
+        if not has_explicit_scope or _BARE_SINGLE_MENTION_RE.match(cleaned):
+            anchor_res = _try_topic_anchor_response(
+                svc=svc,
+                prompt=cleaned,
+                role=role,
+                is_tl=is_tl,
+                access_policy=access_policy,
+            )
+            if anchor_res is not None:
+                return anchor_res
+
+    # #6: Lightweight semantic pulse fallback for unseen natural status phrasings on Turn 1
+    if (
+        not recent_history
+        and not prior_workbook_scopes
+        and not has_explicit_scope
+        and len(cleaned.split()) >= 3
+        and not re.search(
+            r"\b(?:how\s+many|count|list|find|lookup|chart|graph|plot|dashboard|compare|"
+            r"explain|define|pricelist|fee|fees|magkano|requirements?|how\s+to|forecast|"
+            r"dropout|anomal|duplicate|20\d{2}|male|female|form\s*[1-6]|admit|enroll|restock|beds?)\b",
+            cleaned,
+            re.IGNORECASE,
         )
+    ):
+        from app.query_router import score_vague_query_intent
+
+        sem_bucket, sem_score = score_vague_query_intent(cleaned)
+        if sem_bucket == "pulse_status" and sem_score >= 0.44:
+            return _build_proactive_pulse_response(
+                svc=svc, role=role, is_tl=is_tl, access_policy=access_policy
+            )
     return None

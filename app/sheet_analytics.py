@@ -49,6 +49,9 @@ from app.ml_types import SheetAnalyticsAdapters, sanitize_cell_label
 from app.query_router import (
     SheetQueryIntent,
     TRC_SHORT_DOMAIN_CODES,
+    detect_vague_pace_intent,
+    detect_vague_ranking_intent,
+    detect_vague_recency_intent,
     normalize_column_stem,
 )
 from app.security_guard import (
@@ -4353,6 +4356,143 @@ def _build_zero_row_date_recovery_lines(
     ]
 
 
+def _build_vague_modifier_default_lines(
+    item: PreparedWorkbook,
+    *,
+    query: str,
+    query_time_filter: TimeFilter,
+    enforce_k: bool = False,
+) -> list[str]:
+    """Applies smart sensible defaults (#2) for vague 'recent/latest', 'top/most', and 'busy/slow/spike' queries."""
+    if item.workbook.get("_namesOnly") or not item.active_rows:
+        return []
+    rows = item.active_rows
+    schema = item.schema
+    wb_title = sanitize_prompt_label(str(item.workbook.get("workbookTitle", "Workbook")), 48) or "Workbook"
+    out: list[str] = []
+
+    # 1. Vague recency default ("recent", "latest", "new admissions", "bago") when no explicit TimeFilter was given
+    if (
+        not query_time_filter.is_active
+        and schema.date_cols
+        and detect_vague_recency_intent(query)
+    ):
+        today = get_manila_today()
+        last_7_tf = TimeFilter(date_start=today - timedelta(days=6), date_end=today)
+        recent_rows, _ = _filter_rows_by_time(rows, schema.date_cols, last_7_tf)
+        assumed_label = ""
+        assumed_rows: list[dict[str, str]] = []
+        if recent_rows and not is_filtered_count_suppressed(len(recent_rows), enforce_k=enforce_k):
+            assumed_label = f"Last 7 Days ({last_7_tf.date_start.isoformat()} to {today.isoformat()})"
+            assumed_rows = recent_rows
+        else:
+            ym_buckets: dict[str, list[dict[str, str]]] = defaultdict(list)
+            for row in rows:
+                parsed_dates = [
+                    d
+                    for col in schema.date_cols[:4]
+                    if (d := parse_full_date(str(row.get(col, "")))) is not None
+                    and 2000 <= d.year <= 2100
+                ]
+                if parsed_dates:
+                    chosen = max(parsed_dates)
+                    ym_buckets[f"{chosen.year:04d}-{chosen.month:02d}"].append(row)
+            if ym_buckets:
+                latest_ym = max(ym_buckets)
+                assumed_label = f"Most Recent Populated Month ({latest_ym})"
+                assumed_rows = ym_buckets[latest_ym]
+        if assumed_label and assumed_rows:
+            cnt_lbl = format_k_safe_count(len(assumed_rows), enforce_k=enforce_k)
+            uniq_note = ""
+            if has_person_identity_for_rows(assumed_rows, schema):
+                uniq_n = len(
+                    _collect_scope_clients(assumed_rows, schema.primary_name, schema.headers)
+                )
+                uniq_note = f"; {format_k_safe_count(uniq_n, enforce_k=enforce_k)} unique individuals"
+            out.extend(
+                [
+                    "\n  [Smart Default Applied — Assumed Recent Period]:",
+                    f"    - User asked for recent/latest/new records in `{wb_title}` without specifying exact dates.",
+                    f"    - Assumed period: **{assumed_label}** → {cnt_lbl} active rows{uniq_note}.",
+                    "    - State the assumed period transparently and mention they can say 'last 30 days', a specific month, or 'all time' to adjust.",
+                ]
+            )
+
+    # 2. Vague ranking default ("top", "most common", "highest", "pinakamarami")
+    if detect_vague_ranking_intent(query):
+        rank_lines: list[str] = []
+        preferred_cat_cols = [
+            col
+            for col in schema.headers
+            if col != "_Tab"
+            and col not in schema.name_cols
+            and col not in schema.date_cols
+            and col != schema.sex_col
+            and not _is_formula_helper_column(col)
+            and not any(h in col.lower() for h in _NAME_COL_HINTS)
+            and any(h in col.lower() for h in _CAT_COL_HINTS)
+        ]
+        for col in preferred_cat_cols[:3]:
+            counts: Counter[str] = Counter()
+            for r in rows:
+                v = sanitize_prompt_label(r.get(col, ""), 48)
+                if is_non_empty_entry(v):
+                    counts[v] += 1
+            if not (2 <= len(counts) <= 100):
+                continue
+            top_items = [
+                f"{val} ({format_k_safe_count(cnt, enforce_k=enforce_k)})"
+                for val, cnt in counts.most_common(5)
+                if not (enforce_k and is_small_cell_suppressed(cnt, enforce_k=True))
+            ]
+            if top_items:
+                rank_lines.append(
+                    f"    - Top {compact_header_label(col, 28)}: " + ", ".join(top_items)
+                )
+        if rank_lines:
+            out.append("\n  [Smart Default Ranking (Top Categories)]:")
+            out.extend(rank_lines)
+
+    # 3. Vague volume/pace benchmark ("busy", "slow", "spike", "drop", "volume")
+    if schema.date_cols and detect_vague_pace_intent(query):
+        ym_counts: Counter[str] = Counter()
+        for row in rows:
+            parsed_dates = [
+                d
+                for col in schema.date_cols[:4]
+                if (d := parse_full_date(str(row.get(col, "")))) is not None
+                and 2000 <= d.year <= 2100
+            ]
+            if parsed_dates:
+                chosen = max(parsed_dates)
+                ym_counts[f"{chosen.year:04d}-{chosen.month:02d}"] += 1
+        if len(ym_counts) >= 2:
+            sorted_yms = sorted(ym_counts)
+            latest_ym = sorted_yms[-1]
+            prev_ym = sorted_yms[-2]
+            latest_n = ym_counts[latest_ym]
+            prev_n = ym_counts[prev_ym]
+            avg_n = sum(ym_counts.values()) / len(ym_counts)
+            latest_lbl = format_k_safe_count(latest_n, enforce_k=enforce_k)
+            prev_lbl = format_k_safe_count(prev_n, enforce_k=enforce_k)
+            avg_lbl = f"{avg_n:.1f}" if (not enforce_k or avg_n >= K_ANONYMITY_THRESHOLD) else f"< {K_ANONYMITY_THRESHOLD}"
+            delta_note = ""
+            if (not enforce_k or (latest_n >= K_ANONYMITY_THRESHOLD and prev_n >= K_ANONYMITY_THRESHOLD)) and prev_n > 0:
+                pct = ((latest_n - prev_n) / prev_n) * 100.0
+                sign = "+" if pct >= 0 else ""
+                delta_note = f"; MoM change: {sign}{pct:.1f}%"
+            out.extend(
+                [
+                    "\n  [Smart Default Pace Benchmark (Busy vs. Quiet Context)]:",
+                    f"    - `{wb_title}` latest populated month `{latest_ym}`: {latest_lbl} rows vs prior month `{prev_ym}`: {prev_lbl} rows "
+                    f"(historical average: {avg_lbl} rows/month across {len(ym_counts)} months{delta_note}).",
+                    "    - Explain plainly whether recent volume is busier, quieter, or on pace with normal levels.",
+                ]
+            )
+
+    return out
+
+
 def _build_single_workbook_dynamic_lines(
     item: PreparedWorkbook,
     *,
@@ -4439,6 +4579,14 @@ def _build_single_workbook_dynamic_lines(
             db_spec=spec,
             chat_mode=chat_mode,
             intent=intent,
+            enforce_k=enforce_k,
+        )
+    )
+    wb_lines.extend(
+        _build_vague_modifier_default_lines(
+            item,
+            query=combined_value_query,
+            query_time_filter=query_time_filter,
             enforce_k=enforce_k,
         )
     )

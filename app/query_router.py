@@ -15,7 +15,11 @@ from app.dialogue_guard import (
     is_gibberish_or_empty_signal,
 )
 from app.ml_types import sanitize_cell_label
-from app.semantic_rag import phonetic_name_skeleton, tokenize_with_concepts
+from app.semantic_rag import (
+    char_trigram_similarity,
+    phonetic_name_skeleton,
+    tokenize_with_concepts,
+)
 from app.spell_normalizer import normalize_domain_spelling
 
 INTENT_CATALOG: tuple[str, ...] = (
@@ -359,6 +363,367 @@ def detect_goal_target_databases(query: str) -> tuple[int, ...]:
     return tuple(db_nums)
 
 
+_SITUATION_PLAYBOOK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "executive_briefing",
+        re.compile(
+            r"\b(?:meeting\s+(?:with|for|later|today|tomorrow)|monday'?s?\s+(?:briefing|meeting)|"
+            r"boss\s+is\s+asking|chief\s+is\s+asking|director\s+is\s+asking|"
+            r"prepare\s+for\s+(?:the\s+)?(?:meeting|briefing|presentation)|"
+            r"shift\s+handover|endorsement\s+(?:report|summary|update)|"
+            r"pa[\s-]*handover|para\s+sa\s+(?:meeting|boss|chief|director))\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "anomaly_why_drop",
+        re.compile(
+            r"\b(?:numbers?\s+(?:don't|do\s+not|doesn't)\s+look\s+right|"
+            r"something\s+(?:looks?|seems?)\s+(?:off|weird|wrong)|"
+            r"why\s+did\s+(?:it|the\s+numbers?|admissions?|census)\s+(?:drop|fall|spike|jump|decrease|increase)|"
+            r"is\s+it\s+(?:busy|slow|quiet|heavy)|busy\s+ba|parang\s+mali|"
+            r"bakit\s+(?:bumaba|tumaas|kakaunti|marami))\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "intake_walkin",
+        re.compile(
+            r"\b(?:walk[\s-]*in\s+(?:asking|wants?|for\s+rehab|patient|client)|"
+            r"wants?\s+(?:rehab|to\s+be\s+admitted|to\s+enroll)|"
+            r"family\s+(?:is\s+)?(?:asking|calling|inquiring)\s+(?:about|how\s+to)|"
+            r"someone\s+is\s+asking\s+(?:about\s+)?(?:fees?|admission|rehab|requirements?)|"
+            r"inquiring\s+about\s+(?:admission|rehab|fees?|dde|outpatient)|"
+            r"gusto\s+magpa[\s-]*(?:admit|rehab|enroll|check)|"
+            r"nagtatanong\s+tungkol\s+sa\s+(?:bayad|admission|rehab|requirements?))\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "lookup_troubleshoot",
+        re.compile(
+            r"\b(?:can'?t\s+find\s+(?:this|the|a)\s+(?:record|patient|client|person|name)|"
+            r"cannot\s+find\s+(?:this|the|a)\s+(?:record|patient|client|person|name)|"
+            r"not\s+showing\s+up\s+in|missing\s+from\s+the\s+list|"
+            r"hindi\s+ko\s+mahanap|wala\s+sa\s+listahan)\b",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+_VAGUE_RECENCY_RE = re.compile(
+    r"\b(?:recent|recently|latest|newest|just\s+admitted|just\s+enrolled|"
+    r"new\s+(?:admissions?|patients?|clients?|entries|records?|ones?)|"
+    r"pinakabago|sino\s+(?:ang\s+)?bago|mga\s+bagong)\b",
+    re.IGNORECASE,
+)
+_VAGUE_RANKING_RE = re.compile(
+    r"\b(?:top|most\s+common|most\s+frequent|highest|biggest|largest|leading|"
+    r"pinakamarami|pinakamataas|nangunguna)\b",
+    re.IGNORECASE,
+)
+_VAGUE_PACE_RE = re.compile(
+    r"\b(?:busy|busier|heavy|quiet|slow|slower|workload|volume|spike|surge|slump|"
+    r"dropped?|jumped?|marami\s+ba|konti\s+ba|kumusta\s+(?:ang\s+)?volume)\b",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class DualTrackTopicSpec:
+    """Metadata for 50/50 ambiguous TRC terms that span both live sheet metrics and official policy."""
+
+    key: str
+    aliases: tuple[str, ...]
+    preferred_db_nums: tuple[int, ...]
+    policy_summary_en: str
+    policy_summary_tl: str
+    policy_chip_en: str
+    policy_chip_tl: str
+
+
+AMBIGUOUS_DUAL_TRACK_TOPICS: tuple[DualTrackTopicSpec, ...] = (
+    DualTrackTopicSpec(
+        key="discharge",
+        aliases=("discharge", "discharges", "discharged", "discharge status", "outflow"),
+        preferred_db_nums=(6, 1),
+        policy_summary_en=(
+            "In DOH-TRCLU Residential Program, discharges follow 7 official classifications "
+            "(Graduate/Completed, Early Release, RARA, Escape, Non-Compliance, Medical/Referral, and Transfer)."
+        ),
+        policy_summary_tl=(
+            "Sa DOH-TRCLU Residential Program, may 7 opisyal na discharge classifications "
+            "(Graduate/Completed, Early Release, RARA, Escape, Non-Compliance, Medical/Referral, at Transfer)."
+        ),
+        policy_chip_en="Explain the 7 official discharge classifications in TRC",
+        policy_chip_tl="Ipaliwanag ang 7 official discharge classifications sa TRC",
+    ),
+    DualTrackTopicSpec(
+        key="occupancy",
+        aliases=("occupancy", "bed occupancy", "beds", "bed capacity", "dorm capacity"),
+        preferred_db_nums=(6,),
+        policy_summary_en=(
+            "DOH-TRCLU Bed Occupancy Rate measures active Residential patients against the facility's "
+            "authorized bed capacity (reported under COH-IC-011-0)."
+        ),
+        policy_summary_tl=(
+            "Sinusukat ng DOH-TRCLU Bed Occupancy Rate ang aktibong Residential patients kumpara sa "
+            "authorized bed capacity (ini-uulat sa COH-IC-011-0)."
+        ),
+        policy_chip_en="Explain the official TRC occupancy rate formula and authorized bed capacity",
+        policy_chip_tl="Ipaliwanag ang occupancy rate formula at authorized bed capacity",
+    ),
+    DualTrackTopicSpec(
+        key="yakap",
+        aliases=("yakap", "philhealth yakap", "empanelment", "enlistment"),
+        preferred_db_nums=(4, 11),
+        policy_summary_en=(
+            "PhilHealth YAKAP (formerly Konsulta) covers Primary Care Benefit enlistment, First Patient Encounter (FPE), "
+            "and capitation tranches tracked across Form 2 and the Yakap Checking database."
+        ),
+        policy_summary_tl=(
+            "Saklaw ng PhilHealth YAKAP (dating Konsulta) ang Primary Care Benefit enlistment, First Patient Encounter (FPE), "
+            "at capitation tranches na naka-track sa Form 2 at Yakap Checking."
+        ),
+        policy_chip_en="Explain PhilHealth YAKAP enlistment, FPE, and tranche rules",
+        policy_chip_tl="Ipaliwanag ang PhilHealth YAKAP enlistment, FPE, at tranches",
+    ),
+    DualTrackTopicSpec(
+        key="konsulta",
+        aliases=("konsulta", "pcsu", "fpe"),
+        preferred_db_nums=(4,),
+        policy_summary_en=(
+            "PCSU / KONSULTA (Form 2) handles outpatient primary-care consultations, YAKAP empanelment, "
+            "and First Patient Encounters (FPE) for TRC clients."
+        ),
+        policy_summary_tl=(
+            "Ang PCSU / KONSULTA (Form 2) ang humahawak ng primary-care consultations, YAKAP empanelment, "
+            "at First Patient Encounters (FPE) ng mga TRC clients."
+        ),
+        policy_chip_en="Explain Form 2 KONSULTA workflow and data scope",
+        policy_chip_tl="Ipaliwanag ang Form 2 KONSULTA workflow at data scope",
+    ),
+    DualTrackTopicSpec(
+        key="dde",
+        aliases=("dde", "drug dependency", "drug dependency exam", "drug dependency examination"),
+        preferred_db_nums=(1, 5),
+        policy_summary_en=(
+            "Drug Dependency Examination (DDE) is a physician-conducted clinical assessment for court-mandated "
+            "or voluntary clients, with official fees listed in the DOH-TRCLU 2026 Pricelist."
+        ),
+        policy_summary_tl=(
+            "Ang Drug Dependency Examination (DDE) ay pagsusuri ng doktor para sa court-mandated o voluntary clients, "
+            "na may opisyal na bayarin sa DOH-TRCLU 2026 Pricelist."
+        ),
+        policy_chip_en="Show DDE fee and requirements in DOH-TRCLU 2026 pricelist",
+        policy_chip_tl="Ipakita ang bayad at requirements ng DDE sa 2026 pricelist",
+    ),
+    DualTrackTopicSpec(
+        key="maifip",
+        aliases=("maifip", "indigent", "discount", "discounts", "discount tiers", "social class", "social classification"),
+        preferred_db_nums=(10, 1),
+        policy_summary_en=(
+            "Medical Social Service (MSS) assigns Social Classification tiers (e.g., C1/C2/C3/Indigent) "
+            "and processes MAIFIP assistance to reduce or waive eligible DOH-TRCLU service fees."
+        ),
+        policy_summary_tl=(
+            "Ang Medical Social Service (MSS) ang nagtatakda ng Social Classification tiers (tulad ng C1/C2/C3/Indigent) "
+            "at nagpoproseso ng MAIFIP assistance para sa bawas o libreng bayarin."
+        ),
+        policy_chip_en="Explain DOH-TRCLU MAIFIP and social classification discount tiers",
+        policy_chip_tl="Ipaliwanag ang MAIFIP at social classification discount tiers",
+    ),
+    DualTrackTopicSpec(
+        key="pricelist",
+        aliases=("pricelist", "price list", "fees", "fee", "bayad", "presyo", "rates"),
+        preferred_db_nums=(),
+        policy_summary_en=(
+            "The official DOH-TRCLU 2026 Pricelist covers DDE, drug testing, outpatient/residential fees, "
+            "psychological exams, clinical abstracts, and ambulance conduction rates."
+        ),
+        policy_summary_tl=(
+            "Saklaw ng opisyal na DOH-TRCLU 2026 Pricelist ang DDE, drug test, outpatient/residential fees, "
+            "psychological exam, clinical abstract, at ambulance rates."
+        ),
+        policy_chip_en="Show DOH-TRCLU 2026 official pricelist",
+        policy_chip_tl="Ipakita ang opisyal na DOH-TRCLU 2026 pricelist",
+    ),
+    DualTrackTopicSpec(
+        key="rara",
+        aliases=("rara", "early release", "non-compliance", "escape"),
+        preferred_db_nums=(6,),
+        policy_summary_en=(
+            "RARA (Released Against Rehabilitation Advice) is one of the 7 official Residential discharge "
+            "classifications when a patient leaves before completing the prescribed rehabilitation program."
+        ),
+        policy_summary_tl=(
+            "Ang RARA (Released Against Rehabilitation Advice) ay isa sa 7 opisyal na discharge classifications "
+            "kapag umalis ang pasyente bago matapos ang rehab program."
+        ),
+        policy_chip_en="Explain all 7 official discharge classifications in TRC",
+        policy_chip_tl="Ipaliwanag ang lahat ng 7 official discharge classifications sa TRC",
+    ),
+)
+
+_DUAL_TRACK_BY_ALIAS: dict[str, DualTrackTopicSpec] = {
+    alias: spec
+    for spec in AMBIGUOUS_DUAL_TRACK_TOPICS
+    for alias in spec.aliases
+}
+
+# Lightweight (<0.5ms) semantic intent prototype buckets for unseen vague phrasings (#6)
+_VAGUE_INTENT_PROTOTYPES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "pulse_status",
+        (
+            "how are things looking lately overall census status",
+            "what should i know today give me the latest situation",
+            "any new updates on our active numbers and sheets",
+            "pa silip ng lagay natin kamusta takbo ng census ngayon",
+        ),
+    ),
+    (
+        "executive_briefing",
+        (
+            "prepare an executive summary monthly report for my boss meeting",
+            "shift handover endorsement briefing for the chief director",
+            "give me a full accomplishment overview report for presentation",
+            "gumawa ng buod at report para sa meeting",
+        ),
+    ),
+    (
+        "visual_chart",
+        (
+            "show me a visual chart bar graph pie chart or dashboard",
+            "plot the demographics and trends visually",
+            "gumawa ng tsart grapo o dashboard",
+        ),
+    ),
+    (
+        "trend_comparison",
+        (
+            "is it busier or slower this month compared to last month",
+            "compare monthly yearly trends volume changes over time",
+            "why did the numbers go up or drop down recently",
+            "ikompara ang bilang ngayong buwan kumpara nakaraang buwan",
+        ),
+    ),
+    (
+        "data_audit",
+        (
+            "check for mistakes duplicates anomalies or missing entries",
+            "something looks off or wrong in the census numbers cleanup",
+            "audit data quality blank fields and discrepancies",
+            "may mali ba o kulang sa datos suriin ang errors",
+        ),
+    ),
+    (
+        "capacity_stock_forecast",
+        (
+            "do we have free beds available capacity or patients graduating soon",
+            "what medicines need restocking running low or expiring soon",
+            "forecast projected occupancy stockout and graduation dates",
+            "may bakanteng kama pa ba o paubos na gamot",
+        ),
+    ),
+    (
+        "intake_policy_fees",
+        (
+            "how do i admit a walk in patient apply for maifip discount",
+            "official fees pricelist requirements steps citizen charter procedure",
+            "how to request clinical abstract certificate or dde examination",
+            "paano magpa admit magkano ang bayad at requirements",
+        ),
+    ),
+    (
+        "record_lookup",
+        (
+            "find search look up a specific patient client record on the roster",
+            "can not find this person missing from the list check status",
+            "hanapin ang pangalan o record ng pasyente sa listahan",
+        ),
+    ),
+)
+
+
+def detect_situation_playbook(query: str) -> str | None:
+    """Maps real-world clinical/admin work situations ('meeting with chief', 'walk-in') to a playbook key."""
+    cleaned = strip_conversational_wrappers(query or "")
+    if not cleaned:
+        return None
+    for key, pat in _SITUATION_PLAYBOOK_PATTERNS:
+        if pat.search(cleaned):
+            return key
+    return None
+
+
+def detect_vague_recency_intent(query: str) -> bool:
+    """Returns True when a query uses vague recency words ('recent', 'latest', 'new admissions') without dates."""
+    cleaned = strip_conversational_wrappers(query or "")
+    return bool(cleaned and _VAGUE_RECENCY_RE.search(cleaned))
+
+
+def detect_vague_ranking_intent(query: str) -> bool:
+    """Returns True when a query uses vague ranking words ('top', 'most', 'biggest', 'pinakamarami')."""
+    cleaned = strip_conversational_wrappers(query or "")
+    return bool(cleaned and _VAGUE_RANKING_RE.search(cleaned))
+
+
+def detect_vague_pace_intent(query: str) -> bool:
+    """Returns True when a query asks about relative volume/pace ('busy', 'slow', 'spike', 'drop')."""
+    cleaned = strip_conversational_wrappers(query or "")
+    return bool(cleaned and _VAGUE_PACE_RE.search(cleaned))
+
+
+def match_dual_track_topic(query: str) -> DualTrackTopicSpec | None:
+    """Matches a 1-3 word fragment or short query to a 50/50 ambiguous TRC live-data + policy topic."""
+    cleaned = re.sub(r"[^\w\s-]+", " ", strip_conversational_wrappers(query or "").lower())
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if not cleaned:
+        return None
+    if cleaned in _DUAL_TRACK_BY_ALIAS:
+        return _DUAL_TRACK_BY_ALIAS[cleaned]
+    for alias, spec in _DUAL_TRACK_BY_ALIAS.items():
+        if re.search(rf"\b{re.escape(alias)}\b", cleaned):
+            return spec
+    return None
+
+
+def score_vague_query_intent(query: str) -> tuple[str, float]:
+    """Scores a vague/unseen phrasing against 8 canonical TRC intent buckets in <0.5ms (0 LLM tokens)."""
+    cleaned = _MENTION_RE.sub(
+        "", normalize_bilingual_query(strip_conversational_wrappers(query or ""))
+    ).strip().lower()
+    if len(cleaned) < 4:
+        return ("", 0.0)
+
+    q_words = set(tokenize_with_concepts(cleaned))
+    if not q_words:
+        q_words = {w for w in re.findall(r"[a-z0-9]{2,}", cleaned)}
+    if not q_words:
+        return ("", 0.0)
+
+    best_bucket = ""
+    best_score = 0.0
+    for bucket, protos in _VAGUE_INTENT_PROTOTYPES:
+        for proto in protos:
+            p_words = set(tokenize_with_concepts(proto)) or set(
+                re.findall(r"[a-z0-9]{2,}", proto)
+            )
+            overlap = len(q_words & p_words)
+            if overlap == 0:
+                word_sim = 0.0
+            else:
+                denom = min(len(q_words), len(p_words)) + 0.35 * abs(len(q_words) - len(p_words))
+                word_sim = overlap / max(denom, 1.0)
+            trigram_sim = char_trigram_similarity(cleaned, proto)
+            score = round(0.65 * word_sim + 0.35 * trigram_sim, 4)
+            if score > best_score:
+                best_score = score
+                best_bucket = bucket
+    return (best_bucket, best_score)
+
+
 def normalize_bilingual_query(query: str) -> str:
     """Translates common Tagalog, Taglish, and Ilocano analytics terms into English while keeping @Mentions intact."""
     text = normalize_domain_spelling(query or "")
@@ -575,6 +940,32 @@ class SheetQueryIntent:
         correlations = bool(_CORRELATION_INTENT_RE.search(cleaned_combined))
         cross_wb = bool(_CROSS_WB_INTENT_RE.search(cleaned_combined))
         terminology = bool(_TERMINOLOGY_INTENT_RE.search(cleaned))
+
+        playbook = detect_situation_playbook(cleaned)
+        if playbook == "executive_briefing":
+            full_summary = True
+        elif playbook == "anomaly_why_drop":
+            anomalies = True
+
+        # Lightweight semantic prototype fallback (#6) when no explicit intent regex fired
+        if not (
+            full_summary
+            or forecast
+            or risk
+            or anomalies
+            or correlations
+            or cross_wb
+            or is_chart
+        ):
+            sem_bucket, sem_score = score_vague_query_intent(cleaned)
+            if sem_score >= 0.44:
+                if sem_bucket == "executive_briefing":
+                    full_summary = True
+                elif sem_bucket == "data_audit":
+                    anomalies = True
+                elif sem_bucket == "capacity_stock_forecast":
+                    forecast = True
+
         db_specific = full_summary or terminology or bool(
             _DB_SPECIFIC_INTENT_RE.search(cleaned_combined)
             or (
@@ -583,12 +974,18 @@ class SheetQueryIntent:
             )
         )
         dossiers = full_summary or bool(_DOSSIER_INTENT_RE.search(cleaned_combined))
-        rankings = full_summary or bool(_RANKING_INTENT_RE.search(cleaned_combined))
+        rankings = (
+            full_summary
+            or playbook in {"executive_briefing", "anomaly_why_drop"}
+            or detect_vague_ranking_intent(cleaned)
+            or detect_vague_pace_intent(cleaned)
+            or bool(_RANKING_INTENT_RE.search(cleaned_combined))
+        )
         sex_crosstab = full_summary or (
             not is_chart and _has_sex_crosstab_intent(cleaned_combined)
         )
 
-        explicit_lookup = bool(_RAW_ROW_LOOKUP_RE.search(cleaned))
+        explicit_lookup = bool(_RAW_ROW_LOOKUP_RE.search(cleaned)) or playbook == "lookup_troubleshoot"
         pure_agg = bool(_PURE_AGGREGATE_RE.search(cleaned)) and not explicit_lookup
         raw_rows = explicit_lookup or (has_entity_hit and not pure_agg and not is_chart)
 

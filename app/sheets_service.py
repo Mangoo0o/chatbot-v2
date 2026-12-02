@@ -52,6 +52,9 @@ from app.query_router import (
     build_workbook_search_index,
     detect_goal_target_databases,
     detect_process_policy_goal,
+    detect_situation_playbook,
+    match_dual_track_topic,
+    score_vague_query_intent,
     select_relevant_columns_for_query,
     strip_conversational_wrappers,
 )
@@ -192,6 +195,10 @@ _SHEET_INTENT_RE = re.compile(
             "monthly report", "executive report", "report for", "cleanup",
             "missing entries", "data quality", "follow up", "follow-up",
             "needs attention", "what's going on", "census",
+            "recent", "latest", "newest", "busy", "busier", "slow", "spike",
+            "drop", "workload", "volume", "briefing", "handover", "endorsement",
+            "meeting", "looks off", "don't look right", "the other sheet",
+            "other one", "and the rest", "the others", "shorter", "as a table",
             "minors", "seniors", "under 18", "over 60", "ytd", "today", "yesterday",
             "last 7 days", "past 30 days", "next 30 days", "this week", "last week",
             "ilan", "ilang", "mano", "lalaki", "lallaki", "babae", "babbai",
@@ -304,6 +311,11 @@ _FOLLOWUP_INTENT_RE = re.compile(
             "detail", "make it", "only for", "what about", "how about",
             "what if", "how so", "why", "also", "instead", "actually", "i meant",
             "switch to", "change to", "eh sa", "pero sa", "versus", "vs",
+            "shorter", "too long", "brief", "bullet points", "as a table",
+            "in tagalog", "tagalog please", "sa tagalog", "in english",
+            "just the numbers", "numbers only", "the other sheet", "other sheet",
+            "the other one", "next sheet", "sa kabilang sheet",
+            "and the rest", "the rest", "the others", "who else", "yung iba",
             "break it down", "break that down", "break down", "separate",
             "turn that", "turn it", "who are", "which ones",
             "by province", "by sex", "by age", "by month", "by phase",
@@ -338,6 +350,23 @@ _SWAP_PERIOD_RE = re.compile(
 )
 _SWAP_CHART_RE = re.compile(
     r"\b(?:bar\s+chart|pie\s+chart|line\s+chart|area\s+chart|table\s+only|as\s+a\s+table)\b",
+    re.IGNORECASE,
+)
+_META_FORMAT_FOLLOWUP_RE = re.compile(
+    r"\b(?:shorter|too\s+long|make\s+it\s+(?:shorter|brief|concise)|summarize\s+that|"
+    r"bullet\s+points?|as\s+bullets?|as\s+a\s+table|in\s+a\s+table|table\s+format|"
+    r"in\s+tagalog|tagalog\s+please|sa\s+tagalog|tagalog\s+version|"
+    r"in\s+english|english\s+please|just\s+the\s+numbers|numbers\s+only|tl;?dr)\b",
+    re.IGNORECASE,
+)
+_OTHER_SHEET_FOLLOWUP_RE = re.compile(
+    r"\b(?:the\s+other\s+sheet|other\s+sheet|the\s+other\s+one|next\s+sheet|"
+    r"next\s+workbook|sa\s+kabilang\s+sheet|yung\s+kabilang\s+sheet|sa\s+iba\s+pang\s+sheet)\b",
+    re.IGNORECASE,
+)
+_COMPLEMENT_FOLLOWUP_RE = re.compile(
+    r"\b(?:and\s+the\s+rest|what\s+about\s+the\s+(?:rest|others)|how\s+about\s+the\s+(?:rest|others)|"
+    r"the\s+others|who\s+else|what\s+else|yung\s+iba|paano\s+yung\s+iba|bukod\s+doon)\b",
     re.IGNORECASE,
 )
 
@@ -2515,6 +2544,33 @@ class SheetService:
         )
 
     @staticmethod
+    def _build_meta_format_override_line(query: str) -> str:
+        """Returns a concise format/language override directive for meta-follow-ups ('shorter', 'as a table', 'in Tagalog')."""
+        q_low = (query or "").lower()
+        if "tagalog" in q_low:
+            return (
+                "[META-FOLLOW-UP OVERRIDE — LANGUAGE]: Re-answer the previous turn's verified topic naturally in warm "
+                "Filipino/Taglish, keeping all exact numbers and RA 10173 privacy rules intact."
+            )
+        if "english" in q_low:
+            return (
+                "[META-FOLLOW-UP OVERRIDE — LANGUAGE]: Re-answer the previous turn's verified topic clearly in English, "
+                "keeping all exact numbers and RA 10173 privacy rules intact."
+            )
+        if "table" in q_low:
+            return (
+                "[META-FOLLOW-UP OVERRIDE — FORMAT]: Re-present the previous turn's verified numbers as a clean Markdown table."
+            )
+        if "bullet" in q_low:
+            return (
+                "[META-FOLLOW-UP OVERRIDE — FORMAT]: Re-present the previous turn's verified numbers as concise bullet points."
+            )
+        return (
+            "[META-FOLLOW-UP OVERRIDE — BREVITY]: Re-answer the previous turn's question in 1–2 ultra-concise "
+            "sentences with just the key verified numbers."
+        )
+
+    @staticmethod
     def _prune_overridden_followup_slots(
         query: str,
         effective_fallback: str,
@@ -2749,12 +2805,17 @@ class SheetService:
 
     @classmethod
     def _is_standalone_pure_knowledge(cls, text: str) -> bool:
-        """Returns True when text is a standalone policy/manual/process question with no sheet/coreference cues."""
+        """Returns True when text is a standalone policy/manual/process/intake question with no sheet/coreference cues."""
         cleaned = strip_conversational_wrappers(text or "").strip()
         if not cleaned or _INLINE_MENTION_RE.search(cleaned) or cls.is_chart_request(cleaned):
             return False
+        is_intake_playbook = detect_situation_playbook(cleaned) == "intake_walkin"
         return bool(
-            (_PURE_KNOWLEDGE_INTENT_RE.search(cleaned) or detect_process_policy_goal(cleaned))
+            (
+                _PURE_KNOWLEDGE_INTENT_RE.search(cleaned)
+                or detect_process_policy_goal(cleaned)
+                or is_intake_playbook
+            )
             and not _DATA_OPERATION_INTENT_RE.search(cleaned)
             and not _COREFERENCE_PRONOUN_RE.search(cleaned)
         )
@@ -2916,6 +2977,23 @@ class SheetService:
             and (is_followup or current_sheet_hit)
         )
         inherited_targets = prior_targets if should_inherit_wb else []
+        # #4 Meta-Follow-Up: "the other sheet" / "next one" rotates strictly to the next permitted workbook
+        if (
+            prior_targets
+            and len(safe_workbooks) >= 2
+            and not explicit_requested_targets
+            and not explicit_title_matched
+            and _OTHER_SHEET_FOLLOWUP_RE.search(query or "")
+        ):
+            prior_set = set(prior_targets)
+            other_permitted = [
+                str(wb.get("mentionKey", "")).lower()
+                for wb in safe_workbooks
+                if wb.get("mentionKey") and str(wb.get("mentionKey", "")).lower() not in prior_set
+            ]
+            if other_permitted:
+                inherited_targets = [other_permitted[0]]
+                is_followup = True
 
         requested_targets = explicit_requested_targets | set(inherited_targets)
         scoped_indices = list(range(len(safe_workbooks)))
@@ -3235,6 +3313,11 @@ class SheetService:
             prior_assistant_snippet if (is_followup and not switched_workbook) else ""
         )
         if is_followup and not switched_workbook:
+            if _OTHER_SHEET_FOLLOWUP_RE.search(query or ""):
+                # Carry over prior metric/filter to the newly selected other permitted sheet without old @mentions
+                effective_fallback = _WHITESPACE_RE.sub(
+                    " ", _INLINE_MENTION_RE.sub(" ", effective_fallback)
+                ).strip()
             effective_fallback, entity_fallback, effective_time_turns = (
                 self._prune_overridden_followup_slots(
                     query=query,
@@ -3293,7 +3376,13 @@ class SheetService:
                         max_sections=2,
                         max_chars_per_section=2800,
                     )
-                    if (effective_kb_query and is_about_hamaka_query(effective_kb_query))
+                    if (
+                        effective_kb_query
+                        and (
+                            is_about_hamaka_query(effective_kb_query)
+                            or detect_situation_playbook(query) == "intake_walkin"
+                        )
+                    )
                     else ("", ())
                 )
                 fb_lines = ml_feedback_service.build_dynamic_feedback_learning_lines(
@@ -3322,6 +3411,15 @@ class SheetService:
             uploaded_ref_lines = (uploaded_ref_text,) if uploaded_ref_text else ()
             if uploaded_ref_ids:
                 corpus_ids = (*corpus_ids, *uploaded_ref_ids)
+            non_sheet_extra: list[str] = []
+            if detect_situation_playbook(query) == "intake_walkin":
+                non_sheet_extra.append(
+                    "[SITUATION PLAYBOOK — WALK-IN & INTAKE GUIDE]: Provide a clear, compassionate, step-by-step "
+                    "DOH-TRCLU Citizen's Charter guide covering admission/enrollment steps, documentary requirements, "
+                    "relevant 2026 fees (e.g., DDE), and MAIFIP / Social Classification discount options."
+                )
+            if is_followup and _META_FORMAT_FOLLOWUP_RE.search(query or ""):
+                non_sheet_extra.append(self._build_meta_format_override_line(query))
             non_sheet_lines = [
                 HAMAKA_IDENTITY_LINE,
                 f"Current Role: {role_label}",
@@ -3340,6 +3438,7 @@ class SheetService:
                 *uploaded_ref_lines,
                 *dynamic_kb_lines,
                 *fb_lines,
+                *non_sheet_extra,
                 "",
                 self._build_response_format_directive(query, answer_style=answer_style),
             ]
@@ -3540,6 +3639,53 @@ class SheetService:
                 lines.append("")
                 lines.append(uploaded_doc_text)
                 matched_corpus_ids = (*matched_corpus_ids, *uploaded_doc_ids)
+        # #3/#4/#5/#6: Meta-follow-up overrides, situation playbooks, dual-track policy side-doors, and semantic likely-goal hints
+        vague_guidance_lines: list[str] = []
+        if is_followup and _META_FORMAT_FOLLOWUP_RE.search(query or ""):
+            vague_guidance_lines.append(self._build_meta_format_override_line(query))
+
+        if is_followup and _COMPLEMENT_FOLLOWUP_RE.search(query or ""):
+            vague_guidance_lines.append(
+                "[FOLLOW-UP COMPLEMENT FILTER INSTRUCTION]: The user is asking for 'the rest' / 'the others' NOT included in the previous turn's subset. "
+                "Report the remaining categories/cohorts strictly from verified Python totals above. "
+                "NEVER deduce '< 5 (suppressed)' subgroups by subtraction — preserve RA 10173 k-anonymity."
+            )
+
+        playbook_key = detect_situation_playbook(query)
+        if playbook_key == "executive_briefing":
+            vague_guidance_lines.append(
+                "[SITUATION PLAYBOOK — EXECUTIVE BRIEFING]: Frame the answer as a crisp executive briefing pack "
+                "(1. Active census headline, 2. Recent inflow/trends, 3. Top breakdowns, 4. Notable flags/alerts) strictly from verified numbers above."
+            )
+        elif playbook_key == "anomaly_why_drop":
+            vague_guidance_lines.append(
+                "[SITUATION PLAYBOOK — PACE & ANOMALY CHECK]: Lead directly with the latest month vs. prior month & historical pace comparison, "
+                "highlight any anomalies or missing entries detected above, and keep it concise."
+            )
+        elif playbook_key == "lookup_troubleshoot":
+            vague_guidance_lines.append(
+                "[SITUATION PLAYBOOK — LOOKUP TROUBLESHOOTING]: Help troubleshoot why a record wasn't found — check phonetic/spelling variations or other permitted sheets, "
+                "and if this sheet is Other Info Only (Names Hidden), explain calmly that individual name lookup isn't enabled on this sheet."
+            )
+        elif not is_followup and intent.primary_intent == "general":
+            sem_bucket, sem_score = score_vague_query_intent(query)
+            if sem_score >= 0.36 and sem_bucket:
+                vague_guidance_lines.append(
+                    f"[LIKELY USER GOAL HINT]: Broad prompt scored closest to '{sem_bucket}' ({sem_score:.2f}). "
+                    "Deliver a helpful best-effort answer tailored to that goal using verified numbers above, and offer 2–3 concrete follow-up directions."
+                )
+
+        dual_topic = match_dual_track_topic(query)
+        if dual_topic is not None and not _EXPLICIT_POLICY_IN_SHEET_RE.search(query or ""):
+            vague_guidance_lines.append(
+                f"[DUAL-TRACK POLICY SIDE-DOOR ({dual_topic.key.upper()})]: Answer the live sheet numbers first; "
+                f"add a brief 1-line note offering official DOH-TRCLU policy/definition details if needed ({dual_topic.policy_chip_en})."
+            )
+
+        if vague_guidance_lines:
+            lines.append("")
+            lines.extend(vague_guidance_lines)
+
         lines.append("")
         lines.append(self._build_response_format_directive(query, answer_style=answer_style))
         return PromptBuildResult(

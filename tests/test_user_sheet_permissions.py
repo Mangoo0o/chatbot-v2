@@ -1801,6 +1801,189 @@ def test_forgiving_ux_seven_upgrades() -> None:
     assert "Never scold or lecture the user" in static_header
 
 
+def test_vague_query_understanding_six_upgrades() -> None:
+    """Verifies vague-query upgrades #1-#6: topic anchors, smart defaults, situation playbooks, meta-follow-ups, dual-track disambiguation, and semantic intent scoring."""
+    from app.dialogue_guard import try_dialogue_guard
+    from app.query_router import (
+        SheetQueryIntent,
+        detect_situation_playbook,
+        match_dual_track_topic,
+        score_vague_query_intent,
+    )
+    from app.sheet_analytics import build_dynamic_query_analytics_suffix
+
+    wbs = [
+        _sample_k_safe_residential_workbook(),
+        _sample_clinical_and_pharmacy_workbooks()[1],
+    ]
+    wbs[0]["headers"] = [*wbs[0]["headers"], "Date Rendered"]
+    for idx, row in enumerate(wbs[0]["rows"]):
+        # Spread across 2 months so pace benchmark (latest month vs prior month) triggers cleanly
+        row["Date Rendered"] = "2026-02-15" if idx < 2 else "2026-03-28"
+
+    svc = SheetService()
+    svc.set_cached_workbooks(wbs)
+
+    form4_full = UserSheetAccessPolicy(
+        role="user", approval_status="approved", grants=(("sheet-form4-k", True, True),)
+    )
+    form4_other = UserSheetAccessPolicy(
+        role="user", approval_status="approved", grants=(("sheet-form4-k", False, True),)
+    )
+    pharm_only = UserSheetAccessPolicy(
+        role="user", approval_status="approved", grants=(("sheet-pharmacy", False, True),)
+    )
+    both_pol = UserSheetAccessPolicy(
+        role="user",
+        approval_status="approved",
+        grants=(("sheet-form4-k", True, True), ("sheet-pharmacy", False, True)),
+    )
+    knowledge_only = UserSheetAccessPolicy(
+        role="user", approval_status="approved", grants=()
+    )
+
+    # #1: 1-2 word topic anchors (sheet anchor, bare @mention, safe categorical value anchor; RBAC fail-closed on unpermitted DB & never name oracle)
+    sheet_anchor = try_dialogue_guard(
+        svc=svc, prompt="form 4", role="user", access_policy=form4_other
+    )
+    assert sheet_anchor is not None and sheet_anchor.source == "dialogue_topic_anchor"
+    assert "Form 4 v2 - Residential" in sheet_anchor.text
+    assert "Male: 6" in sheet_anchor.text and "Female: < 5 (suppressed)" in sheet_anchor.text
+    assert "Zulueta" not in sheet_anchor.text
+
+    bare_mention = try_dialogue_guard(
+        svc=svc, prompt="@Form_4_Residential", role="user", access_policy=form4_full
+    )
+    assert bare_mention is not None and bare_mention.source == "dialogue_topic_anchor"
+
+    # Unpermitted sheet fragment returns None from dialogue_guard so fast_responder blocks it fail-closed
+    unpermitted_frag = try_dialogue_guard(
+        svc=svc, prompt="form 4", role="user", access_policy=pharm_only
+    )
+    assert unpermitted_frag is None
+
+    # Safe non-name value anchor ("la union") works; person surname ("Zulueta") MUST NOT trigger anchor oracle
+    val_anchor = try_dialogue_guard(
+        svc=svc, prompt="la union", role="user", access_policy=form4_other
+    )
+    assert val_anchor is not None and val_anchor.source == "dialogue_topic_anchor"
+    assert "Form 4 v2 - Residential" in val_anchor.text
+    assert try_dialogue_guard(
+        svc=svc, prompt="Zulueta", role="user", access_policy=form4_other
+    ) is None
+
+    # #2: Smart sensible defaults (recent/latest period, top/most categories, busy/slow pace benchmark)
+    safe_f4 = svc.get_workbooks_for_role("user", access_policy=form4_full)
+    recent_suffix = "\n".join(
+        build_dynamic_query_analytics_suffix(
+            safe_f4, query="Show recent admissions in @Form_4_Residential", chat_mode=True, role="user"
+        )
+    )
+    assert "[Smart Default Applied — Assumed Recent Period]:" in recent_suffix
+    assert "2026-03" in recent_suffix
+
+    top_suffix = "\n".join(
+        build_dynamic_query_analytics_suffix(
+            safe_f4, query="What are the top categories in @Form_4_Residential?", chat_mode=True, role="user"
+        )
+    )
+    assert "[Smart Default Ranking (Top Categories)]:" in top_suffix
+    assert "La Union" in top_suffix
+
+    pace_suffix = "\n".join(
+        build_dynamic_query_analytics_suffix(
+            safe_f4, query="Is it busy this month in @Form_4_Residential?", chat_mode=True, role="user"
+        )
+    )
+    assert "[Smart Default Pace Benchmark (Busy vs. Quiet Context)]:" in pace_suffix
+    assert "2026-03" in pace_suffix and "2026-02" in pace_suffix
+
+    # #3: Situation playbooks (executive briefing, anomaly/why-drop, walk-in intake)
+    assert detect_situation_playbook("I have a meeting with the chief later") == "executive_briefing"
+    assert detect_situation_playbook("Numbers don't look right this month") == "anomaly_why_drop"
+    assert detect_situation_playbook("A walk-in family is asking how to admit their son") == "intake_walkin"
+    assert svc._is_standalone_pure_knowledge("A walk-in family is asking how to admit their son") is True
+    assert SheetQueryIntent.from_query("I have a meeting with the chief later").wants_full_summary is True
+    assert SheetQueryIntent.from_query("Numbers don't look right").wants_anomalies is True
+
+    briefing_prompt = svc.build_system_instruction(
+        role="user",
+        query="I have a meeting with the chief later, check @Form_4_Residential",
+        access_policy=form4_full,
+    )
+    assert "[SITUATION PLAYBOOK — EXECUTIVE BRIEFING]:" in briefing_prompt
+
+    walkin_prompt = svc.build_system_instruction(
+        role="user",
+        query="A walk-in family is asking how to admit their son",
+        access_policy=knowledge_only,
+    )
+    assert "[SITUATION PLAYBOOK — WALK-IN & INTAKE GUIDE]:" in walkin_prompt
+
+    # #4: Meta-follow-up memory ("shorter", "in Tagalog", "the other sheet", "and the rest?")
+    hist = (
+        ("user", "How many male patients from La Union in @Form_4_Residential?"),
+        ("assistant", "There are 6 male patients from La Union in Form 4 v2 - Residential."),
+    )
+    tagalog_meta = svc.build_system_instruction(
+        role="user",
+        query="in Tagalog please",
+        recent_history=hist,
+        prior_workbook_scopes=("form_4_residential",),
+        access_policy=form4_full,
+    )
+    assert "[META-FOLLOW-UP OVERRIDE — LANGUAGE]:" in tagalog_meta
+
+    complement_meta = svc.build_system_instruction(
+        role="user",
+        query="and the rest?",
+        recent_history=hist,
+        prior_workbook_scopes=("form_4_residential",),
+        access_policy=form4_other,
+    )
+    assert "[FOLLOW-UP COMPLEMENT FILTER INSTRUCTION]:" in complement_meta
+    assert "RA 10173" in complement_meta
+
+    other_sheet_res = svc.build_system_instruction_with_metadata(
+        role="user",
+        query="what about the other sheet?",
+        recent_history=hist,
+        prior_workbook_scopes=("form_4_residential",),
+        access_policy=both_pol,
+    )
+    assert "pharmacy_dashboard" in other_sheet_res.active_workbook_keys
+    assert "form_4_residential" not in other_sheet_res.active_workbook_keys
+
+    # #5: Dual-track 50/50 ambiguous TRC terms (live snapshot + policy side-door chip for sheet users; guide for Knowledge-Only)
+    assert match_dual_track_topic("discharge") is not None
+    dual_sheet = try_dialogue_guard(
+        svc=svc, prompt="discharge", role="user", access_policy=form4_full
+    )
+    assert dual_sheet is not None and dual_sheet.source == "dialogue_dual_track_anchor"
+    assert "Form 4 v2 - Residential" in dual_sheet.text
+    assert any("7 official discharge classifications" in c for c in dual_sheet.follow_ups)
+
+    dual_ko = try_dialogue_guard(
+        svc=svc, prompt="maifip", role="user", access_policy=knowledge_only
+    )
+    assert dual_ko is not None and dual_ko.source == "dialogue_dual_track_anchor"
+    assert "MAIFIP" in dual_ko.text
+
+    # #6: Lightweight semantic intent prototype scorer handles unseen vague phrasings
+    b_pulse, s_pulse = score_vague_query_intent("can you check how things are looking lately")
+    assert b_pulse == "pulse_status" and s_pulse >= 0.44
+
+    sem_pulse = try_dialogue_guard(
+        svc=svc,
+        prompt="can you check how things are looking lately",
+        role="user",
+        access_policy=both_pol,
+    )
+    assert sem_pulse is not None and sem_pulse.source == "dialogue_proactive_pulse"
+    assert "Form 4 v2 - Residential" in sem_pulse.text
+
+
+
 
 
 
