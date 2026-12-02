@@ -1,4 +1,4 @@
-import { memo, useMemo, useState, type ReactNode } from 'react';
+import { memo, useEffect, useMemo, useState, type ReactNode } from 'react';
 import {
   LayoutContent,
   VStack,
@@ -209,6 +209,73 @@ export interface ChatThreadViewProps {
   }) => void;
 }
 
+function shuffleStrings(items: readonly string[]): string[] {
+  const copy = [...items];
+  for (let i = copy.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    const tmp = copy[i]!;
+    copy[i] = copy[j]!;
+    copy[j] = tmp;
+  }
+  return copy;
+}
+
+const SHEET_THINKING_POOL = [
+  'Checking permitted records…',
+  'Crunching the numbers…',
+  'Applying filters & date ranges…',
+  'Verifying RA 10173 privacy checks…',
+  'Cross-checking counts…',
+  'Putting the answer together…',
+] as const;
+
+const CHART_THINKING_POOL = [
+  'Grouping data series…',
+  'Tallying totals & breakdowns…',
+  'Building your charts & KPIs…',
+  'Verifying RA 10173 privacy rules…',
+  'Polishing the dashboard…',
+] as const;
+
+const POLICY_THINKING_POOL = [
+  'Flipping through DOH-TRCLU manuals…',
+  'Checking official guidelines…',
+  'Cross-checking policy details…',
+  'Drafting a clear summary…',
+] as const;
+
+const VERIFY_THINKING_POOL = [
+  'Syncing live Google Sheet rows…',
+  'Re-verifying counts & filters…',
+  'Cross-checking every figure…',
+  'Finalizing verified answer…',
+] as const;
+
+function buildThinkingRotation(seedLabel: string): string[] {
+  const low = seedLabel.toLowerCase();
+  const pool = low.includes('double-checking')
+    ? VERIFY_THINKING_POOL
+    : low.includes('dashboard') || low.includes('chart')
+      ? CHART_THINKING_POOL
+      : low.includes('reference')
+        ? POLICY_THINKING_POOL
+        : SHEET_THINKING_POOL;
+  const shuffled = shuffleStrings(pool);
+  const hasSpecificSheet = seedLabel.includes('@');
+  const lead = hasSpecificSheet
+    ? ['Thinking…', seedLabel]
+    : Math.random() < 0.65
+      ? ['Thinking…']
+      : [seedLabel, 'Thinking…'];
+  const unique = new Set<string>();
+  for (const item of [...lead, ...shuffled, 'Almost ready…']) {
+    if (item) {
+      unique.add(item);
+    }
+  }
+  return Array.from(unique);
+}
+
 export function ChatThreadView({
   role,
   isAuthenticated,
@@ -231,6 +298,30 @@ export function ChatThreadView({
   onAdminCorrectAnswer,
 }: ChatThreadViewProps) {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [thinkingPhrases, setThinkingPhrases] = useState<string[]>([]);
+  const [thinkingIdx, setThinkingIdx] = useState<number>(0);
+
+  useEffect(() => {
+    if (!thinkingLabel) {
+      setThinkingPhrases([]);
+      setThinkingIdx(0);
+      return;
+    }
+    const rotation = buildThinkingRotation(thinkingLabel);
+    setThinkingPhrases(rotation);
+    setThinkingIdx(0);
+    const timerId = window.setInterval(() => {
+      setThinkingIdx(prev =>
+        rotation.length > 1 ? (prev + 1) % rotation.length : 0,
+      );
+    }, 2200);
+    return () => {
+      window.clearInterval(timerId);
+    };
+  }, [thinkingLabel]);
+
+  const activeThinkingText =
+    thinkingPhrases[thinkingIdx] ?? thinkingLabel ?? 'Thinking…';
 
   const handleCopyText = (key: string, textToCopy: string) => {
     if (!textToCopy || typeof navigator === 'undefined' || !navigator.clipboard) {
@@ -655,27 +746,36 @@ export function ChatThreadView({
               <ChatMessage sender="assistant">
                 <ChatMessageBubble variant="ghost">
                   <HStack
-                    gap={1.5}
+                    gap={2}
                     paddingBlock={1.5}
                     vAlign="center"
                     role="status"
                     aria-label={thinkingLabel}
                     data-thinking-indicator="true">
-                    <StatusDot
-                      variant="accent"
-                      label="HAMAKA is generating a response"
-                      aria-hidden="true"
-                    />
-                    <StatusDot
-                      variant="accent"
-                      label="Thinking step 2"
-                      aria-hidden="true"
-                    />
-                    <StatusDot
-                      variant="accent"
-                      label="Thinking step 3"
-                      aria-hidden="true"
-                    />
+                    <HStack gap={1} vAlign="center">
+                      <StatusDot
+                        variant="accent"
+                        label="HAMAKA is generating a response"
+                        aria-hidden="true"
+                      />
+                      <StatusDot
+                        variant="accent"
+                        label="Thinking step 2"
+                        aria-hidden="true"
+                      />
+                      <StatusDot
+                        variant="accent"
+                        label="Thinking step 3"
+                        aria-hidden="true"
+                      />
+                    </HStack>
+                    <Text
+                      key={activeThinkingText}
+                      type="supporting"
+                      color="secondary"
+                      aria-hidden="true">
+                      {activeThinkingText}
+                    </Text>
                   </HStack>
                 </ChatMessageBubble>
               </ChatMessage>

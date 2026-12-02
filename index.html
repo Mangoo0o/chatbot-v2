@@ -107,7 +107,23 @@
       [data-thinking-indicator="true"] .astryx-status-dot:nth-child(3) {
         animation-delay: 0.36s;
       }
+      @keyframes hamaka-thinking-fade {
+        from {
+          opacity: 0.25;
+          transform: translateY(2px);
+        }
+        to {
+          opacity: 1;
+          transform: translateY(0);
+        }
+      }
+      [data-thinking-indicator="true"] > :last-child {
+        animation: hamaka-thinking-fade 240ms ease-out both;
+      }
       @media (prefers-reduced-motion: reduce) {
+        [data-thinking-indicator="true"] > :last-child {
+          animation: none;
+        }
         [data-thinking-indicator="true"] .astryx-status-dot {
           animation-name: hamaka-dot-wave-reduced;
           animation-duration: 1.6s;
