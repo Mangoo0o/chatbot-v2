@@ -84,7 +84,10 @@ _INDEX_STOPWORDS: frozenset[str] = _COLUMN_QUERY_STOPWORDS | frozenset(
 _FULL_SUMMARY_RE = re.compile(
     r"\b(?:summarize|summary|overview|full\s+(?:report|profile|breakdown|summary)|"
     r"all\s+(?:the\s+)?(?:services|columns|metrics)|every\s+(?:column|service)|"
-    r"each\s+(?:service|column)|per\s+service)\b",
+    r"each\s+(?:service|column)|per\s+service|"
+    r"(?:monthly|weekly|quarterly|annual|executive)\s+(?:report|briefing|summary)|"
+    r"report\s+for\s+(?:my\s+)?(?:boss|chief|head|director|doh|meeting)|"
+    r"prepare\s+(?:a\s+)?(?:briefing|report|presentation|update))\b",
     re.IGNORECASE,
 )
 _FORECAST_INTENT_RE = re.compile(
@@ -92,21 +95,29 @@ _FORECAST_INTENT_RE = re.compile(
     r"graduat(?:ion|ions|ing|e|es)|extendees?|bed(?:\s+openings?)?|stock[\s-]*out|stockouts?|"
     r"expir(?:ing|ed|ation)|waste|fefo|burn\s+rate|reorder|rop|next\s+(?:month|quarter|year|\d+\s+days?)|"
     r"about\s+to\s+(?:go\s+bad|expire)|going\s+bad|almost\s+(?:expired|out|empty|done)|"
-    r"running\s+(?:out|low)|nearing\s+6\s+months?|turning\s+6\s+months?|ready\s+to\s+graduate)\b",
+    r"running\s+(?:out|low)|nearing\s+6\s+months?|turning\s+6\s+months?|ready\s+to\s+graduate|"
+    r"space\s+for\s+new\s+admissions?|free\s+beds?|available\s+beds?|beds?\s+(?:left|available|open)|"
+    r"finishing\s+soon|staying\s+too\s+long|overstaying|need\s+to\s+(?:restock|reorder)|"
+    r"low\s+(?:on\s+)?stock|out\s+of\s+stock|restock)\b",
     re.IGNORECASE,
 )
 _RISK_INTENT_RE = re.compile(
     r"\b(?:risk|at[\s-]risk|dropout|drop[\s-]out|disengag(?:ed|ement)|retention|"
     r"survival|kaplan|inactive|abscond|early[\s-]warning|watchlist|"
     r"hasn'?t\s+been\s+seen|haven'?t\s+been\s+seen|stopped\s+coming|not\s+showing\s+up|"
-    r"missing\s+follow[\s-]*ups?|lost\s+to\s+follow[\s-]*up)\b",
+    r"missing\s+follow[\s-]*ups?|lost\s+to\s+follow[\s-]*up|"
+    r"needs?\s+(?:a\s+)?(?:follow[\s-]*up|check[\s-]*in)|who\s+needs?\s+(?:a\s+)?call|"
+    r"might\s+drop\s+out|haven'?t\s+come\s+back|didn'?t\s+come\s+back|missing\s+sessions?)\b",
     re.IGNORECASE,
 )
 _ANOMALY_INTENT_RE = re.compile(
     r"\b(?:anomal(?:y|ies)|outlier|outliers|discrepanc(?:y|ies)|audit|kmg|"
     r"chronolog(?:y|ical)|duplicate|duplicates|spelling\s+variant|shift\s+(?:gap|encoding)|"
     r"concern|concerns|sentiment|complaint|complaints|data\s+quality|"
-    r"didn'?t\s+get\s+encoded|not\s+encoded|unreconciled)\b",
+    r"didn'?t\s+get\s+encoded|not\s+encoded|unreconciled|"
+    r"check\s+for\s+(?:mistakes?|errors?|typos?|issues?|missing)|"
+    r"clean\s+up\s+(?:the\s+)?data|data\s+(?:mistakes?|errors?|cleanup|clean[\s-]*up)|"
+    r"missing\s+entries|who\s+hasn'?t\s+been\s+encoded)\b",
     re.IGNORECASE,
 )
 _CORRELATION_INTENT_RE = re.compile(
@@ -118,7 +129,8 @@ _CROSS_WB_INTENT_RE = re.compile(
     r"\b(?:reconcil(?:e|iation)|unreconciled|continuum|funnel|across\s+(?:all|connected|databases|sheets|workbooks)|"
     r"all\s+(?:sheets|workbooks|databases)|every\s+sheet|compare\s+sheets|connected\s+(?:sheets|databases)|"
     r"missing\s+from|pipeline|cross[\s-]*sheet|cross[\s-]*workbook|interconnect|"
-    r"everyone\s+got\s+(?:their\s+)?social\s+class)\b",
+    r"everyone\s+got\s+(?:their\s+)?(?:social\s+class|ccf|yakap|case\s+manager)|"
+    r"missing\s+across)\b",
     re.IGNORECASE,
 )
 _TERMINOLOGY_INTENT_RE = re.compile(
@@ -235,6 +247,116 @@ _BILINGUAL_PHRASE_MAP: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\b(?:taon|tawen)\b", re.IGNORECASE), "year"),
     (re.compile(r"\b(?:sa|iti)\s+(?=@|__MENTION_)", re.IGNORECASE), "in "),
 )
+
+
+_LEADING_WRAPPER_RE = re.compile(
+    r"^(?:"
+    r"(?:hi|hello|hey|good\s+(?:morning|afternoon|evening|day)|kumusta|kamusta|magandang\s+(?:umaga|hapon|gabi|araw))"
+    r"(?:\s+(?:hamaka|there|doc|po|sir|ma'?am))*"
+    r"[,!.\s-]+"
+    r"|(?:please|pls|plz|kindly|can\s+you(?:\s+please)?|could\s+you(?:\s+please)?|would\s+you(?:\s+please)?|"
+    r"i\s+(?:just\s+)?want\s+to\s+(?:ask|know|check|see)|"
+    r"ask\s+ko\s+lang(?:\s+sana|\s+po)?|tanong\s+ko\s+lang(?:\s+sana|\s+po)?|"
+    r"pwede(?:ng)?\s+magtanong(?:\s+po)?|puwede(?:ng)?\s+magtanong(?:\s+po)?|"
+    r"help\s+me(?:\s+to)?|i\s+need\s+(?:you\s+)?to)"
+    r"(?:\s+(?:if|about|po))?[,:\s-]+"
+    r")+",
+    re.IGNORECASE,
+)
+_TRAILING_WRAPPER_RE = re.compile(
+    r"(?:[,!.\s-]+(?:"
+    r"thank\s+you(?:\s+(?:so\s+much|in\s+advance|po))?|thanks(?:\s+(?:a\s+lot|in\s+advance|po))?|"
+    r"maraming\s+salamat(?:\s+po)?|salamat(?:\s+po)?|please(?:\s+po)?|pls|plz|po"
+    r"))+[?!.\s]*$",
+    re.IGNORECASE,
+)
+
+_PROCESS_POLICY_GOAL_RE = re.compile(
+    r"\b(?:"
+    r"how\s+(?:do\s+i|to|can\s+i|can\s+we|does\s+(?:a|an|someone))\s+"
+    r"(?:admit|enroll|apply|avail|register|request\s+(?:records?|data|clinical\s+abstract|certificate|ctc|dde)|"
+    r"get\s+(?:a\s+)?(?:discount|maifip|indigent|certificate|clinical\s+abstract|drug\s+test|dde)|"
+    r"file\s+(?:a\s+)?complaint|submit\s+(?:a\s+)?concern)"
+    r"|someone\s+wants\s+to\s+(?:enroll|admit|avail|apply)"
+    r"|(?:steps?|process|procedure|requirements?)\s+(?:to|for)\s+"
+    r"(?:admission|admitting|enrollment|enrolling|maifip|discount|drug\s+test|dde|clinical\s+abstract|requesting\s+records?)"
+    r"|paano\s+(?:mag[\s-]*admit|mag[\s-]*enroll|mag[\s-]*apply|kumuha\s+ng|makakuha\s+ng)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_GOAL_TO_DB_PATTERNS: tuple[tuple[re.Pattern[str], tuple[int, ...]], ...] = (
+    (
+        re.compile(
+            r"\b(?:space\s+for\s+new\s+admissions?|free\s+beds?|available\s+beds?|beds?\s+(?:left|available|open)|"
+            r"almost\s+full|how\s+full|bed\s+(?:space|capacity|openings?)|"
+            r"graduat(?:ing|ion|e)\s+soon|finishing\s+soon|nearing\s+6\s+months?|turning\s+6\s+months?|"
+            r"staying\s+too\s+long|overstaying|extendees?)\b",
+            re.IGNORECASE,
+        ),
+        (6,),  # Form 4 - Residential
+    ),
+    (
+        re.compile(
+            r"\b(?:need\s+to\s+(?:restock|reorder)|restock|reorder|running\s+(?:out|low)|"
+            r"low\s+(?:on\s+)?stock|out\s+of\s+stock|about\s+to\s+(?:go\s+bad|expire)|going\s+bad|"
+            r"expir(?:ing|ation)\s+soon|fefo|stock[\s-]*outs?)\b",
+            re.IGNORECASE,
+        ),
+        (13,),  # Pharmacy Dashboard
+    ),
+    (
+        re.compile(
+            r"\b(?:social\s+class(?:ification)?\s+(?:coverage|status|breakdown|missing)|"
+            r"everyone\s+got\s+(?:their\s+)?social\s+class)\b",
+            re.IGNORECASE,
+        ),
+        (10, 1),  # Social Classification & PWUDs Dashboard
+    ),
+    (
+        re.compile(
+            r"\b(?:ccf\s+(?:turnaround|backlog|cabinet|missing)|everyone\s+got\s+(?:their\s+)?ccf)\b",
+            re.IGNORECASE,
+        ),
+        (12, 1),  # CCF Monitoring & PWUDs Dashboard
+    ),
+)
+
+
+def strip_conversational_wrappers(text: str) -> str:
+    """Strips leading/trailing greetings and polite filler while keeping standalone greetings untouched."""
+    raw = " ".join((text or "").split()).strip()
+    if not raw or raw.startswith("/"):
+        return raw
+    if _GREETING_INTENT_RE.match(raw):
+        return raw
+    stripped = _LEADING_WRAPPER_RE.sub("", raw).strip()
+    stripped = _TRAILING_WRAPPER_RE.sub("", stripped).strip()
+    if len(stripped) >= 3 and re.search(r"[a-zA-Z0-9@]", stripped):
+        return stripped
+    return raw
+
+
+def detect_process_policy_goal(query: str) -> bool:
+    """Returns True when a user describes a procedural/intake/fee/protocol goal best answered by official manuals."""
+    cleaned = strip_conversational_wrappers(query or "")
+    if not cleaned or _MENTION_RE.search(cleaned):
+        return False
+    return bool(_PROCESS_POLICY_GOAL_RE.search(cleaned))
+
+
+def detect_goal_target_databases(query: str) -> tuple[int, ...]:
+    """Maps everyday operational goals (free beds, restock, graduation, social class) to canonical TRC DB numbers."""
+    cleaned = strip_conversational_wrappers(query or "")
+    if not cleaned:
+        return ()
+    db_nums: list[int] = []
+    for pat, targets in _GOAL_TO_DB_PATTERNS:
+        if pat.search(cleaned):
+            for n in targets:
+                if n not in db_nums:
+                    db_nums.append(n)
+    return tuple(db_nums)
 
 
 def normalize_bilingual_query(query: str) -> str:
@@ -424,8 +546,10 @@ class SheetQueryIntent:
         has_entity_hit: bool = False,
     ) -> SheetQueryIntent:
         """Classifies user query intent to avoid computing and sending unrequested analytics."""
-        raw_q = normalize_bilingual_query(query or "")
-        fallback_query = normalize_bilingual_query(fallback_query or "")
+        raw_q = normalize_bilingual_query(strip_conversational_wrappers(query or ""))
+        fallback_query = normalize_bilingual_query(
+            strip_conversational_wrappers(fallback_query or "")
+        )
         if not raw_q:
             return cls(
                 wants_full_summary=True,
@@ -528,7 +652,9 @@ def is_simple_fast_thinking_query(
     """Returns True when a prompt is a straightforward greeting, fee lookup, or pre-computed count safe for low thinking."""
     if verify_mode or implicit_flagged:
         return False
-    cleaned = _MENTION_RE.sub("", normalize_bilingual_query(prompt or "")).strip()
+    cleaned = _MENTION_RE.sub(
+        "", normalize_bilingual_query(strip_conversational_wrappers(prompt or ""))
+    ).strip()
     if not cleaned:
         return True
     if _COMPLEX_THINKING_RE.search(cleaned):

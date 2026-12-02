@@ -16,7 +16,11 @@ import json
 from app.dashboard_builder import build_deterministic_dashboard_response
 from app.dialogue_guard import try_dialogue_guard
 from app.knowledge_service import knowledge_service
-from app.query_router import extract_negated_terms, normalize_bilingual_query
+from app.query_router import (
+    extract_negated_terms,
+    normalize_bilingual_query,
+    strip_conversational_wrappers,
+)
 from app.security_guard import (
     K_ANONYMITY_THRESHOLD,
     MAX_NON_ADMIN_NAMED_RECORDS_PER_TURN,
@@ -301,10 +305,14 @@ def _resolve_single_target_workbook(
     if not safe_wbs or len(safe_wbs) != len(prepared_wbs):
         return None
 
-    inline_mentions = [m.lower() for m in _INLINE_MENTION_RE.findall(prompt or "")]
-    explicit_targets = {
-        t.strip().lstrip("@").lower() for t in (context_tabs or ()) if t.strip()
-    } | set(inline_mentions)
+    raw_explicit = [
+        *(t.strip().lstrip("@") for t in (context_tabs or ()) if t and t.strip()),
+        *(_INLINE_MENTION_RE.findall(prompt or "")),
+    ]
+    explicit_targets: set[str] = set()
+    for raw_tok in raw_explicit:
+        fuzzy_mk = svc.resolve_fuzzy_permitted_mention(raw_tok, safe_wbs)
+        explicit_targets.add(fuzzy_mk.lower() if fuzzy_mk else raw_tok.lower())
 
     if explicit_targets:
         matched = [
@@ -316,7 +324,17 @@ def _resolve_single_target_workbook(
         if len(matched) != 1:
             return None
         # Reject extra non-workbook filter terms (e.g., "in Male Dormitory in @Form_4_Residential")
-        if scope_phrase and not _scope_matches_workbook_cleanly(scope_phrase, matched[0][0]):
+        clean_scope_mention = scope_phrase.strip()
+        is_pure_fuzzy_mention_scope = bool(
+            clean_scope_mention.startswith("@")
+            and len(clean_scope_mention.split()) == 1
+            and svc.resolve_fuzzy_permitted_mention(clean_scope_mention, [matched[0][0]])
+        )
+        if (
+            scope_phrase
+            and not is_pure_fuzzy_mention_scope
+            and not _scope_matches_workbook_cleanly(scope_phrase, matched[0][0])
+        ):
             return None
         return matched[0]
 
@@ -498,7 +516,9 @@ def _try_exact_single_workbook_count(
 ) -> DirectFastAnswer | None:
     """Answers unambiguous single-workbook total/male/female counts directly from RBAC-filtered PreparedWorkbook."""
     is_tl = is_tagalog_query(prompt)
-    bilingual_prompt = normalize_bilingual_query(prompt or "")
+    bilingual_prompt = normalize_bilingual_query(
+        strip_conversational_wrappers(prompt or "")
+    )
     cleaned_no_mentions = _WHITESPACE_RE.sub(
         " ", _INLINE_MENTION_RE.sub("", bilingual_prompt)
     ).strip()

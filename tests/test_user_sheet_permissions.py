@@ -1577,5 +1577,230 @@ def test_signup_pending_and_one_time_approval_notification_flow(monkeypatch) -> 
         assert me_after_ack.json()["approval_notified_at"] is not None
 
 
+def test_forgiving_ux_seven_upgrades() -> None:
+    """Verifies forgiving-UX upgrades #2-#8 with emphasis on #5 pulse/help, #6 deep zero-result recovery, and #7 goal routing."""
+    from app.dialogue_guard import try_dialogue_guard
+    from app.query_router import (
+        SheetQueryIntent,
+        detect_goal_target_databases,
+        detect_process_policy_goal,
+        strip_conversational_wrappers,
+    )
+    from app.sheet_analytics import (
+        WorkbookSchema,
+        _build_query_value_filter_lines,
+        build_dynamic_query_analytics_suffix,
+    )
+
+    # Setup 2 workbooks: Form 4 (Residential, with Date Rendered) + Pharmacy Dashboard
+    wbs = [
+        _sample_k_safe_residential_workbook(),
+        _sample_clinical_and_pharmacy_workbooks()[1],
+    ]
+    wbs[0]["headers"] = [*wbs[0]["headers"], "Date Rendered"]
+    for row in wbs[0]["rows"]:
+        row["Date Rendered"] = "2026-03-28"
+
+    svc = SheetService()
+    svc.set_cached_workbooks(wbs)
+
+    form4_only_pol = UserSheetAccessPolicy(
+        role="user", approval_status="approved", grants=(("sheet-form4-k", True, True),)
+    )
+    form4_other_only_pol = UserSheetAccessPolicy(
+        role="user", approval_status="approved", grants=(("sheet-form4-k", False, True),)
+    )
+    both_pol = UserSheetAccessPolicy(
+        role="user",
+        approval_status="approved",
+        grants=(("sheet-form4-k", True, True), ("sheet-pharmacy", False, True)),
+    )
+    knowledge_only_pol = UserSheetAccessPolicy(
+        role="user", approval_status="approved", grants=()
+    )
+
+    # #2: Conversational wrapper stripping preserves standalone greetings while cleaning wrapped queries
+    assert strip_conversational_wrappers("Good morning!") == "Good morning!"
+    stripped = strip_conversational_wrappers(
+        "Hi HAMAKA good morning po, ask ko lang sana how many male patients in @Form_4_Residential thank you in advance!"
+    )
+    assert "how many male patients in @Form_4_Residential" in stripped.lower()
+    assert not stripped.lower().startswith("hi hamaka")
+
+    wrapped_fast = try_direct_fast_answer(
+        svc=svc,
+        prompt="Hi HAMAKA good morning po, ask ko lang sana how many patients in @Form_4_Residential thank you!",
+        role="user",
+        access_policy=form4_only_pol,
+    )
+    assert wrapped_fast is not None
+    assert "6 unique patients" in wrapped_fast.text
+
+    # #3: Typo-tolerant @Mention resolution strictly among permitted sheets (unpermitted stays fail-closed)
+    permitted_f4 = svc.get_workbooks_for_role("user", access_policy=form4_only_pol)
+    assert svc.resolve_fuzzy_permitted_mention("Form4_Residntial", permitted_f4) == "Form_4_Residential"
+    assert svc.resolve_fuzzy_permitted_mention("Form3_OPD", permitted_f4) is None
+    assert svc.resolve_fuzzy_permitted_mention("Form3_Residential", permitted_f4) is None
+    assert svc.find_unpermitted_requested_targets("Count @Form4_Residntial", None, permitted_f4) == []
+    assert svc.find_unpermitted_requested_targets("Count @Form3_OPD", None, permitted_f4) == ["Form3_OPD"]
+
+    fuzzy_fast = try_direct_fast_answer(
+        svc=svc,
+        prompt="How many patients in @Form4_Residntial?",
+        role="user",
+        access_policy=form4_only_pol,
+    )
+    assert fuzzy_fast is not None and "6 unique patients" in fuzzy_fast.text
+
+    # #4: Correction-aware follow-up slot swapping strips overridden sex/period/chart tokens
+    new_fb, new_ent, new_tt = svc._prune_overridden_followup_slots(
+        query="What about females in 2026?",
+        effective_fallback="How many male patients in 2025?",
+        entity_fallback="There are 6 male patients in 2025.",
+        effective_time_turns=("How many male patients in 2025?",),
+    )
+    assert "male" not in new_fb.lower()
+    assert "2025" not in new_fb
+    assert "male" not in new_ent.lower()
+    assert "2025" not in new_ent
+    assert new_tt == ()
+
+    # #5 (High Emphasis): Proactive live pulse + guided chips & role-aware onboarding help
+    pulse_res = try_dialogue_guard(
+        svc=svc,
+        prompt="any updates?",
+        role="user",
+        access_policy=both_pol,
+    )
+    assert pulse_res is not None
+    assert pulse_res.source == "dialogue_proactive_pulse"
+    assert "Form 4 v2 - Residential" in pulse_res.text
+    assert "Pharmacy Dashboard" in pulse_res.text
+    assert "2026-03-28" in pulse_res.text
+    assert len(pulse_res.suggested_followups) == 3
+
+    pulse_tl = try_dialogue_guard(
+        svc=svc,
+        prompt="kumusta ang census?",
+        role="user",
+        access_policy=form4_other_only_pol,
+    )
+    assert pulse_tl is not None
+    assert pulse_tl.source == "dialogue_proactive_pulse"
+    assert "Pharmacy Dashboard" not in pulse_tl.text
+    assert "Zulueta" not in pulse_tl.text
+
+    pulse_ko = try_dialogue_guard(
+        svc=svc,
+        prompt="any updates?",
+        role="user",
+        access_policy=knowledge_only_pol,
+    )
+    assert pulse_ko is not None
+    assert pulse_ko.source == "dialogue_proactive_pulse"
+    assert "Knowledge-Only" in pulse_ko.text
+
+    help_res = try_dialogue_guard(
+        svc=svc,
+        prompt="what can you do?",
+        role="user",
+        access_policy=form4_only_pol,
+    )
+    assert help_res is not None
+    assert help_res.source == "dialogue_onboarding_help"
+    assert "@Form_4_Residential" in help_res.text
+    assert "@Pharmacy_Dashboard" not in help_res.text
+
+    # #6 (High Emphasis): Deep zero-result recovery (date coverage, cross-sheet permitted hit, compound relaxation, header typo)
+    safe_f4 = svc.get_workbooks_for_role("user", access_policy=form4_only_pol)
+    zero_date_suffix = "\n".join(
+        build_dynamic_query_analytics_suffix(
+            safe_f4,
+            query="Show patients in @Form_4_Residential in April 2026",
+            chat_mode=True,
+            role="user",
+        )
+    )
+    assert "[Zero-Row Date Recovery Hint]:" in zero_date_suffix
+    assert "2026-03-28" in zero_date_suffix
+    assert "2026-03" in zero_date_suffix
+
+    # Cross-sheet zero-result recovery: searching a Pharmacy item inside @Form_4_Residential suggests permitted @Pharmacy_Dashboard
+    cross_prompt = svc.build_system_instruction(
+        role="user",
+        query="Find Paracetamol in @Form_4_Residential",
+        access_policy=both_pol,
+    )
+    assert "[Cross-Sheet Zero-Result Recovery (Other Permitted Sheet Match)]:" in cross_prompt
+    assert "@Pharmacy_Dashboard" in cross_prompt
+
+    # Never suggest unpermitted Pharmacy sheet to Form-4-only user
+    no_leak_prompt = svc.build_system_instruction(
+        role="user",
+        query="Find Paracetamol in @Form_4_Residential",
+        access_policy=form4_only_pol,
+    )
+    assert "@Pharmacy_Dashboard" not in no_leak_prompt
+
+    # Compound-filter relaxation hint (exact for Full Access, anti-oracle <5 safe for Other Info Only)
+    f4_rows = wbs[0]["rows"]
+    f4_schema = WorkbookSchema.from_headers(wbs[0]["headers"])
+    compound_zero = "\n".join(
+        _build_query_value_filter_lines(
+            f4_rows, f4_schema, "Show female patients from La Union"
+        )
+    )
+    assert "[Compound-Filter Relaxation Hint]:" in compound_zero
+    assert "La Union" in compound_zero
+
+    redacted_f4 = svc.get_workbooks_for_role("user", access_policy=form4_other_only_pol)[0]
+    compound_k = "\n".join(
+        _build_query_value_filter_lines(
+            redacted_f4["rows"],
+            WorkbookSchema.from_headers(redacted_f4["headers"]),
+            "Show female patients from La Union",
+            enforce_k=True,
+        )
+    )
+    assert "< 5 (suppressed)" in compound_k
+    assert "[Compound-Filter Relaxation Hint]:" in compound_k
+    assert "La Union" in compound_k
+    assert "Female (1" not in compound_k
+
+    # Column-header typo recovery ("provice" -> 'Province')
+    hdr_typo = "\n".join(
+        _build_query_value_filter_lines(
+            f4_rows, f4_schema, "Show provice breakdown"
+        )
+    )
+    assert "Province" in hdr_typo
+
+    # #7 (High Emphasis): Deep goal-oriented intent & workflow mapping
+    assert detect_process_policy_goal("How do I admit a new patient?") is True
+    assert detect_process_policy_goal("Someone wants to enroll for MAIFIP discount") is True
+    assert svc._is_standalone_pure_knowledge("How do I admit a new patient?") is True
+    assert svc._is_standalone_pure_knowledge("How many patients were admitted in 2025?") is False
+    assert detect_goal_target_databases("Do we have free beds for new admissions?") == (6,)
+    assert detect_goal_target_databases("What medicines do we need to restock?") == (13,)
+    assert SheetQueryIntent.from_query("I need a monthly report for my boss").wants_full_summary is True
+    assert SheetQueryIntent.from_query("Do we have space for new admissions?").wants_forecast is True
+    assert SheetQueryIntent.from_query("Who should we call for follow-up?").wants_risk is True
+    assert SheetQueryIntent.from_query("Are there any mistakes or missing entries?").wants_anomalies is True
+
+    # #8: Bilingual warmth + zero-scold terminology rule
+    tl_fb = try_dialogue_guard(
+        svc=svc,
+        prompt="asdfghjkl po",
+        role="user",
+        access_policy=form4_only_pol,
+    )
+    assert tl_fb is not None and tl_fb.source == "dialogue_fallback_1"
+    assert "pasensya" in tl_fb.text.lower() or "tulungan" in tl_fb.text.lower()
+
+    static_header = "\n".join(svc._build_static_sheet_prompt_header("USER"))
+    assert "Never scold or lecture the user" in static_header
+
+
+
 
 

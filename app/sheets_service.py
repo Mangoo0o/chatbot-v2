@@ -40,13 +40,20 @@ from app.ml_feedback_service import ml_feedback_service
 from dataclasses import replace as dataclass_replace
 from app.reference_docs_service import reference_docs_service
 from app.slash_commands import parse_slash_command
-from app.spell_normalizer import fuzzy_token_matches_any, normalize_domain_spelling
+from app.spell_normalizer import (
+    damerau_levenshtein,
+    fuzzy_token_matches_any,
+    normalize_domain_spelling,
+)
 from app.query_router import (
     SheetQueryIntent,
     TRC_SHORT_DOMAIN_CODES,
     WorkbookSearchIndex,
     build_workbook_search_index,
+    detect_goal_target_databases,
+    detect_process_policy_goal,
     select_relevant_columns_for_query,
+    strip_conversational_wrappers,
 )
 from app.semantic_rag import (
     char_trigram_vector,
@@ -54,6 +61,7 @@ from app.semantic_rag import (
     tokenize_with_concepts,
 )
 from app.security_guard import (
+    K_ANONYMITY_THRESHOLD,
     MAX_NON_ADMIN_NAMED_RECORDS_PER_TURN,
     _extract_name_variants,
     compile_name_scrub_regex,
@@ -180,6 +188,10 @@ _SHEET_INTENT_RE = re.compile(
             "stockout", "expiring", "burn rate", "extendee", "extendees",
             "almost full", "full capacity", "going bad", "running out", "running low",
             "nearing 6 months", "hasn't been seen", "stopped coming", "not showing up",
+            "restock", "free beds", "open beds", "available beds", "graduating",
+            "monthly report", "executive report", "report for", "cleanup",
+            "missing entries", "data quality", "follow up", "follow-up",
+            "needs attention", "what's going on", "census",
             "minors", "seniors", "under 18", "over 60", "ytd", "today", "yesterday",
             "last 7 days", "past 30 days", "next 30 days", "this week", "last week",
             "ilan", "ilang", "mano", "lalaki", "lallaki", "babae", "babbai",
@@ -290,7 +302,8 @@ _FOLLOWUP_INTENT_RE = re.compile(
         for kw in (
             "continue", "go on", "more", "elaborate", "next", "details",
             "detail", "make it", "only for", "what about", "how about",
-            "what if", "how so", "why", "also", "instead", "versus", "vs",
+            "what if", "how so", "why", "also", "instead", "actually", "i meant",
+            "switch to", "change to", "eh sa", "pero sa", "versus", "vs",
             "break it down", "break that down", "break down", "separate",
             "turn that", "turn it", "who are", "which ones",
             "by province", "by sex", "by age", "by month", "by phase",
@@ -301,12 +314,30 @@ _FOLLOWUP_INTENT_RE = re.compile(
             "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept",
             "oct", "nov", "dec", "last month", "this month", "next month",
             "last year", "this year", "male", "female", "males", "females",
+            "lalaki", "lalaking", "babae", "babaeng",
         )
     )
     + r")\b"
     r"|\b(?:in|for|of|during|from|to|until|through)\s+may\b"
     r"|\bmay\s+(?:\d{1,2}|20\d{2})\b"
     r"|^\s*(?:and|or|also|for|in|by|only|with|without|except|excluding)\b",
+    re.IGNORECASE,
+)
+
+_MENTION_FORM_NUM_RE = re.compile(r"form[_\s-]*([1-6])\b", re.IGNORECASE)
+_SWAP_SEX_RE = re.compile(
+    r"\b(?:male|males|female|females|men|women|lalaki|lalaking|babae|babaeng)\b",
+    re.IGNORECASE,
+)
+_SWAP_PERIOD_RE = re.compile(
+    r"\b(?:20\d{2}|jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|jun(?:e)?|"
+    r"jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|"
+    r"q[1-4]|ytd|this\s+(?:year|month|week)|last\s+(?:year|month|week)|"
+    r"past\s+\d+\s+(?:days?|weeks?|months?)|today|yesterday)\b",
+    re.IGNORECASE,
+)
+_SWAP_CHART_RE = re.compile(
+    r"\b(?:bar\s+chart|pie\s+chart|line\s+chart|area\s+chart|table\s+only|as\s+a\s+table)\b",
     re.IGNORECASE,
 )
 
@@ -2403,7 +2434,9 @@ class SheetService:
                 "unless asked. Relational keys: `Registry No.` (`YYYY-NNN`) = person ID; `CCF` prefixes (`01-` OPD, "
                 "`02-` ACP, `03-...M/F` Residential, `04-` MedDetox, `05-` ABI, unprefixed DDE) link DB #1 to #12; "
                 "ignore `(Helper_2)` columns. Answer sheet facts strictly from data below (Patients = MedDetox/Residential; "
-                "Clients = all other TRC services); never fabricate values."
+                "Clients = all other TRC services); never fabricate values. Never scold or lecture the user if they say "
+                "'clients' for Residential/MedDetox or 'patients' for OPD/other services — answer directly while naturally "
+                "using the official DOH-TRCLU term."
             ),
         ]
 
@@ -2462,7 +2495,9 @@ class SheetService:
         """Detects when a turn builds on prior conversation context via pronouns, shifts, or short ellipsis."""
         if not has_history:
             return False
-        cleaned = _WHITESPACE_RE.sub(" ", (query or "").strip())
+        cleaned = _WHITESPACE_RE.sub(
+            " ", strip_conversational_wrappers(query or "").strip()
+        )
         if not cleaned or _STANDALONE_GENERAL_QUERY_RE.search(cleaned):
             return False
         if (
@@ -2475,8 +2510,107 @@ class SheetService:
         return (
             word_count <= 5
             and not _PURE_KNOWLEDGE_INTENT_RE.search(cleaned)
+            and not detect_process_policy_goal(cleaned)
             and not is_about_hamaka_query(cleaned)
         )
+
+    @staticmethod
+    def _prune_overridden_followup_slots(
+        query: str,
+        effective_fallback: str,
+        entity_fallback: str,
+        effective_time_turns: tuple[str, ...],
+    ) -> tuple[str, str, tuple[str, ...]]:
+        """Strips prior sex, period, or chart slots from carry-over context when the follow-up overrides them."""
+        cleaned = strip_conversational_wrappers(query or "")
+        if not cleaned or (not effective_fallback and not entity_fallback and not effective_time_turns):
+            return effective_fallback, entity_fallback, effective_time_turns
+
+        new_fallback = effective_fallback
+        new_entity = entity_fallback
+        new_time_turns = effective_time_turns
+
+        if _SWAP_SEX_RE.search(cleaned):
+            new_fallback = _WHITESPACE_RE.sub(" ", _SWAP_SEX_RE.sub(" ", new_fallback)).strip()
+            new_entity = _WHITESPACE_RE.sub(" ", _SWAP_SEX_RE.sub(" ", new_entity)).strip()
+
+        has_new_period = bool(
+            _SWAP_PERIOD_RE.search(cleaned)
+            or extract_query_time_filter(cleaned).is_active
+        )
+        if has_new_period and not _SAME_PERIOD_RE.search(cleaned):
+            new_fallback = _WHITESPACE_RE.sub(" ", _SWAP_PERIOD_RE.sub(" ", new_fallback)).strip()
+            new_entity = _WHITESPACE_RE.sub(" ", _SWAP_PERIOD_RE.sub(" ", new_entity)).strip()
+            new_time_turns = ()
+
+        if _SWAP_CHART_RE.search(cleaned):
+            new_fallback = _WHITESPACE_RE.sub(" ", _SWAP_CHART_RE.sub(" ", new_fallback)).strip()
+            new_entity = _WHITESPACE_RE.sub(" ", _SWAP_CHART_RE.sub(" ", new_entity)).strip()
+
+        return new_fallback, new_entity, new_time_turns
+
+    @staticmethod
+    def resolve_fuzzy_permitted_mention(
+        raw_token: str,
+        permitted_workbooks: Sequence[dict[str, Any]],
+    ) -> str | None:
+        """Resolves a misspelled @mention strictly to a permitted workbook's canonical mentionKey (fail-closed)."""
+        tok = (raw_token or "").strip().lstrip("@").lower()
+        if not tok or not permitted_workbooks:
+            return None
+        for wb in permitted_workbooks:
+            mk = str(wb.get("mentionKey", "")).strip()
+            wt = str(wb.get("workbookTitle", "")).strip()
+            if mk and (tok == mk.lower() or (wt and tok == wt.lower())):
+                return mk
+
+        norm_tok = re.sub(r"[^a-z0-9]+", "", tok)
+        if len(norm_tok) < 5:
+            return None
+        tok_form_m = _MENTION_FORM_NUM_RE.search(tok)
+        tok_form_num = tok_form_m.group(1) if tok_form_m else None
+
+        punct_hits: list[str] = []
+        for wb in permitted_workbooks:
+            mk = str(wb.get("mentionKey", "")).strip()
+            wt = str(wb.get("workbookTitle", "")).strip()
+            if not mk:
+                continue
+            norm_mk = re.sub(r"[^a-z0-9]+", "", mk.lower())
+            norm_wt = re.sub(r"[^a-z0-9]+", "", wt.lower())
+            if norm_tok in {norm_mk, norm_wt}:
+                punct_hits.append(mk)
+        if len(punct_hits) == 1:
+            return punct_hits[0]
+
+        best_dist = 3
+        best_matches: list[str] = []
+        for wb in permitted_workbooks:
+            mk = str(wb.get("mentionKey", "")).strip()
+            wt = str(wb.get("workbookTitle", "")).strip()
+            if not mk:
+                continue
+            if tok_form_num is not None:
+                wb_form_m = _MENTION_FORM_NUM_RE.search(f"{mk} {wt}")
+                if wb_form_m is not None and wb_form_m.group(1) != tok_form_num:
+                    continue
+            norm_mk = re.sub(r"[^a-z0-9]+", "", mk.lower())
+            norm_wt = re.sub(r"[^a-z0-9]+", "", wt.lower())
+            cand_dists = [
+                damerau_levenshtein(norm_tok, cand, max_dist=2)
+                for cand in (norm_mk, norm_wt)
+                if cand and abs(len(cand) - len(norm_tok)) <= 2
+            ]
+            if not cand_dists:
+                continue
+            dist = min(cand_dists)
+            if dist <= 2:
+                if dist < best_dist:
+                    best_dist = dist
+                    best_matches = [mk]
+                elif dist == best_dist and mk not in best_matches:
+                    best_matches.append(mk)
+        return best_matches[0] if len(best_matches) == 1 else None
 
     @staticmethod
     def extract_prior_assistant_snippet(
@@ -2615,12 +2749,12 @@ class SheetService:
 
     @classmethod
     def _is_standalone_pure_knowledge(cls, text: str) -> bool:
-        """Returns True when text is a standalone policy/manual question with no sheet/coreference cues."""
-        cleaned = (text or "").strip()
+        """Returns True when text is a standalone policy/manual/process question with no sheet/coreference cues."""
+        cleaned = strip_conversational_wrappers(text or "").strip()
         if not cleaned or _INLINE_MENTION_RE.search(cleaned) or cls.is_chart_request(cleaned):
             return False
         return bool(
-            _PURE_KNOWLEDGE_INTENT_RE.search(cleaned)
+            (_PURE_KNOWLEDGE_INTENT_RE.search(cleaned) or detect_process_policy_goal(cleaned))
             and not _DATA_OPERATION_INTENT_RE.search(cleaned)
             and not _COREFERENCE_PRONOUN_RE.search(cleaned)
         )
@@ -2718,17 +2852,21 @@ class SheetService:
     ]:
         """Resolves active workbooks, aligned prepared/index slices, follow-up flag, sheet relevance, and switch state."""
         explicit_cross_sheet = self.is_cross_sheet_request(query)
-        explicit_inline_mentions = [
-            m.lower() for m in _INLINE_MENTION_RE.findall(query or "")
+        raw_explicit_targets = [
+            *(t.strip().lstrip("@") for t in (context_tabs or ()) if t and t.strip()),
+            *(_INLINE_MENTION_RE.findall(query or "")),
         ]
+        explicit_requested_targets: set[str] = set()
+        for raw_tok in raw_explicit_targets:
+            fuzzy_mk = self.resolve_fuzzy_permitted_mention(raw_tok, safe_workbooks)
+            explicit_requested_targets.add(
+                fuzzy_mk.lower() if fuzzy_mk else raw_tok.lower()
+            )
         explicit_title_matched = (
             self._match_workbooks_by_title(query, safe_workbooks)
-            if (len(safe_workbooks) > 1 and query and not explicit_inline_mentions)
+            if (len(safe_workbooks) > 1 and query and not explicit_requested_targets)
             else []
         )
-        explicit_requested_targets = {
-            t.strip().lstrip("@").lower() for t in (context_tabs or []) if t.strip()
-        } | set(explicit_inline_mentions)
 
         is_pure_knowledge = bool(
             not explicit_requested_targets
@@ -2810,6 +2948,25 @@ class SheetService:
                         for i, wb in enumerate(safe_workbooks)
                         if id(wb) in content_ids
                     ]
+                else:
+                    goal_db_nums = set(detect_goal_target_databases(query))
+                    if goal_db_nums:
+                        goal_indices = [
+                            i
+                            for i, wb in enumerate(safe_workbooks)
+                            if (
+                                spec := match_institutional_database(
+                                    workbook_title=str(wb.get("workbookTitle", "")),
+                                    mention_key=str(wb.get("mentionKey", "")),
+                                    headers=wb.get("headers") or (),
+                                    tab_names=wb.get("tabNames") or (),
+                                )
+                            )
+                            is not None
+                            and spec.db_number in goal_db_nums
+                        ]
+                        if 1 <= len(goal_indices) < len(safe_workbooks):
+                            scoped_indices = goal_indices
 
         scoped_workbooks = [safe_workbooks[i] for i in scoped_indices]
         scoped_prepared = (
@@ -2892,11 +3049,14 @@ class SheetService:
         seen: set[str] = set()
         for tok in raw_explicit:
             low = tok.lower()
-            if low and low not in permitted_keys and low not in seen:
-                seen.add(low)
-                safe_tok = sanitize_prompt_label(tok, 48)
-                if safe_tok:
-                    missing.append(safe_tok)
+            if not low or low in permitted_keys or low in seen:
+                continue
+            if SheetService.resolve_fuzzy_permitted_mention(tok, permitted_workbooks):
+                continue
+            seen.add(low)
+            safe_tok = sanitize_prompt_label(tok, 48)
+            if safe_tok:
+                missing.append(safe_tok)
         if not missing:
             for db_label in detect_plain_text_unpermitted_databases(
                 query, permitted_workbooks, permitted_db_numbers=permitted_db_nums
@@ -3074,6 +3234,15 @@ class SheetService:
         entity_fallback = (
             prior_assistant_snippet if (is_followup and not switched_workbook) else ""
         )
+        if is_followup and not switched_workbook:
+            effective_fallback, entity_fallback, effective_time_turns = (
+                self._prune_overridden_followup_slots(
+                    query=query,
+                    effective_fallback=effective_fallback,
+                    entity_fallback=entity_fallback,
+                    effective_time_turns=effective_time_turns,
+                )
+            )
         kb_followup_context = " ".join(
             part for part in (effective_fallback, entity_fallback) if part
         ).strip()
@@ -3289,6 +3458,33 @@ class SheetService:
                 role=role,
             )
         )
+        if (
+            len(safe_workbooks) < len(all_safe_workbooks)
+            and not has_entity_hit
+            and q_terms
+        ):
+            cross_hits: list[dict[str, Any]] = []
+            for other_wb, other_idx in zip(all_safe_workbooks, all_indexes):
+                other_mk = str(other_wb.get("mentionKey", "")).lower()
+                if not other_mk or other_mk in active_wb_keys or other_wb.get("_namesOnly"):
+                    continue
+                if other_wb.get("_namesRedacted") and len(other_wb.get("rows", [])) < K_ANONYMITY_THRESHOLD:
+                    continue
+                if other_idx.has_distinctive_entity_hit(q_terms):
+                    cross_hits.append(other_wb)
+            if cross_hits:
+                hit_labels = ", ".join(
+                    f"`@{sanitize_prompt_label(wb.get('mentionKey', 'Sheet'), 48)}` "
+                    f"({sanitize_prompt_label(wb.get('workbookTitle', 'Workbook'), 56)})"
+                    for wb in cross_hits[:3]
+                )
+                lines.append(
+                    "\n[Cross-Sheet Zero-Result Recovery (Other Permitted Sheet Match)]:\n"
+                    "  - The query terms had no direct row match in the currently scoped sheet(s), "
+                    f"but matching records exist in another sheet this account is permitted to view: {hit_labels}.\n"
+                    "  - If the targeted sheet returns 0 matching rows, clearly note that and proactively "
+                    f"offer to check {hit_labels} instead."
+                )
         dynamic_kb_lines, dynamic_ids = (
             knowledge_service.build_dynamic_knowledge_lines(
                 query=row_selection_query,

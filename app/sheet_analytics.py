@@ -2167,13 +2167,12 @@ def _build_near_miss_suggestions_lines(
     if not unmatched_terms:
         return []
 
-    # Build a strict non-name, non-PII categorical vocabulary from permitted columns only
+    # Build a strict non-name, non-PII categorical vocabulary and safe header list from permitted columns only
     vocab: list[tuple[str, str, str, tuple[str, ...]]] = []
+    header_vocab: list[tuple[str, str, tuple[str, ...]]] = []
     for col in schema.headers:
         if (
             col == "_Tab"
-            or col == schema.sex_col
-            or col in schema.date_cols
             or col in schema.name_cols
             or _is_formula_helper_column(col)
         ):
@@ -2182,6 +2181,13 @@ def _build_near_miss_suggestions_lines(
         if any(h in col_low for h in _NAME_COL_HINTS) or any(
             h in col_low for h in _NEAR_MISS_SKIP_COL_HINTS
         ):
+            continue
+        short_col = compact_header_label(col, 28)
+        h_low = short_col.lower()
+        h_toks = tuple(t for t in _NON_ALNUM_RE.split(h_low) if len(t) >= 4)
+        if h_toks:
+            header_vocab.append((short_col, h_low, h_toks))
+        if col == schema.sex_col or col in schema.date_cols:
             continue
         counts: Counter[str] = Counter()
         display_map: dict[str, str] = {}
@@ -2194,18 +2200,31 @@ def _build_near_miss_suggestions_lines(
             display_map.setdefault(low_v, raw_v)
         if len(counts) > 120:
             continue
-        short_col = compact_header_label(col, 28)
         for low_v, cnt in counts.most_common(60):
             if enforce_k and is_small_cell_suppressed(cnt, enforce_k=True):
                 continue
             v_toks = tuple(t for t in _NON_ALNUM_RE.split(low_v) if len(t) >= 4)
             vocab.append((short_col, display_map[low_v], low_v, v_toks))
 
-    if not vocab:
+    if not vocab and not header_vocab:
         return []
 
+    # Also build 2-word phrase candidates from cleaned_q (e.g. "la unoin" -> "La Union")
+    raw_words = [w for w in _NON_ALNUM_RE.split(cleaned_q.lower()) if len(w) >= 2]
+    phrase_terms: list[str] = []
+    for w1, w2 in zip(raw_words, raw_words[1:]):
+        if w1 in _IGNORE_QUERY_TERMS and w2 in _IGNORE_QUERY_TERMS:
+            continue
+        phrase = f"{w1} {w2}"
+        if len(phrase) >= 6 and phrase not in matched_terms_blob:
+            phrase_terms.append(phrase)
+
     suggestions_out: list[str] = []
-    for term in unmatched_terms[:2]:
+    seen_terms: set[str] = set()
+    for term in [*unmatched_terms[:2], *phrase_terms[:2]]:
+        if term in seen_terms:
+            continue
+        seen_terms.add(term)
         scored: list[tuple[int, str, str]] = []
         max_d = 2 if len(term) >= 6 else 1
         seen_vals: set[tuple[str, str]] = set()
@@ -2214,11 +2233,12 @@ def _build_near_miss_suggestions_lines(
                 scored = []
                 break
             best_d = max_d + 1
-            for vt in (low_v, *v_toks):
+            targets = (low_v,) if " " in term else (low_v, *v_toks)
+            for vt in targets:
                 d = damerau_levenshtein(term, vt, max_dist=max_d)
                 if d < best_d:
                     best_d = d
-                elif len(term) >= 5 and len(vt) >= 5 and term[:4] == vt[:4]:
+                elif " " not in term and len(term) >= 5 and len(vt) >= 5 and term[:4] == vt[:4]:
                     best_d = min(best_d, max_d)
             if best_d <= max_d and (short_col, disp) not in seen_vals:
                 seen_vals.add((short_col, disp))
@@ -2231,6 +2251,30 @@ def _build_near_miss_suggestions_lines(
                 f"Closest encoded values in permitted columns: {top_str}. "
                 "Politely ask if the user meant one of these."
             )
+            continue
+        # Fallback: check permitted non-name column headers for typo recovery (e.g. 'provice' -> 'Province')
+        if " " not in term and len(term) >= 5 and header_vocab:
+            hdr_scored: list[tuple[int, str]] = []
+            seen_hdrs: set[str] = set()
+            for short_col, h_low, h_toks in header_vocab:
+                if term == h_low or term in h_toks:
+                    hdr_scored = []
+                    break
+                best_d = max_d + 1
+                for ht in (h_low, *h_toks):
+                    d = damerau_levenshtein(term, ht, max_dist=max_d)
+                    if d < best_d:
+                        best_d = d
+                if best_d <= max_d and short_col not in seen_hdrs:
+                    seen_hdrs.add(short_col)
+                    hdr_scored.append((best_d, short_col))
+            if hdr_scored:
+                hdr_scored.sort(key=lambda item: (item[0], item[1]))
+                top_hdrs = ", ".join(f"'{h}'" for _, h in hdr_scored[:3])
+                suggestions_out.append(
+                    f"    - Query term '{term}' did not match an exact column, but resembles permitted column(s): {top_hdrs}. "
+                    "Use or suggest the closest column naturally."
+                )
 
     if not suggestions_out:
         return []
@@ -2583,13 +2627,39 @@ def _build_query_value_filter_lines(
                 f"< {K_ANONYMITY_THRESHOLD} (suppressed) matching rows "
                 "(details suppressed for RA 10173 k-anonymity)"
             )
+            # Anti-oracle safe relaxation hint: identical wording for 0..4, listing only individual filters with >= 5 rows
+            safe_individual = [
+                f"{compact_header_label(c, 24)} {p} ({format_k_safe_count(len(sub), enforce_k=True)})"
+                for c, p, sub in distinct_col_filters[:4]
+                if len(sub) >= K_ANONYMITY_THRESHOLD
+            ]
+            if safe_individual:
+                out.append(
+                    "    * [Compound-Filter Relaxation Hint]: "
+                    "Fewer than 5 rows matched the combined filter, but broader individual filters have safe counts: "
+                    + "; ".join(safe_individual)
+                    + ". Offer to check one broader condition at a time."
+                )
         else:
             out.append(
                 f"\n    * Compound AND Filter (`{compound_desc}`): "
                 f"{format_k_safe_count(len(compound_rows), enforce_k=enforce_k)} matching rows "
                 f"(out of {format_k_safe_count(len(rows), enforce_k=enforce_k)})"
             )
-            if compound_rows:
+            if not compound_rows:
+                individual_parts = [
+                    f"{compact_header_label(c, 24)} {p} ({len(sub)} rows)"
+                    for c, p, sub in distinct_col_filters[:4]
+                    if len(sub) > 0
+                ]
+                if individual_parts:
+                    out.append(
+                        "    * [Compound-Filter Relaxation Hint]: "
+                        "0 rows matched all combined conditions simultaneously, though individual conditions still have rows: "
+                        + "; ".join(individual_parts)
+                        + ". Explain the lack of overlap clearly and offer to relax one filter."
+                    )
+            elif compound_rows:
                 if chat_mode:
                     out.extend(
                         _build_compact_subset_profile(
@@ -4243,6 +4313,46 @@ def _collect_workbook_time_filters(
     return time_filters
 
 
+def _build_zero_row_date_recovery_lines(
+    rows: list[dict[str, str]],
+    schema: WorkbookSchema,
+    *,
+    wb_title: str,
+    time_filter: TimeFilter,
+    enforce_k: bool = False,
+) -> list[str]:
+    """Emits actual encoded date coverage and closest populated month when a time filter matches 0 rows."""
+    earliest: date | None = None
+    latest: date | None = None
+    ym_counts: Counter[str] = Counter()
+    for row in rows:
+        row_dates: list[date] = []
+        for col in schema.date_cols[:4]:
+            parsed = parse_full_date(str(row.get(col, "")))
+            if parsed is not None and 2000 <= parsed.year <= 2100:
+                row_dates.append(parsed)
+        if not row_dates:
+            continue
+        chosen = max(row_dates)
+        if earliest is None or chosen < earliest:
+            earliest = chosen
+        if latest is None or chosen > latest:
+            latest = chosen
+        ym_counts[f"{chosen.year:04d}-{chosen.month:02d}"] += 1
+    if earliest is None or latest is None or not ym_counts:
+        return []
+    latest_ym = max(ym_counts)
+    latest_cnt = format_k_safe_count(ym_counts[latest_ym], enforce_k=enforce_k)
+    safe_title = sanitize_prompt_label(wb_title, 48) or "Workbook"
+    return [
+        "    [Zero-Row Date Recovery Hint]:",
+        f"      - 0 active rows matched `{time_filter.format_label()}` in `{safe_title}`.",
+        f"      - Actual encoded date coverage in `{safe_title}`: {earliest.isoformat()} to {latest.isoformat()} "
+        f"(most recent populated month: {latest_ym} with {latest_cnt} rows).",
+        "      - State clearly that 0 rows exist for the requested period and offer the closest populated period above.",
+    ]
+
+
 def _build_single_workbook_dynamic_lines(
     item: PreparedWorkbook,
     *,
@@ -4356,6 +4466,16 @@ def _build_single_workbook_dynamic_lines(
         wb_lines.append(f"\n  [{scope_desc}]:")
         if not filtered_rows:
             wb_lines.append("    0 matching rows.")
+            if rows and schema.date_cols:
+                wb_lines.extend(
+                    _build_zero_row_date_recovery_lines(
+                        rows,
+                        schema,
+                        wb_title=str(item.workbook.get("workbookTitle", "Workbook")),
+                        time_filter=tf,
+                        enforce_k=enforce_k,
+                    )
+                )
             continue
         if multi_compact:
             wb_lines.extend(
