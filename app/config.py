@@ -11,6 +11,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 ALLOWED_JWT_ALGORITHMS = frozenset({"HS256", "HS384", "HS512"})
+ALLOWED_LLM_PROVIDERS = frozenset({"gemini", "ollama"})
 _EPHEMERAL_JWT_SECRET = secrets.token_urlsafe(32)
 _EPHEMERAL_ADMIN_PASSWORD = secrets.token_urlsafe(24)
 
@@ -20,6 +21,40 @@ def _normalize_database_url(raw_url: str) -> str:
     if raw_url.startswith("postgres://"):
         return raw_url.replace("postgres://", "postgresql://", 1)
     return raw_url
+
+
+def _normalize_local_llm_base_url(raw_url: str) -> str:
+    """Normalizes and validates the local Ollama base URL."""
+    cleaned = (raw_url or "").strip().rstrip("/")
+    if not cleaned:
+        return "http://127.0.0.1:11434"
+    if not cleaned.startswith(("http://", "https://")):
+        return "http://127.0.0.1:11434"
+    return cleaned
+
+
+def _parse_int_env(name: str, default: int, *, minimum: int, maximum: int) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return max(minimum, min(maximum, value))
+
+
+def _parse_float_env(
+    name: str, default: float, *, minimum: float, maximum: float
+) -> float:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return max(minimum, min(maximum, value))
 
 
 @dataclass(frozen=True)
@@ -38,6 +73,17 @@ class Settings:
     jwt_expire_minutes: int
     admin_email: str
     admin_password: str
+    llm_provider: str = "gemini"
+    local_llm_base_url: str = "http://127.0.0.1:11434"
+    local_llm_model: str = "qwen3:8b"
+    local_llm_num_ctx: int = 8192
+    local_llm_keep_alive: str = "15m"
+    local_llm_timeout_seconds: float = 180.0
+
+    @property
+    def is_ollama_provider(self) -> bool:
+        """Returns True when the active LLM backend is local/LAN Ollama."""
+        return (self.llm_provider or "gemini").strip().lower() == "ollama"
 
 
 def load_settings() -> Settings:
@@ -48,6 +94,10 @@ def load_settings() -> Settings:
     jwt_secret = raw_secret if len(raw_secret) >= 32 else _EPHEMERAL_JWT_SECRET
     raw_admin_pw = os.getenv("ADMIN_PASSWORD", "").strip()
     admin_pw = raw_admin_pw if raw_admin_pw else _EPHEMERAL_ADMIN_PASSWORD
+    raw_provider = os.getenv("LLM_PROVIDER", "gemini").strip().lower()
+    llm_provider = (
+        raw_provider if raw_provider in ALLOWED_LLM_PROVIDERS else "gemini"
+    )
 
     return Settings(
         gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
@@ -68,6 +118,22 @@ def load_settings() -> Settings:
         jwt_expire_minutes=int(os.getenv("JWT_EXPIRE_MINUTES", "1440").strip()),
         admin_email=os.getenv("ADMIN_EMAIL", "admin@hamaka.local").strip(),
         admin_password=admin_pw,
+        llm_provider=llm_provider,
+        local_llm_base_url=_normalize_local_llm_base_url(
+            os.getenv("LOCAL_LLM_BASE_URL", "http://127.0.0.1:11434")
+        ),
+        local_llm_model=(
+            os.getenv("LOCAL_LLM_MODEL", "qwen3:8b").strip() or "qwen3:8b"
+        ),
+        local_llm_num_ctx=_parse_int_env(
+            "LOCAL_LLM_NUM_CTX", 8192, minimum=2048, maximum=131072
+        ),
+        local_llm_keep_alive=(
+            os.getenv("LOCAL_LLM_KEEP_ALIVE", "15m").strip() or "15m"
+        ),
+        local_llm_timeout_seconds=_parse_float_env(
+            "LOCAL_LLM_TIMEOUT_SECONDS", 180.0, minimum=10.0, maximum=600.0
+        ),
     )
 
 

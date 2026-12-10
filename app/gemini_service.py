@@ -33,6 +33,7 @@ from app.followup_extractor import (
 from app.knowledge_service import knowledge_service
 from app.ml_types import sanitize_cell_label
 from app.numeric_verifier import NumericVerificationResult, verify_numeric_grounding
+from app.ollama_service import sanitized_ollama_notice, stream_ollama_chat
 from app.python_query_tool import (
     build_sheet_analytics_tool,
     generate_contextual_followups,
@@ -1190,6 +1191,38 @@ def _mark_model_cooldown(model_name: str) -> None:
 _STREAM_META_LOCAL = threading.local()
 
 
+def _run_ollama_stream(
+    resolved: ChatStreamRequestContext,
+    system_instruction: str,
+) -> Iterator[tuple[str | None, str | None]]:
+    """Streams visible tokens from the configured local/LAN Ollama server."""
+    slash_parsed = parse_slash_command(resolved.prompt)
+    user_text = (
+        slash_parsed.expanded_prompt
+        if slash_parsed is not None
+        else _build_repeat_question_input(resolved)
+    )
+    turns = _build_alternating_turns(resolved.recent_history, user_text)
+    req_thinking = (resolved.thinking_level or "").strip().lower()
+    enable_thinking = bool(resolved.verify_mode or req_thinking in {"medium", "high"})
+    max_tokens = _resolve_max_output_tokens(
+        resolved,
+        effective_model=settings.local_llm_model,
+        effective_thinking=req_thinking or "low",
+    )
+    yield from stream_ollama_chat(
+        base_url=settings.local_llm_base_url,
+        model_name=settings.local_llm_model,
+        system_instruction=system_instruction,
+        alternating_turns=turns,
+        num_ctx=settings.local_llm_num_ctx,
+        keep_alive=settings.local_llm_keep_alive,
+        timeout_seconds=settings.local_llm_timeout_seconds,
+        max_output_tokens=max_tokens,
+        enable_thinking=enable_thinking,
+    )
+
+
 def _run_gemini_with_failover(
     client: genai.Client,
     resolved: ChatStreamRequestContext,
@@ -1535,10 +1568,14 @@ def _finalize_sse_done_event(
         else "live_gemini" if used_live_gemini
         else "fallback"
     )
+    telemetry_source = (
+        fast_path_source
+        or ("cache" if cache_hit else ("ollama" if model_used.startswith("ollama/") else "gemini"))
+    )
     runtime_telemetry.record_turn(
         role=resolved.role,
         mode=telemetry_mode,
-        source=fast_path_source or ("cache" if cache_hit else "gemini"),
+        source=telemetry_source,
         model_used=model_used or ("python-0tok" if fast_path_source else "cache-0tok" if cache_hit else "local"),
         latency_ms=latency_ms,
         grounding_checked=grounding_checked,
@@ -1573,6 +1610,12 @@ def generate_chat_sse_stream(
     yield format_sse_event({"status": "thinking"})
 
     api_key = settings.gemini_api_key
+    use_ollama = settings.is_ollama_provider
+    has_live_llm = (
+        bool(settings.local_llm_base_url and settings.local_llm_model)
+        if use_ollama
+        else bool(api_key)
+    )
     is_non_admin = bool(
         (resolved.access_policy is not None and not resolved.access_policy.is_admin)
         or (resolved.access_policy is None and (resolved.role or "user").strip().lower() != "admin")
@@ -1635,7 +1678,7 @@ def generate_chat_sse_stream(
             return
 
     # 1. Conservative deterministic Python fast-path (0 LLM tokens, <2ms) for greetings/counts/verified Q&A/security guards
-    if api_key:
+    if has_live_llm:
         direct_hit = try_direct_fast_answer(
             svc=sheet_service,
             prompt=resolved.prompt,
@@ -1710,7 +1753,7 @@ def generate_chat_sse_stream(
         and reference_docs_service.get_cache_version() == ref_docs_ver_before
     )
     if (
-        api_key
+        has_live_llm
         and versions_stable_for_read
         and norm_q
         and len(norm_q) <= 400
@@ -1719,14 +1762,24 @@ def generate_chat_sse_stream(
         and not resolved.recent_history
         and not resolved.prior_workbook_scopes
     ):
-        eff_model = _resolve_effective_model(
-            resolved, active_workbook_keys=prompt_result.active_workbook_keys
-        )
-        eff_thinking = _resolve_effective_thinking_level(
-            resolved,
-            eff_model,
-            fast_api=eff_model in {FLASH_LITE_MODEL, FLASH_REASONING_MODEL},
-        )
+        if use_ollama:
+            eff_model = f"ollama/{settings.local_llm_model}"
+            eff_thinking = (
+                "high"
+                if resolved.verify_mode
+                else ((resolved.thinking_level or "low").strip().lower() or "low")
+            )
+            cache_fp_seed = f"ollama:{settings.local_llm_base_url}:{settings.local_llm_model}"
+        else:
+            eff_model = _resolve_effective_model(
+                resolved, active_workbook_keys=prompt_result.active_workbook_keys
+            )
+            eff_thinking = _resolve_effective_thinking_level(
+                resolved,
+                eff_model,
+                fast_api=eff_model in {FLASH_LITE_MODEL, FLASH_REASONING_MODEL},
+            )
+            cache_fp_seed = api_key
         perm_fp = (
             resolved.access_policy.fingerprint()
             if resolved.access_policy is not None
@@ -1745,7 +1798,7 @@ def generate_chat_sse_stream(
                 sheet_service.wants_expanded_format(resolved.prompt)
                 or resolved.answer_style == "detailed"
             ),
-            api_key_fingerprint=fingerprint_api_key(api_key),
+            api_key_fingerprint=fingerprint_api_key(cache_fp_seed),
             permission_fingerprint=perm_fp,
         )
         cached_entry = exact_response_cache.get_semantic(cache_key)
@@ -1802,7 +1855,13 @@ def generate_chat_sse_stream(
     used_live_gemini = False
     stream_interrupted = False
     latest_interaction_id: str | None = None
-    model_used_holder: list[str] = [_resolve_effective_model(resolved, active_workbook_keys=prompt_result.active_workbook_keys)]
+    model_used_holder: list[str] = [
+        f"ollama/{settings.local_llm_model}"
+        if use_ollama
+        else _resolve_effective_model(
+            resolved, active_workbook_keys=prompt_result.active_workbook_keys
+        )
+    ]
     tool_call_counter: list[int] = [0]
     followup_stripper = StreamingFollowupStripper()
     skip_llm_followups = bool(
@@ -1823,15 +1882,19 @@ def generate_chat_sse_stream(
         else system_instruction + FOLLOWUP_DIRECTIVE
     )
 
-    if api_key:
+    if has_live_llm:
         try:
-            client = _get_genai_client(api_key)
             _STREAM_META_LOCAL.model_used_holder = model_used_holder
             _STREAM_META_LOCAL.tool_call_counter = tool_call_counter
             try:
-                for visible_text, maybe_id in _run_gemini_with_failover(
-                    client, resolved, live_system_instruction
-                ):
+                live_stream = (
+                    _run_ollama_stream(resolved, live_system_instruction)
+                    if use_ollama
+                    else _run_gemini_with_failover(
+                        _get_genai_client(api_key), resolved, live_system_instruction
+                    )
+                )
+                for visible_text, maybe_id in live_stream:
                     if maybe_id:
                         latest_interaction_id = maybe_id
                     if visible_text:
@@ -1869,7 +1932,8 @@ def generate_chat_sse_stream(
                 _STREAM_META_LOCAL.tool_call_counter = None
         except Exception as exc:
             logger.error(
-                "Gemini stream failed for conversation %s: %s",
+                "%s stream failed for conversation %s: %s",
+                "Ollama" if use_ollama else "Gemini",
                 resolved.conversation_id,
                 type(exc).__name__,
             )
@@ -1883,10 +1947,19 @@ def generate_chat_sse_stream(
                     prior_workbook_scopes=resolved.prior_workbook_scopes,
                     access_policy=resolved.access_policy,
                 )
+                api_notice = (
+                    sanitized_ollama_notice(
+                        exc,
+                        base_url=settings.local_llm_base_url,
+                        model_name=settings.local_llm_model,
+                    )
+                    if use_ollama
+                    else _sanitized_api_notice(exc)
+                )
                 fallback_text = (
                     local_ans
                     if is_chart and ("```chart" in local_ans or "```dashboard" in local_ans)
-                    else (_sanitized_api_notice(exc) + local_ans)
+                    else (api_notice + local_ans)
                 )
                 if firewall is not None:
                     firewall._buffer = ""

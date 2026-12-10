@@ -14,6 +14,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.auth import seed_initial_admin
+from app.config import settings
 from app.database import Base, SessionLocal, engine, ensure_schema_migrations
 from app.hamaka_knowledge import warm_reference_corpus
 from app.knowledge_service import knowledge_service
@@ -139,6 +140,12 @@ def health_check() -> dict[str, Any]:
     return {
         "status": "ok",
         "service": "hamaka-clinical-ai",
+        "llm_provider": settings.llm_provider,
+        "llm_model": (
+            settings.local_llm_model
+            if settings.is_ollama_provider
+            else settings.gemini_model
+        ),
         "connected_sheets": sheet_service.get_cached_workbook_count(),
     }
 
