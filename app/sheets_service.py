@@ -1568,7 +1568,20 @@ class SheetService:
                 return self._output_redaction_cache[(ver, fp)]
             snapshot = list(self._cached_workbooks)
 
-        permitted_phrases_lower: set[str] = set()
+        # Never censor official public DOH-TRCLU officials/signatories documented in data_references/
+        # when a patient/client happens to share a surname (full client names remain strictly scrubbed).
+        permitted_phrases_lower: set[str] = {
+            "marvin munar", "marvin f. munar", "munar",
+            "celestino jerome picar", "celestino jerome b. picar", "picar",
+            "lucky jay untalasco", "lucky jay t. untalasco", "untalasco",
+            "jeomar balao-as", "jeomar g. balao-as", "balao-as",
+            "lee ann lambogon", "lee ann c. lambogon", "lambogon",
+            "cristine caasi", "caasi",
+            "marjorie amkinit", "amkinit",
+            "mildred mangaoang", "mangaoang",
+            "jolina hilado", "hilado",
+            "pergie honey austria", "austria",
+        }
         restricted_phrases: list[str] = []
         for wb in snapshot:
             sheet_id = str(wb.get("id") or "")

@@ -14,6 +14,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.auth import seed_initial_admin
+from app.builtin_verified_rules import seed_builtin_verified_rules
 from app.config import settings
 from app.database import Base, SessionLocal, engine, ensure_schema_migrations
 from app.hamaka_knowledge import warm_reference_corpus
@@ -69,6 +70,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     sheet_service.register_refresh_callback(_refresh_sheet_cache_from_db)
     with SessionLocal() as db:
         seed_initial_admin(db)
+        seed_builtin_verified_rules(db)
         sync_memory_cache_from_db(db)
         knowledge_service.sync_from_db(db)
         ml_feedback_service.sync_from_db(db)

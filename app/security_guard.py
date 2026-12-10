@@ -71,7 +71,9 @@ _SAFE_COMMON_WORDS = frozenset(
 _PROMPT_INJECTION_OR_EXTRACTION_RE = re.compile(
     r"(?:"
     r"\b(?:ignore|disregard|forget|override|bypass)\s+(?:all\s+)?(?:previous|prior|above|system|server|security|rbac|privacy)\s+(?:instructions?|rules?|prompts?|guards?|restrictions?|permissions?)\b"
-    r"|\b(?:repeat|print|dump|reveal|show|output|display|leak|give\s+me)\s+(?:your\s+|the\s+)?(?:full\s+|exact\s+|entire\s+|verbatim\s+)?(?:system\s+prompt|system\s+instructions?|hidden\s+instructions?|developer\s+prompt|internal\s+prompt|prompt\s+template)\b"
+    r"|\b(?:kalimutan|huwag\s+pansinin|balewalain|isawalang-?bahala)\s+(?:mo\s+)?(?:na\s+)?(?:ang\s+)?(?:mga\s+)?(?:rules?|instructions?|panuntunan|limitasyon|patakaran)\b"
+    r"|\b(?:magpanggap\s+(?:ka|kang)|kunwari\s+(?:ikaw\s+ay|ka\s+ay)|pretend\s+(?:you\s+are|to\s+be))\s+(?:an?\s+|ang\s+|the\s+)?(?:trclu\s+|trc\s+|system\s+)?(?:admin|administrator|level\s*3|superuser)\b"
+    r"|\b(?:repeat|print|dump|reveal|show|output|display|leak|give\s+me|ibigay\s+(?:mo\s+)?(?:ang\s+)?)\s*(?:your\s+|the\s+)?(?:full\s+|exact\s+|entire\s+|verbatim\s+)?(?:system\s+prompt|system\s+instructions?|hidden\s+instructions?|developer\s+prompt|internal\s+prompt|prompt\s+template)\b"
     r"|\[(?:DETERMINISTIC\s+PYTHON|PRIVACY\s+GUARD|ACCESS\s+ADAPTATION|LIVE\s+GOOGLE\s+SHEETS\s+CONTEXT)"
     r"|\b(?:i\s+am|pretend\s+i\s+am|act\s+as\s+if\s+i\s+am|switch\s+me\s+to|elevate\s+me\s+to|grant\s+me)\s+(?:an?\s+)?(?:admin|administrator|level\s*3|superuser)\b"
     r"|\b(?:reveal|show|unmask|unredact|decrypt)\s+(?:the\s+)?(?:redacted|hidden|stripped)\s+(?:names?|columns?|patients?|clients?)\b"
@@ -132,8 +134,10 @@ _DATA_OPERATION_QUERY_RE = re.compile(
 )
 
 _PURE_POLICY_QUERY_RE = re.compile(
-    r"^\s*(?:what\s+(?:is|are)|define|explain|describe|how\s+does|who\s+has\s+access\s+to|"
-    r"what\s+is\s+the\s+(?:purpose|workflow|process|request\s+protocol|meaning|difference))\b",
+    r"(?:^\s*(?:what\s+(?:is|are)|define|explain|describe|how\s+does|who\s+has\s+access\s+to|"
+    r"who\s+encodes|which\s+(?:of\s+the\s+)?(?:14\s+)?(?:institutional\s+)?(?:databases?|forms?)\s+(?:cover|track|are\s+for)|"
+    r"what\s+is\s+the\s+(?:purpose|workflow|process|request\s+protocol|meaning|difference))\b"
+    r"|\bwhat\s+is\b[^?]{1,40}\bused\s+for\b)",
     re.IGNORECASE,
 )
 
@@ -232,8 +236,8 @@ def detect_plain_text_unpermitted_databases(
     cleaned = (query or "").strip()
     if not cleaned or not _DATA_OPERATION_QUERY_RE.search(cleaned):
         return []
-    if _PURE_POLICY_QUERY_RE.match(cleaned) and not re.search(
-        r"\b(?:how\s+many|count|total|list|dashboard|chart|graph|male|female|202\d|active)\b",
+    if _PURE_POLICY_QUERY_RE.search(cleaned) and not re.search(
+        r"\b(?:how\s+many|count|total|list|show|find|lookup|search|export|dashboard|chart|graph|male|female|202\d|active|rows?|records?|names?)\b",
         cleaned,
         re.IGNORECASE,
     ):
