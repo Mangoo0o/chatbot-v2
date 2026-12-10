@@ -41,9 +41,11 @@ from app.sheet_analytics import (
     _collect_scope_clients,
     _filter_rows_by_time,
     _normalize_sex,
+    compact_header_label,
     extract_query_time_filter,
     find_latest_encoded_date,
     has_person_identity_for_rows,
+    is_non_empty_entry,
     match_institutional_database,
     resolve_split_name_columns,
     sanitize_prompt_label,
@@ -746,6 +748,328 @@ def _try_exact_single_workbook_count(
     return DirectFastAnswer(
         text=f"There {verb} **{total:,} active {noun}** in {wb_title}{period_suffix}{zero_date_note}.",
         source="python_exact_count",
+        active_workbook_keys=active_keys,
+    )
+
+
+_ADMIN_ROSTER_DISPLAY_CAP = 50
+_ROSTER_TIME_STRIP_RE = re.compile(
+    r"\b(?:in|for|during|of|as\s+of)?\s*(?:(?:last|past|previous|next|within)\s+\d{1,3}\s+(?:days?|weeks?|months?)|q[1-4]\s+20\d{2}|(?:january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)\s+20\d{2}|20\d{2}|today|yesterday|this\s+week|last\s+week|previous\s+week|this\s+month|last\s+month|previous\s+month|this\s+quarter|last\s+quarter|ytd|year[\s-]+to[\s-]+date|this\s+year|last\s+year)\b",
+    re.IGNORECASE,
+)
+_ROSTER_DISQUALIFY_RE = re.compile(
+    r"\b(?:why|explain|analyze|analysis|compare|comparison|versus|vs|trend|trends|forecast|predict|"
+    r"risk|dropout|anomal|outlier|correlat|reconcil|summarize|summary|overview|profile|"
+    r"recommend|diagnos|treatment|symptom|dosage|medication|withdrawal|side\s+effects?|"
+    r"percentage|percent|ratio|rate|average|avg|median|mean|sum|duration|stay|"
+    r"not|hindi|maliban|walang|except|excluding|without|between|after|before|since|until|during|"
+    r"minors?|underage|youth|seniors?|elderly|older|younger|over|under|below|above|"
+    r"stock|stocks|expiring|fee|fees|cost|price|pricelist|magkano|requirements?|policy|steps|"
+    r"phase|province|municipality|city|barangay|address|dorm|dormitory|tab|age|status|service|services|"
+    r"referral|enlist|enlisted|tranche|disposition|category|type|class|reason|remarks?|notes?|"
+    r"maifip|eligib|discount|indigent|chart|graph|plot|dashboard|report|breakdown|"
+    r"all\s+sheets|all\s+workbooks|all\s+databases|each|per|by|and|with)\b",
+    re.IGNORECASE,
+)
+_SIMPLE_ROSTER_QUERY_RE = re.compile(
+    r"^\s*(?:(?:list|show(?:\s+me)?|display|give(?:\s+me)?|name|ilista|ipakita)\s+"
+    r"(?:(?:the|all|a\s+list\s+of|the\s+names\s+of|names\s+of|roster\s+of|ang|mga)\s+)*"
+    r"|(?:who\s+are|sino\s+(?:ang\s+)?(?:mga\s+)?)\s*(?:the\s+|all\s+|mga\s+)*)"
+    r"(?:(?:active|current|enrolled|admitted|registered|listed)\s+)*"
+    r"(?:(?P<sex>males?|females?|men|women|lalaki|babae)\s+)?"
+    r"(?P<noun>patients?|clients?|residents?|pasyente|kliyente|names?|roster|enrollees?)"
+    r"(?:\s+(?:in|on|from|under|for|sa)\s+(?:the\s+)?(?P<scope>[^\s?.,!]+(?:\s+[^\s?.,!]+)*))?\s*\??\s*$",
+    re.IGNORECASE,
+)
+_PERSON_LOOKUP_QUERY_RE = re.compile(
+    r"^\s*(?:(?:find|lookup|look\s+up|search(?:\s+for)?|check(?:\s+(?:the\s+)?(?:record|records|entry|info|profile)\s+(?:of|for))?|hanapin(?:\s+si)?)\s+"
+    r"(?:(?:patient|client|resident|mr\.?|ms\.?|mrs\.?)\s+)?"
+    r"(?P<name>[A-Za-zÀ-ÿ][A-Za-zÀ-ÿ'., -]{2,56}?)"
+    r"(?:\s+(?:in|on|from|under|at|sa)\s+(?:the\s+)?(?P<scope>[^\s?.,!]+(?:\s+[^\s?.,!]+)*))?"
+    r"|is\s+(?:(?:patient|client|resident)\s+)?"
+    r"(?P<is_name>[A-Za-zÀ-ÿ][A-Za-zÀ-ÿ'., -]{2,56}?)\s+"
+    r"(?:admitted|enrolled|listed|registered|active|in|on|at)(?:\s+(?:in|on|from|at)\s+(?:the\s+)?(?P<is_scope>[^\s?.,!]+(?:\s+[^\s?.,!]+)*))?)\s*\??\s*$",
+    re.IGNORECASE,
+)
+_LOOKUP_NON_NAME_WORDS = frozenset(
+    {
+        "all", "any", "the", "my", "our", "their", "active", "current", "total",
+        "patient", "patients", "client", "clients", "resident", "residents",
+        "record", "records", "row", "rows", "entry", "entries", "sheet", "sheets",
+        "workbook", "database", "census", "summary", "report", "chart", "dashboard",
+        "male", "males", "female", "females", "men", "women", "status", "policy",
+        "fee", "fees", "price", "pricelist", "stock", "stocks", "count", "how",
+        "many", "who", "what", "which", "where", "when", "why", "from", "with",
+        "without", "between", "after", "before", "maifip", "eligible", "san",
+        "fernando", "bauang", "la", "union", "residential", "meddetox", "opd",
+        "aftercare", "outpatient", "pharmacy", "konsulta", "yakap", "subcart",
+    }
+)
+
+
+def _format_roster_row_detail(row: dict[str, str], schema: Any, *, names_only: bool) -> str:
+    """Formats a single verified spreadsheet row with verbatim person name and compact fields."""
+    person_name = schema.extract_person_name(row, max_len=64)
+    if not is_non_empty_entry(person_name):
+        return ""
+    if names_only:
+        return f"**{person_name}**"
+    extras: list[str] = []
+    if schema.sex_col:
+        sex_val = sanitize_prompt_label(row.get(schema.sex_col, ""), 24)
+        if is_non_empty_entry(sex_val):
+            extras.append(sex_val)
+    split_cols = resolve_split_name_columns(schema.headers)
+    skip_cols = {"_Tab", "_Anon_Person_Id", schema.primary_name, schema.sex_col} | (
+        {c for c in split_cols if c} if split_cols else set()
+    )
+    for col in schema.headers:
+        if col in skip_cols:
+            continue
+        val = sanitize_prompt_label(row.get(col, ""), 42)
+        if is_non_empty_entry(val):
+            extras.append(f"{compact_header_label(col, 24)}: {val}")
+        if len(extras) >= 4:
+            break
+    return f"**{person_name}** ({' · '.join(extras)})" if extras else f"**{person_name}**"
+
+
+def _try_exact_single_workbook_roster(
+    *,
+    svc: SheetService,
+    role: str,
+    prompt: str,
+    context_tabs: Sequence[str],
+    access_policy: UserSheetAccessPolicy | None = None,
+) -> DirectFastAnswer | None:
+    """Returns verbatim RBAC-filtered person names from Python (0 LLM tokens) for straightforward roster requests."""
+    is_tl = is_tagalog_query(prompt)
+    cleaned_no_mentions = _WHITESPACE_RE.sub(
+        " ", _INLINE_MENTION_RE.sub("", strip_conversational_wrappers(prompt or ""))
+    ).strip()
+    if not cleaned_no_mentions or _ROSTER_DISQUALIFY_RE.search(cleaned_no_mentions):
+        return None
+
+    time_filter = extract_query_time_filter(cleaned_no_mentions)
+    cleaned_for_roster = _ROSTER_TIME_STRIP_RE.sub("", cleaned_no_mentions)
+    cleaned_for_roster = _WHITESPACE_RE.sub(" ", cleaned_for_roster).strip()
+    normalized_for_match = re.sub(
+        r"\s+(?:in|on|from|under|for|sa)\s*[?!., ]*$",
+        "",
+        cleaned_for_roster or cleaned_no_mentions,
+        flags=re.IGNORECASE,
+    ).strip()
+    m = _SIMPLE_ROSTER_QUERY_RE.match(normalized_for_match)
+    if not m:
+        return None
+
+    sex_raw = (m.group("sex") or "").strip().lower()
+    scope_raw = (m.group("scope") or "").strip()
+    resolved = _resolve_single_target_workbook(
+        svc=svc,
+        role=role,
+        prompt=prompt,
+        context_tabs=context_tabs,
+        scope_phrase=scope_raw,
+        access_policy=access_policy,
+    )
+    if resolved is None:
+        return None
+
+    wb, prep = resolved
+    if wb.get("_namesRedacted"):
+        return None
+    schema = prep.schema
+    if not (schema.primary_name or resolve_split_name_columns(schema.headers) is not None):
+        return None
+
+    mention_key = str(wb.get("mentionKey", "")).lower()
+    active_keys = (mention_key,) if mention_key else ()
+    if _has_blocking_pinned_rule(role, frozenset(active_keys), is_count_query=False):
+        return None
+
+    rows = prep.active_rows
+    period_suffix = ""
+    if time_filter.is_active:
+        rows, _ = _filter_rows_by_time(rows, schema.date_cols, time_filter)
+        period_suffix = f" ({time_filter.format_label()})"
+
+    sex_label = ""
+    if sex_raw:
+        if not schema.sex_col:
+            return None
+        target_sex = "Male" if sex_raw in {"male", "males", "men", "lalaki"} else "Female"
+        rows = [r for r in rows if _normalize_sex(str(r.get(schema.sex_col, ""))) == target_sex]
+        sex_label = f"{target_sex.lower()} "
+
+    wb_title = sanitize_prompt_label(wb.get("workbookTitle", "Workbook"), 64) or "Workbook"
+    is_admin = bool(
+        (access_policy is not None and access_policy.is_admin)
+        or (access_policy is None and (role or "user").strip().lower() == "admin")
+    )
+    names_only = bool(wb.get("_namesOnly"))
+    display_cap = _ADMIN_ROSTER_DISPLAY_CAP if is_admin else MAX_NON_ADMIN_NAMED_RECORDS_PER_TURN
+
+    # Deduplicate by normalized person identity while preserving workbook row order
+    unique_entries: list[str] = []
+    seen_keys: set[str] = set()
+    for r in rows:
+        nm = schema.extract_person_name(r, max_len=64)
+        if not is_non_empty_entry(nm):
+            continue
+        norm_key = _normalize_alnum(nm)
+        if norm_key in seen_keys:
+            continue
+        seen_keys.add(norm_key)
+        if len(unique_entries) < display_cap:
+            formatted = _format_roster_row_detail(r, schema, names_only=names_only)
+            if formatted:
+                unique_entries.append(formatted)
+
+    total_unique = len(seen_keys)
+    noun = _entity_noun_for_workbook(wb, total_unique)
+    if total_unique == 0:
+        msg = (
+            f"Walang nahanap na {sex_label}{noun} sa **{wb_title}**{period_suffix}."
+            if is_tl
+            else f"No matching {sex_label}{noun} were found in **{wb_title}**{period_suffix}."
+        )
+        return DirectFastAnswer(
+            text=msg,
+            source="python_roster_lookup",
+            active_workbook_keys=active_keys,
+        )
+
+    shown_count = len(unique_entries)
+    if shown_count < total_unique:
+        if not is_admin:
+            header = (
+                f"Showing the first **{shown_count}** of **{total_unique:,}** {sex_label}{noun} in **{wb_title}**{period_suffix} "
+                f"(non-admin display cap: {MAX_NON_ADMIN_NAMED_RECORDS_PER_TURN} named records per reply under RA 10173):"
+            )
+        else:
+            header = (
+                f"Showing the first **{shown_count}** of **{total_unique:,}** {sex_label}{noun} in **{wb_title}**{period_suffix}:"
+            )
+    else:
+        header = (
+            f"Here are all **{total_unique:,}** {sex_label}{noun} in **{wb_title}**{period_suffix}:"
+        )
+
+    lines = [f"{idx}. {entry}" for idx, entry in enumerate(unique_entries, start=1)]
+    return DirectFastAnswer(
+        text=header + "\n\n" + "\n".join(lines),
+        source="python_roster_lookup",
+        active_workbook_keys=active_keys,
+    )
+
+
+def _try_exact_person_lookup(
+    *,
+    svc: SheetService,
+    role: str,
+    prompt: str,
+    context_tabs: Sequence[str],
+    access_policy: UserSheetAccessPolicy | None = None,
+) -> DirectFastAnswer | None:
+    """Deterministically looks up a specific person name in Python (0 LLM tokens) to prevent fabricated bios."""
+    is_tl = is_tagalog_query(prompt)
+    cleaned_no_mentions = _WHITESPACE_RE.sub(
+        " ", _INLINE_MENTION_RE.sub("", strip_conversational_wrappers(prompt or ""))
+    ).strip()
+    if not cleaned_no_mentions:
+        return None
+    normalized_for_match = re.sub(
+        r"\s+(?:in|on|from|under|at|sa)\s*[?!., ]*$",
+        "",
+        cleaned_no_mentions,
+        flags=re.IGNORECASE,
+    ).strip()
+    m = _PERSON_LOOKUP_QUERY_RE.match(normalized_for_match)
+    if not m:
+        return None
+
+    target_name = (m.group("name") or m.group("is_name") or "").strip(" \t.,?!")
+    scope_raw = (m.group("scope") or m.group("is_scope") or "").strip()
+    name_tokens = [
+        tok for tok in re.findall(r"[a-z0-9]{2,}", target_name.lower())
+    ]
+    if len(name_tokens) < 2 or len(name_tokens) > 4:
+        return None
+    if any(tok in _LOOKUP_NON_NAME_WORDS or tok.isdigit() for tok in name_tokens):
+        return None
+
+    resolved = _resolve_single_target_workbook(
+        svc=svc,
+        role=role,
+        prompt=prompt,
+        context_tabs=context_tabs,
+        scope_phrase=scope_raw,
+        access_policy=access_policy,
+    )
+    if resolved is None:
+        return None
+
+    wb, prep = resolved
+    if wb.get("_namesRedacted"):
+        return None
+    schema = prep.schema
+    if not (schema.primary_name or resolve_split_name_columns(schema.headers) is not None):
+        return None
+
+    mention_key = str(wb.get("mentionKey", "")).lower()
+    active_keys = (mention_key,) if mention_key else ()
+    if _has_blocking_pinned_rule(role, frozenset(active_keys), is_count_query=False):
+        return None
+
+    wb_title = sanitize_prompt_label(wb.get("workbookTitle", "Workbook"), 64) or "Workbook"
+    is_admin = bool(
+        (access_policy is not None and access_policy.is_admin)
+        or (access_policy is None and (role or "user").strip().lower() == "admin")
+    )
+    names_only = bool(wb.get("_namesOnly"))
+    cap = 20 if is_admin else MAX_NON_ADMIN_NAMED_RECORDS_PER_TURN
+
+    matches: list[dict[str, str]] = []
+    for row in prep.active_rows:
+        person_nm = schema.extract_person_name(row, max_len=80).lower()
+        if not person_nm:
+            continue
+        row_tokens = set(re.findall(r"[a-z0-9]{2,}", person_nm))
+        if all(tok in row_tokens or tok in person_nm for tok in name_tokens):
+            matches.append(row)
+
+    safe_target = sanitize_prompt_label(target_name, 64)
+    if not matches:
+        msg = (
+            f"Walang nahanap na record para kay **{safe_target}** sa **{wb_title}** "
+            f"({len(prep.active_rows):,} active records ang sinuri)."
+            if is_tl
+            else f"No matching record for **{safe_target}** was found in **{wb_title}** "
+            f"({len(prep.active_rows):,} active records checked)."
+        )
+        return DirectFastAnswer(
+            text=msg,
+            source="python_person_lookup",
+            active_workbook_keys=active_keys,
+        )
+
+    lines = [
+        f"- {formatted}"
+        for row in matches[:cap]
+        if (formatted := _format_roster_row_detail(row, schema, names_only=names_only))
+    ]
+    more_note = (
+        f" (showing first {len(lines)} of {len(matches):,})"
+        if len(matches) > len(lines)
+        else ""
+    )
+    header = (
+        f"Found **{len(matches):,}** matching record(s) for **{safe_target}** in **{wb_title}**{more_note}:"
+    )
+    return DirectFastAnswer(
+        text=header + "\n\n" + "\n".join(lines),
+        source="python_person_lookup",
         active_workbook_keys=active_keys,
     )
 
@@ -1551,6 +1875,27 @@ def try_direct_fast_answer(
             text=_build_access_summary_answer(svc, role, access_policy, is_tl=is_tl),
             source="access_profile_fast_path",
         )
+
+    # 0d. Deterministic Python roster & person lookup (0 LLM tokens — prevents small local LLMs from inventing names)
+    if not recent_history:
+        roster_hit = _try_exact_single_workbook_roster(
+            svc=svc,
+            role=role,
+            prompt=cleaned,
+            context_tabs=context_tabs,
+            access_policy=access_policy,
+        )
+        if roster_hit is not None:
+            return roster_hit
+        person_hit = _try_exact_person_lookup(
+            svc=svc,
+            role=role,
+            prompt=cleaned,
+            context_tabs=context_tabs,
+            access_policy=access_policy,
+        )
+        if person_hit is not None:
+            return person_hit
 
     if recent_history or svc.wants_expanded_format(bilingual_clean):
         return _try_guard_answer(

@@ -20,12 +20,15 @@ import math
 import os
 import re
 import threading
+import time
 from typing import Any
 
+import httpx
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.ollama_provider import build_ollama_headers
 from app.embedding_cache_store import (
     load_persisted_embeddings,
     load_persisted_embeddings_by_keys,
@@ -256,6 +259,77 @@ _EMBED_DB_BIND: Engine | Connection | None = None
 _CORPUS_INDEX_LOCK = threading.Lock()
 _CORPUS_SPARSE_CACHE: _CorpusSparseIndex | None = None
 _CORPUS_DENSE_CACHE: tuple[str, tuple[tuple[float, ...], ...]] | None = None
+_REAL_HTTPX_CLIENT = httpx.Client
+_OLLAMA_EMBED_COOLDOWN_UNTIL: float = 0.0
+_OLLAMA_EMBED_COOLDOWN_SECONDS = 60.0
+
+
+def _active_embedding_backend() -> tuple[str, str]:
+    """Returns ('ollama', 'ollama:<model>') when Ollama local embeddings are active, else Gemini."""
+    embed_model = (getattr(settings, "local_llm_embed_model", "") or "").strip()
+    if settings.is_ollama_provider and embed_model and settings.local_llm_base_url:
+        return "ollama", f"ollama:{embed_model}"
+    return "gemini", "gemini-embedding-001"
+
+
+def reset_ollama_embed_state() -> None:
+    """Clears Ollama embed cooldown and LRU cache (used in tests and settings reloads)."""
+    global _OLLAMA_EMBED_COOLDOWN_UNTIL
+    with _EMBED_LOCK:
+        _OLLAMA_EMBED_COOLDOWN_UNTIL = 0.0
+        _DENSE_EMBED_CACHE.clear()
+
+
+def _can_call_ollama_embed() -> bool:
+    if os.environ.get("PYTEST_CURRENT_TEST") and httpx.Client is _REAL_HTTPX_CLIENT:
+        return False
+    with _EMBED_LOCK:
+        return time.monotonic() >= _OLLAMA_EMBED_COOLDOWN_UNTIL
+
+
+def _embed_texts_via_ollama(
+    texts: Sequence[str], *, model_name: str
+) -> list[tuple[float, ...]]:
+    """Calls Ollama POST /api/embed with Bearer/Cloudflare auth and fast failure cooldown."""
+    global _OLLAMA_EMBED_COOLDOWN_UNTIL
+    if not texts or not _can_call_ollama_embed():
+        return []
+    url = f"{settings.local_llm_base_url.rstrip('/')}/api/embed"
+    headers = build_ollama_headers(
+        api_key=settings.local_llm_api_key,
+        cf_access_client_id=settings.cf_access_client_id,
+        cf_access_client_secret=settings.cf_access_client_secret,
+    )
+    timeout = httpx.Timeout(connect=3.0, read=12.0, write=5.0, pool=3.0)
+    try:
+        with httpx.Client(timeout=timeout) as client:
+            resp = client.post(
+                url,
+                headers=headers,
+                json={"model": model_name, "input": list(texts)},
+            )
+            resp.raise_for_status()
+            body = resp.json()
+        raw_vecs = body.get("embeddings") if isinstance(body, dict) else None
+        if not isinstance(raw_vecs, list):
+            return []
+        return [
+            tuple(float(v) for v in vec)
+            if isinstance(vec, list) and vec
+            else ()
+            for vec in raw_vecs
+        ]
+    except Exception as exc:
+        with _EMBED_LOCK:
+            _OLLAMA_EMBED_COOLDOWN_UNTIL = (
+                time.monotonic() + _OLLAMA_EMBED_COOLDOWN_SECONDS
+            )
+        logger.debug(
+            "Local Ollama /api/embed unavailable (%s); cooling down %ds and falling back to BM25F",
+            type(exc).__name__,
+            int(_OLLAMA_EMBED_COOLDOWN_SECONDS),
+        )
+        return []
 
 
 def register_embedding_db_bind(db_bind: Engine | Connection | None) -> None:
@@ -267,9 +341,10 @@ def register_embedding_db_bind(db_bind: Engine | Connection | None) -> None:
 
 def hydrate_dense_embedding_cache(db: Session) -> int:
     """Warms the in-memory dense embedding LRU cache from persisted corpus/knowledge vectors."""
+    _backend, model_key = _active_embedding_backend()
     loaded = load_persisted_embeddings(
         db,
-        model_name="gemini-embedding-001",
+        model_name=model_key,
         limit=_MAX_EMBED_CACHE_SIZE,
         corpus_only=True,
     )
@@ -544,6 +619,7 @@ def get_batch_dense_embeddings(
     """Batch-embeds deduplicated texts with RAM LRU + DB lookup + corpus-scoped persistent caching."""
     if not texts:
         return ()
+    backend, model_key = _active_embedding_backend()
     results: list[tuple[float, ...]] = [() for _ in texts]
     key_to_indices: dict[str, list[int]] = {}
     key_to_payload: dict[str, str] = {}
@@ -552,7 +628,7 @@ def get_batch_dense_embeddings(
         cleaned = (raw or "").strip()[:512]
         if not cleaned:
             continue
-        ckey = make_embedding_cache_key("gemini-embedding-001", cleaned.lower())
+        ckey = make_embedding_cache_key(model_key, cleaned.lower())
         hit = _lru_get_embed(ckey)
         if hit is not None:
             results[idx] = hit
@@ -563,12 +639,12 @@ def get_batch_dense_embeddings(
     if not key_to_indices:
         return tuple(results)
 
-    # Check persistent SQLite/PostgreSQL cache on RAM LRU miss before calling Gemini API
+    # Check persistent SQLite/PostgreSQL cache on RAM LRU miss before calling embedding backend
     with _EMBED_LOCK:
         db_bind = _EMBED_DB_BIND
     if db_bind is not None:
         db_hits = load_persisted_embeddings_by_keys(
-            db_bind, list(key_to_indices.keys()), model_name="gemini-embedding-001"
+            db_bind, list(key_to_indices.keys()), model_name=model_key
         )
         for ckey, vec in db_hits.items():
             _lru_put_embed(ckey, vec)
@@ -579,52 +655,80 @@ def get_batch_dense_embeddings(
     if not key_to_indices:
         return tuple(results)
 
-    client = _get_genai_client()
-    if client is None:
-        return tuple(results)
-
     missing_keys = list(key_to_indices.keys())
     missing_payloads = [key_to_payload[k] for k in missing_keys]
     to_persist: list[tuple[str, str, tuple[float, ...]]] = []
-    try:
-        for start in range(0, len(missing_payloads), 64):
-            batch_texts = missing_payloads[start : start + 64]
-            batch_keys = missing_keys[start : start + 64]
-            resp = client.models.embed_content(
-                model="gemini-embedding-001",
-                contents=batch_texts,
-            )
-            emb_list = getattr(resp, "embeddings", None) or []
-            for sub_i, emb in enumerate(emb_list):
-                if sub_i >= len(batch_keys):
-                    break
-                vals = tuple(
-                    float(v) for v in (getattr(emb, "values", None) or ())
+
+    if backend == "ollama":
+        embed_model = (getattr(settings, "local_llm_embed_model", "") or "").strip()
+        for start in range(0, len(missing_payloads), 32):
+            batch_texts = missing_payloads[start : start + 32]
+            batch_keys = missing_keys[start : start + 32]
+            vecs = _embed_texts_via_ollama(batch_texts, model_name=embed_model)
+            if not vecs:
+                break
+            for sub_i, vals in enumerate(vecs):
+                if sub_i >= len(batch_keys) or not vals:
+                    continue
+                ckey = batch_keys[sub_i]
+                for orig_idx in key_to_indices[ckey]:
+                    results[orig_idx] = vals
+                _lru_put_embed(ckey, vals)
+                if corpus_sig:
+                    to_persist.append((ckey, corpus_sig, vals))
+    else:
+        client = _get_genai_client()
+        if client is None:
+            return tuple(results)
+        try:
+            for start in range(0, len(missing_payloads), 64):
+                batch_texts = missing_payloads[start : start + 64]
+                batch_keys = missing_keys[start : start + 64]
+                resp = client.models.embed_content(
+                    model="gemini-embedding-001",
+                    contents=batch_texts,
                 )
-                if vals:
-                    ckey = batch_keys[sub_i]
-                    for orig_idx in key_to_indices[ckey]:
-                        results[orig_idx] = vals
-                    _lru_put_embed(ckey, vals)
-                    if corpus_sig:
-                        to_persist.append((ckey, corpus_sig, vals))
-    except Exception as exc:
-        logger.debug("Batch dense embedding fallback to BM25F: %s", exc)
+                emb_list = getattr(resp, "embeddings", None) or []
+                for sub_i, emb in enumerate(emb_list):
+                    if sub_i >= len(batch_keys):
+                        break
+                    vals = tuple(
+                        float(v) for v in (getattr(emb, "values", None) or ())
+                    )
+                    if vals:
+                        ckey = batch_keys[sub_i]
+                        for orig_idx in key_to_indices[ckey]:
+                            results[orig_idx] = vals
+                        _lru_put_embed(ckey, vals)
+                        if corpus_sig:
+                            to_persist.append((ckey, corpus_sig, vals))
+        except Exception as exc:
+            logger.debug("Batch dense embedding fallback to BM25F: %s", exc)
 
     if to_persist and db_bind is not None:
-        persist_embeddings_batch(db_bind, to_persist, model_name="gemini-embedding-001")
+        persist_embeddings_batch(db_bind, to_persist, model_name=model_key)
     return tuple(results)
 
 
 def get_query_dense_embedding(text: str) -> tuple[float, ...]:
-    """Fetches and RAM-LRU-caches a single query embedding via `gemini-embedding-001` (ephemeral, never bloats DB)."""
+    """Fetches and RAM-LRU-caches a single query embedding via local Ollama or Gemini."""
     cleaned = (text or "").strip()[:512]
     if not cleaned:
         return ()
-    ckey = make_embedding_cache_key("gemini-embedding-001", cleaned.lower())
+    backend, model_key = _active_embedding_backend()
+    ckey = make_embedding_cache_key(model_key, cleaned.lower())
     hit = _lru_get_embed(ckey)
     if hit is not None:
         return hit
+
+    if backend == "ollama":
+        embed_model = (getattr(settings, "local_llm_embed_model", "") or "").strip()
+        vecs = _embed_texts_via_ollama([cleaned], model_name=embed_model)
+        if vecs and vecs[0]:
+            _lru_put_embed(ckey, vecs[0])
+            return vecs[0]
+        return ()
+
     client = _get_genai_client()
     if client is None:
         return ()

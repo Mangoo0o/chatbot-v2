@@ -95,6 +95,8 @@ class Settings:
     cf_access_client_id: str = ""
     cf_access_client_secret: str = ""
     local_llm_fallback_to_gemini: bool = False
+    local_llm_embed_model: str = "nomic-embed-text"
+    local_llm_enable_tools: bool = True
 
     @property
     def is_ollama_provider(self) -> bool:
@@ -159,6 +161,14 @@ def load_settings() -> Settings:
         cf_access_client_secret=os.getenv("CF_ACCESS_CLIENT_SECRET", "").strip(),
         local_llm_fallback_to_gemini=_parse_bool_env(
             "LOCAL_LLM_FALLBACK_TO_GEMINI", default=False
+        ),
+        local_llm_embed_model=(
+            os.getenv("LOCAL_LLM_EMBED_MODEL", "nomic-embed-text").strip()
+            if os.getenv("LOCAL_LLM_EMBED_MODEL") is not None
+            else "nomic-embed-text"
+        ),
+        local_llm_enable_tools=_parse_bool_env(
+            "LOCAL_LLM_ENABLE_TOOLS", default=True
         ),
     )
 

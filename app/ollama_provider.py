@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 import json
 import logging
@@ -19,6 +19,43 @@ _CLOSE_THINK_TAG = "</think>"
 _DEFAULT_KEEPALIVE_INTERVAL_SECONDS = 15.0
 _TUNNEL_OFFLINE_HTTP_STATUSES = frozenset({502, 503, 504, 520, 521, 522, 523, 524, 530})
 _THINK_PARAM_MODEL_PREFIXES = ("qwen3", "deepseek-r1", "qwq")
+_NON_TOOL_MODELS_LOCK = threading.Lock()
+_NON_TOOL_MODELS: set[str] = set()
+
+ToolExecutorFn = Callable[[str, dict[str, Any] | str | None], dict[str, Any]]
+
+
+def clear_non_tool_models_cache() -> None:
+    """Clears the cached set of Ollama models that rejected tool schemas (used in tests)."""
+    with _NON_TOOL_MODELS_LOCK:
+        _NON_TOOL_MODELS.clear()
+
+
+def is_model_tool_capable(model_name: str) -> bool:
+    """Returns False if this model previously returned HTTP 400 'does not support tools'."""
+    key = (model_name or "").strip().lower()
+    with _NON_TOOL_MODELS_LOCK:
+        return key not in _NON_TOOL_MODELS
+
+
+def _mark_non_tool_model(model_name: str) -> None:
+    key = (model_name or "").strip().lower()
+    if key:
+        with _NON_TOOL_MODELS_LOCK:
+            _NON_TOOL_MODELS.add(key)
+
+
+def _is_unsupported_tools_error(exc: httpx.HTTPStatusError, raw_body: str = "") -> bool:
+    if exc.response.status_code != 400:
+        return False
+    body = raw_body
+    if not body:
+        try:
+            body = exc.response.text or ""
+        except Exception:
+            body = ""
+    low = body.lower()
+    return "tool" in low and ("not support" in low or "unsupported" in low or "invalid" in low)
 
 
 @dataclass(frozen=True)
@@ -193,77 +230,186 @@ def _iter_ollama_visible_chunks(
     payload: dict[str, Any],
     timeout_seconds: float,
     cancel_event: threading.Event,
+    tool_executor: ToolExecutorFn | None = None,
+    max_tool_rounds: int = 3,
+    tool_call_counter: list[int] | None = None,
 ) -> Iterator[str]:
-    """Streams visible text chunks from Ollama /api/chat with thinking suppression and atomic fence buffering."""
+    """Streams visible text chunks from Ollama /api/chat with tool-call looping, thinking suppression, and atomic fence buffering."""
     timeout = httpx.Timeout(
         connect=10.0,
         read=float(timeout_seconds),
         write=30.0,
         pool=10.0,
     )
-    think_stripper = StreamingThinkTagStripper()
-    fence_buffer: list[str] = []
-    pending_ticks = ""
-    in_open_fence = False
+    model_name = str(payload.get("model") or "")
+    current_payload: dict[str, Any] = {
+        **payload,
+        "messages": list(payload.get("messages") or []),
+    }
 
     with httpx.Client(timeout=timeout) as client:
-        with client.stream("POST", url, headers=headers, json=payload) as response:
-            response.raise_for_status()
-            for raw_line in response.iter_lines():
-                if cancel_event.is_set():
-                    return
-                line = raw_line.strip()
-                if not line:
-                    continue
-                try:
-                    event = json.loads(line)
-                except json.JSONDecodeError:
-                    logger.debug("Skipping non-JSON Ollama stream line")
-                    continue
+        rounds_remaining = max(1, int(max_tool_rounds) + 1)
+        while rounds_remaining > 0:
+            rounds_remaining -= 1
+            think_stripper = StreamingThinkTagStripper()
+            fence_buffer: list[str] = []
+            pending_ticks = ""
+            in_open_fence = False
+            pending_tool_calls: list[dict[str, Any]] = []
+            emitted_any_text = False
 
-                if isinstance(event, dict) and event.get("error"):
-                    raise RuntimeError("Ollama upstream stream error")
+            try:
+                with client.stream(
+                    "POST", url, headers=headers, json=current_payload
+                ) as response:
+                    if response.status_code == 400 and "tools" in current_payload:
+                        err_body = ""
+                        try:
+                            err_body = response.read().decode("utf-8", errors="replace")
+                        except Exception:
+                            err_body = ""
+                        try:
+                            response.raise_for_status()
+                        except httpx.HTTPStatusError as exc:
+                            if _is_unsupported_tools_error(exc, err_body):
+                                _mark_non_tool_model(model_name)
+                                logger.info(
+                                    "Ollama model '%s' does not support native tools; retrying cleanly without tools.",
+                                    model_name,
+                                )
+                                current_payload = {
+                                    k: v
+                                    for k, v in current_payload.items()
+                                    if k != "tools"
+                                }
+                                rounds_remaining = 1
+                                continue
+                            raise
+                    else:
+                        response.raise_for_status()
 
-                msg = event.get("message") if isinstance(event, dict) else None
-                # Explicitly ignore msg.get("thinking") so internal reasoning never leaks
-                raw_content = (
-                    msg.get("content", "") if isinstance(msg, dict) else ""
+                    for raw_line in response.iter_lines():
+                        if cancel_event.is_set():
+                            return
+                        line = raw_line.strip()
+                        if not line:
+                            continue
+                        try:
+                            event = json.loads(line)
+                        except json.JSONDecodeError:
+                            logger.debug("Skipping non-JSON Ollama stream line")
+                            continue
+
+                        if isinstance(event, dict) and event.get("error"):
+                            raise RuntimeError("Ollama upstream stream error")
+
+                        msg = event.get("message") if isinstance(event, dict) else None
+                        if isinstance(msg, dict) and msg.get("tool_calls"):
+                            raw_tcs = msg.get("tool_calls")
+                            if isinstance(raw_tcs, list):
+                                pending_tool_calls.extend(
+                                    tc for tc in raw_tcs if isinstance(tc, dict)
+                                )
+
+                        # Explicitly ignore msg.get("thinking") so internal reasoning never leaks
+                        raw_content = (
+                            msg.get("content", "") if isinstance(msg, dict) else ""
+                        )
+                        if not isinstance(raw_content, str) or not raw_content:
+                            if isinstance(event, dict) and event.get("done"):
+                                break
+                            continue
+
+                        visible_text = think_stripper.process_chunk(raw_content)
+                        if not visible_text:
+                            continue
+
+                        chunk_text = pending_ticks + visible_text
+                        pending_ticks = ""
+                        if not in_open_fence and "```" not in chunk_text:
+                            if chunk_text.endswith("``"):
+                                pending_ticks = "``"
+                                chunk_text = chunk_text[:-2]
+                            elif chunk_text.endswith("`"):
+                                pending_ticks = "`"
+                                chunk_text = chunk_text[:-1]
+                            if chunk_text:
+                                emitted_any_text = True
+                                yield chunk_text
+                            continue
+
+                        fence_buffer.append(chunk_text)
+                        joined_fence = "".join(fence_buffer)
+                        if joined_fence.count("```") % 2 == 1:
+                            in_open_fence = True
+                            continue
+                        in_open_fence = False
+                        fence_buffer.clear()
+                        emitted_any_text = True
+                        yield joined_fence
+            except httpx.HTTPStatusError as exc:
+                if "tools" in current_payload and _is_unsupported_tools_error(exc):
+                    _mark_non_tool_model(model_name)
+                    current_payload = {
+                        k: v for k, v in current_payload.items() if k != "tools"
+                    }
+                    rounds_remaining = 1
+                    continue
+                raise
+
+            flushed_think = think_stripper.flush()
+            tail = "".join(fence_buffer) + pending_ticks + flushed_think
+            if tail:
+                emitted_any_text = True
+                yield tail
+
+            if (
+                pending_tool_calls
+                and tool_executor is not None
+                and rounds_remaining > 0
+                and not emitted_any_text
+            ):
+                next_messages = list(current_payload["messages"])
+                next_messages.append(
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": pending_tool_calls,
+                    }
                 )
-                if not isinstance(raw_content, str) or not raw_content:
-                    if isinstance(event, dict) and event.get("done"):
-                        break
-                    continue
-
-                visible_text = think_stripper.process_chunk(raw_content)
-                if not visible_text:
-                    continue
-
-                chunk_text = pending_ticks + visible_text
-                pending_ticks = ""
-                if not in_open_fence and "```" not in chunk_text:
-                    if chunk_text.endswith("``"):
-                        pending_ticks = "``"
-                        chunk_text = chunk_text[:-2]
-                    elif chunk_text.endswith("`"):
-                        pending_ticks = "`"
-                        chunk_text = chunk_text[:-1]
-                    if chunk_text:
-                        yield chunk_text
-                    continue
-
-                fence_buffer.append(chunk_text)
-                joined_fence = "".join(fence_buffer)
-                if joined_fence.count("```") % 2 == 1:
-                    in_open_fence = True
-                    continue
-                in_open_fence = False
-                fence_buffer.clear()
-                yield joined_fence
-
-    flushed_think = think_stripper.flush()
-    tail = "".join(fence_buffer) + pending_ticks + flushed_think
-    if tail:
-        yield tail
+                for tc in pending_tool_calls[:4]:
+                    fn = tc.get("function") if isinstance(tc, dict) else None
+                    if not isinstance(fn, dict):
+                        continue
+                    t_name = str(fn.get("name") or "").strip()
+                    t_args = fn.get("arguments")
+                    if not t_name:
+                        continue
+                    try:
+                        tool_res = tool_executor(t_name, t_args)
+                    except Exception as tool_exc:
+                        logger.warning(
+                            "Ollama tool '%s' execution failed: %s",
+                            t_name,
+                            type(tool_exc).__name__,
+                        )
+                        tool_res = {"error": f"Tool '{t_name}' execution failed."}
+                    if tool_call_counter is not None:
+                        tool_call_counter[0] += 1
+                    next_messages.append(
+                        {
+                            "role": "tool",
+                            "content": json.dumps(
+                                tool_res, ensure_ascii=False, default=str
+                            )[:8000],
+                        }
+                    )
+                current_payload = {**current_payload, "messages": next_messages}
+                if rounds_remaining == 1:
+                    # Force final plain-text answer on the last round
+                    current_payload.pop("tools", None)
+                continue
+            break
 
 
 def stream_ollama_chat(
@@ -281,8 +427,12 @@ def stream_ollama_chat(
     cf_access_client_secret: str = "",
     enable_thinking: bool = False,
     keepalive_interval_seconds: float = _DEFAULT_KEEPALIVE_INTERVAL_SECONDS,
+    tools: Sequence[dict[str, Any]] | None = None,
+    tool_executor: ToolExecutorFn | None = None,
+    max_tool_rounds: int = 3,
+    tool_call_counter: list[int] | None = None,
 ) -> Iterator[OllamaStreamEvent]:
-    """Streams Ollama /api/chat events with SSE keepalive pings during slow prompt prefill."""
+    """Streams Ollama /api/chat events with optional tool calling and SSE keepalive pings during slow prompt prefill."""
     url = f"{base_url.rstrip('/')}/api/chat"
     headers = build_ollama_headers(
         api_key=api_key,
@@ -303,6 +453,8 @@ def stream_ollama_chat(
     }
     if _supports_think_param(model_name):
         payload["think"] = bool(enable_thinking)
+    if tools and tool_executor is not None and is_model_tool_capable(model_name):
+        payload["tools"] = list(tools)
 
     item_queue: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=64)
     cancel_event = threading.Event()
@@ -324,6 +476,9 @@ def stream_ollama_chat(
                 payload=payload,
                 timeout_seconds=timeout_seconds,
                 cancel_event=cancel_event,
+                tool_executor=tool_executor,
+                max_tool_rounds=max_tool_rounds,
+                tool_call_counter=tool_call_counter,
             ):
                 if not _put_or_cancel(("text", chunk)):
                     return

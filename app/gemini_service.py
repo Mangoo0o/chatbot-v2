@@ -33,11 +33,19 @@ from app.followup_extractor import (
 from app.knowledge_service import knowledge_service
 from app.ml_types import sanitize_cell_label
 from app.numeric_verifier import NumericVerificationResult, verify_numeric_grounding
+from app.ollama_grounding import (
+    NameGroundingResult,
+    collect_permitted_sheet_names,
+    prepare_ollama_system_instruction,
+    verify_ollama_grounded_names,
+)
 from app.ollama_provider import (
     OllamaStreamEvent,
+    is_model_tool_capable,
     sanitized_ollama_notice,
     stream_ollama_chat,
 )
+from app.ollama_tools import build_ollama_tools, execute_ollama_tool
 from app.python_query_tool import (
     build_sheet_analytics_tool,
     generate_contextual_followups,
@@ -1214,10 +1222,37 @@ def _run_ollama_stream(
         effective_model=settings.local_llm_model,
         effective_thinking=req_thinking or "low",
     )
+    use_tools = bool(
+        getattr(settings, "local_llm_enable_tools", True)
+        and is_model_tool_capable(settings.local_llm_model)
+    )
+    grounded_instruction = prepare_ollama_system_instruction(
+        system_instruction=system_instruction,
+        prompt=user_text,
+        role=resolved.role,
+        access_policy=resolved.access_policy,
+        active_workbook_keys=resolved.active_workbook_keys,
+        svc=sheet_service,
+        num_ctx=settings.local_llm_num_ctx,
+        max_output_tokens=max_tokens,
+        recent_history=resolved.recent_history,
+        tools_enabled=use_tools,
+    )
+    tool_call_counter = getattr(_STREAM_META_LOCAL, "tool_call_counter", None)
+
+    def _run_tool(tool_name: str, tool_args: dict[str, Any] | str | None) -> dict[str, Any]:
+        return execute_ollama_tool(
+            tool_name=tool_name,
+            arguments=tool_args,
+            svc=sheet_service,
+            role=resolved.role,
+            access_policy=resolved.access_policy,
+        )
+
     yield from stream_ollama_chat(
         base_url=settings.local_llm_base_url,
         model_name=settings.local_llm_model,
-        system_instruction=system_instruction,
+        system_instruction=grounded_instruction,
         alternating_turns=turns,
         num_ctx=settings.local_llm_num_ctx,
         keep_alive=settings.local_llm_keep_alive,
@@ -1227,6 +1262,9 @@ def _run_ollama_stream(
         cf_access_client_id=settings.cf_access_client_id,
         cf_access_client_secret=settings.cf_access_client_secret,
         enable_thinking=enable_thinking,
+        tools=build_ollama_tools() if use_tools else None,
+        tool_executor=_run_tool if use_tools else None,
+        tool_call_counter=tool_call_counter,
     )
 
 
@@ -1457,6 +1495,7 @@ def _finalize_sse_done_event(
     latency_ms: int = 0,
     tool_calls: int = 0,
     override_followups: Sequence[str] | None = None,
+    name_grounding: NameGroundingResult | None = None,
 ) -> str:
     """Runs knowledge/trace/persistence callbacks and builds the terminal SSE done frame."""
     if record_usage and matched_knowledge_ids and resolved.on_knowledge_used is not None:
@@ -1499,7 +1538,13 @@ def _finalize_sse_done_event(
     )
     grounding_checked = False
     grounding_passed = True
-    if fast_path_source in {"python_exact_count", "python_dashboard", "python_single_chart"}:
+    if fast_path_source in {
+        "python_exact_count",
+        "python_dashboard",
+        "python_single_chart",
+        "python_roster_lookup",
+        "python_person_lookup",
+    }:
         grounding_checked = True
         grounding_passed = True
         done_payload["numeric_grounding"] = NumericVerificationResult(
@@ -1525,6 +1570,13 @@ def _finalize_sse_done_event(
                 safe_conv_id,
                 safe_claims,
             )
+
+    if name_grounding is not None:
+        done_payload["name_grounding"] = name_grounding.to_dict()
+        if not name_grounding.passed:
+            grounding_checked = True
+            grounding_passed = False
+            done_payload["grounding_passed"] = False
 
     follow_ups = (
         list(override_followups)
@@ -2082,6 +2134,39 @@ def generate_chat_sse_stream(
         )
 
     full_text = "".join(accumulated_text)
+    name_grounding_result: NameGroundingResult | None = None
+    if (
+        use_ollama
+        and used_live_gemini
+        and model_used_holder[0].startswith("ollama/")
+        and prompt_result.active_workbook_keys
+        and full_text.strip()
+    ):
+        permitted_names, is_redacted_scope = collect_permitted_sheet_names(
+            svc=sheet_service,
+            role=resolved.role,
+            access_policy=resolved.access_policy,
+            active_workbook_keys=prompt_result.active_workbook_keys,
+        )
+        if permitted_names or is_redacted_scope:
+            name_grounding_result = verify_ollama_grounded_names(
+                answer_text=full_text,
+                allowed_names=permitted_names,
+                allowed_text=system_instruction,
+                is_redacted_scope=is_redacted_scope,
+            )
+            if not name_grounding_result.passed and name_grounding_result.warning_footnote:
+                accumulated_text.append(name_grounding_result.warning_footnote)
+                yield format_sse_event(
+                    {"type": "text", "content": name_grounding_result.warning_footnote}
+                )
+                full_text = "".join(accumulated_text)
+                logger.warning(
+                    "Local Ollama name grounding flagged %d unverified name(s) in %s",
+                    len(name_grounding_result.unverified_names),
+                    sanitize_cell_label(resolved.conversation_id, 64),
+                )
+
     extracted_override: list[str] | None = None
     if used_live_gemini and followup_stripper.saw_marker:
         extracted_override = filter_followups_for_answer(
@@ -2103,6 +2188,7 @@ def generate_chat_sse_stream(
         and versions_still_stable
         and used_live_gemini
         and not stream_interrupted
+        and (name_grounding_result is None or name_grounding_result.passed)
         and full_text.strip()
     ):
         exact_response_cache.put(
@@ -2131,4 +2217,5 @@ def generate_chat_sse_stream(
         latency_ms=int((time.monotonic() - started_at) * 1000),
         tool_calls=tool_call_counter[0],
         override_followups=extracted_override,
+        name_grounding=name_grounding_result,
     )

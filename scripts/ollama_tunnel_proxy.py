@@ -32,6 +32,7 @@ UPSTREAM_TIMEOUT_SECONDS = 300.0
 ALLOWED_ENDPOINTS: frozenset[tuple[str, str]] = frozenset(
     {
         ("POST", "/api/chat"),
+        ("POST", "/api/embed"),
         ("GET", "/api/tags"),
     }
 )
