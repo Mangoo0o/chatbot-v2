@@ -33,7 +33,11 @@ from app.followup_extractor import (
 from app.knowledge_service import knowledge_service
 from app.ml_types import sanitize_cell_label
 from app.numeric_verifier import NumericVerificationResult, verify_numeric_grounding
-from app.ollama_service import sanitized_ollama_notice, stream_ollama_chat
+from app.ollama_provider import (
+    OllamaStreamEvent,
+    sanitized_ollama_notice,
+    stream_ollama_chat,
+)
 from app.python_query_tool import (
     build_sheet_analytics_tool,
     generate_contextual_followups,
@@ -1194,8 +1198,8 @@ _STREAM_META_LOCAL = threading.local()
 def _run_ollama_stream(
     resolved: ChatStreamRequestContext,
     system_instruction: str,
-) -> Iterator[tuple[str | None, str | None]]:
-    """Streams visible tokens from the configured local/LAN Ollama server."""
+) -> Iterator[OllamaStreamEvent]:
+    """Streams visible tokens and keepalive pings from the configured local/tunnel Ollama server."""
     slash_parsed = parse_slash_command(resolved.prompt)
     user_text = (
         slash_parsed.expanded_prompt
@@ -1219,6 +1223,9 @@ def _run_ollama_stream(
         keep_alive=settings.local_llm_keep_alive,
         timeout_seconds=settings.local_llm_timeout_seconds,
         max_output_tokens=max_tokens,
+        api_key=settings.local_llm_api_key,
+        cf_access_client_id=settings.cf_access_client_id,
+        cf_access_client_secret=settings.cf_access_client_secret,
         enable_thinking=enable_thinking,
     )
 
@@ -1769,7 +1776,10 @@ def generate_chat_sse_stream(
                 if resolved.verify_mode
                 else ((resolved.thinking_level or "low").strip().lower() or "low")
             )
-            cache_fp_seed = f"ollama:{settings.local_llm_base_url}:{settings.local_llm_model}"
+            cache_fp_seed = (
+                f"ollama:{settings.local_llm_base_url}:{settings.local_llm_model}:"
+                f"{settings.local_llm_num_ctx}"
+            )
         else:
             eff_model = _resolve_effective_model(
                 resolved, active_workbook_keys=prompt_result.active_workbook_keys
@@ -1883,60 +1893,133 @@ def generate_chat_sse_stream(
     )
 
     if has_live_llm:
+        def _consume_visible_chunk(visible_text: str) -> str:
+            fw_chunk = (
+                firewall.process_chunk(visible_text)
+                if firewall is not None
+                else visible_text
+            )
+            return followup_stripper.process_chunk(fw_chunk) if fw_chunk else ""
+
+        def _flush_stream_buffers() -> list[str]:
+            emitted_frames: list[str] = []
+            if firewall is not None:
+                flushed_fw = firewall.flush()
+                if flushed_fw:
+                    out_fw = followup_stripper.process_chunk(flushed_fw)
+                    if out_fw:
+                        accumulated_text.append(out_fw)
+                        emitted_frames.append(
+                            format_sse_event({"type": "text", "content": out_fw})
+                        )
+            flushed_fu = followup_stripper.flush()
+            if flushed_fu:
+                accumulated_text.append(flushed_fu)
+                emitted_frames.append(
+                    format_sse_event({"type": "text", "content": flushed_fu})
+                )
+            return emitted_frames
+
+        active_exc: Exception | None = None
+        fallback_to_gemini_failed = False
         try:
             _STREAM_META_LOCAL.model_used_holder = model_used_holder
             _STREAM_META_LOCAL.tool_call_counter = tool_call_counter
             try:
-                live_stream = (
-                    _run_ollama_stream(resolved, live_system_instruction)
-                    if use_ollama
-                    else _run_gemini_with_failover(
+                if use_ollama:
+                    for ollama_event in _run_ollama_stream(
+                        resolved, live_system_instruction
+                    ):
+                        if ollama_event.kind == "keepalive":
+                            yield format_sse_event({"status": "thinking"})
+                            continue
+                        if ollama_event.text:
+                            used_live_gemini = True
+                            out_chunk = _consume_visible_chunk(ollama_event.text)
+                            if out_chunk:
+                                accumulated_text.append(out_chunk)
+                                yield format_sse_event(
+                                    {"type": "text", "content": out_chunk}
+                                )
+                else:
+                    for visible_text, maybe_id in _run_gemini_with_failover(
                         _get_genai_client(api_key), resolved, live_system_instruction
-                    )
-                )
-                for visible_text, maybe_id in live_stream:
-                    if maybe_id:
-                        latest_interaction_id = maybe_id
-                    if visible_text:
-                        used_live_gemini = True
-                        fw_chunk = (
-                            firewall.process_chunk(visible_text)
-                            if firewall is not None
-                            else visible_text
-                        )
-                        out_chunk = (
-                            followup_stripper.process_chunk(fw_chunk) if fw_chunk else ""
-                        )
-                        if out_chunk:
-                            accumulated_text.append(out_chunk)
-                            yield format_sse_event(
-                                {"type": "text", "content": out_chunk}
-                            )
-                if firewall is not None:
-                    flushed_fw = firewall.flush()
-                    if flushed_fw:
-                        out_fw = followup_stripper.process_chunk(flushed_fw)
-                        if out_fw:
-                            accumulated_text.append(out_fw)
-                            yield format_sse_event(
-                                {"type": "text", "content": out_fw}
-                            )
-                flushed_fu = followup_stripper.flush()
-                if flushed_fu:
-                    accumulated_text.append(flushed_fu)
-                    yield format_sse_event(
-                        {"type": "text", "content": flushed_fu}
-                    )
+                    ):
+                        if maybe_id:
+                            latest_interaction_id = maybe_id
+                        if visible_text:
+                            used_live_gemini = True
+                            out_chunk = _consume_visible_chunk(visible_text)
+                            if out_chunk:
+                                accumulated_text.append(out_chunk)
+                                yield format_sse_event(
+                                    {"type": "text", "content": out_chunk}
+                                )
+                for flush_frame in _flush_stream_buffers():
+                    yield flush_frame
             finally:
                 _STREAM_META_LOCAL.model_used_holder = None
                 _STREAM_META_LOCAL.tool_call_counter = None
         except Exception as exc:
+            active_exc = exc
             logger.error(
                 "%s stream failed for conversation %s: %s",
                 "Ollama" if use_ollama else "Gemini",
                 resolved.conversation_id,
                 type(exc).__name__,
             )
+            if (
+                use_ollama
+                and not accumulated_text
+                and settings.local_llm_fallback_to_gemini
+                and api_key
+            ):
+                logger.warning(
+                    "Local Ollama failed (%s) for %s; falling back to Gemini API",
+                    type(exc).__name__,
+                    resolved.conversation_id,
+                )
+                if firewall is not None:
+                    firewall._buffer = ""
+                followup_stripper = StreamingFollowupStripper()
+                model_used_holder[0] = _resolve_effective_model(
+                    resolved, active_workbook_keys=prompt_result.active_workbook_keys
+                )
+                try:
+                    _STREAM_META_LOCAL.model_used_holder = model_used_holder
+                    _STREAM_META_LOCAL.tool_call_counter = tool_call_counter
+                    try:
+                        for visible_text, maybe_id in _run_gemini_with_failover(
+                            _get_genai_client(api_key),
+                            resolved,
+                            live_system_instruction,
+                        ):
+                            if maybe_id:
+                                latest_interaction_id = maybe_id
+                            if visible_text:
+                                used_live_gemini = True
+                                out_chunk = _consume_visible_chunk(visible_text)
+                                if out_chunk:
+                                    accumulated_text.append(out_chunk)
+                                    yield format_sse_event(
+                                        {"type": "text", "content": out_chunk}
+                                    )
+                        for flush_frame in _flush_stream_buffers():
+                            yield flush_frame
+                        active_exc = None
+                    finally:
+                        _STREAM_META_LOCAL.model_used_holder = None
+                        _STREAM_META_LOCAL.tool_call_counter = None
+                except Exception as gemini_exc:
+                    fallback_to_gemini_failed = True
+                    active_exc = gemini_exc
+                    logger.error(
+                        "Gemini fallback stream also failed for %s: %s",
+                        resolved.conversation_id,
+                        type(gemini_exc).__name__,
+                    )
+
+        if active_exc is not None:
             if not accumulated_text:
                 is_chart = sheet_service.is_chart_request(resolved.prompt)
                 local_ans = _build_local_sheet_answer(
@@ -1948,13 +2031,9 @@ def generate_chat_sse_stream(
                     access_policy=resolved.access_policy,
                 )
                 api_notice = (
-                    sanitized_ollama_notice(
-                        exc,
-                        base_url=settings.local_llm_base_url,
-                        model_name=settings.local_llm_model,
-                    )
-                    if use_ollama
-                    else _sanitized_api_notice(exc)
+                    sanitized_ollama_notice(active_exc)
+                    if (use_ollama and not fallback_to_gemini_failed)
+                    else _sanitized_api_notice(active_exc)
                 )
                 fallback_text = (
                     local_ans
@@ -1970,17 +2049,8 @@ def generate_chat_sse_stream(
                 )
             else:
                 stream_interrupted = True
-                if firewall is not None:
-                    flushed = firewall.flush()
-                    if flushed:
-                        out_fw = followup_stripper.process_chunk(flushed)
-                        if out_fw:
-                            accumulated_text.append(out_fw)
-                            yield format_sse_event({"type": "text", "content": out_fw})
-                flushed_tail = followup_stripper.flush()
-                if flushed_tail:
-                    accumulated_text.append(flushed_tail)
-                    yield format_sse_event({"type": "text", "content": flushed_tail})
+                for flush_frame in _flush_stream_buffers():
+                    yield flush_frame
                 notice = "\n\n*(Stream interrupted; partial response shown above.)*"
                 accumulated_text.append(notice)
                 yield format_sse_event({"type": "text", "content": notice})

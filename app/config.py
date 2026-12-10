@@ -24,13 +24,25 @@ def _normalize_database_url(raw_url: str) -> str:
 
 
 def _normalize_local_llm_base_url(raw_url: str) -> str:
-    """Normalizes and validates the local Ollama base URL."""
+    """Normalizes and validates the local/tunnel Ollama base URL (http:// or https:// only)."""
     cleaned = (raw_url or "").strip().rstrip("/")
     if not cleaned:
-        return "http://127.0.0.1:11434"
-    if not cleaned.startswith(("http://", "https://")):
-        return "http://127.0.0.1:11434"
+        return "http://localhost:11434"
+    lowered = cleaned.lower()
+    if not (lowered.startswith("http://") or lowered.startswith("https://")):
+        return "http://localhost:11434"
+    # Reject scheme-only strings like "https://" with no host
+    scheme_end = cleaned.find("://") + 3
+    if not cleaned[scheme_end:].strip("/"):
+        return "http://localhost:11434"
     return cleaned
+
+
+def _parse_bool_env(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name, "").strip().lower()
+    if not raw:
+        return default
+    return raw in {"1", "true", "yes", "on"}
 
 
 def _parse_int_env(name: str, default: int, *, minimum: int, maximum: int) -> int:
@@ -74,15 +86,19 @@ class Settings:
     admin_email: str
     admin_password: str
     llm_provider: str = "gemini"
-    local_llm_base_url: str = "http://127.0.0.1:11434"
-    local_llm_model: str = "qwen3:8b"
+    local_llm_base_url: str = "http://localhost:11434"
+    local_llm_model: str = "gemma3:4b"
     local_llm_num_ctx: int = 8192
-    local_llm_keep_alive: str = "15m"
-    local_llm_timeout_seconds: float = 180.0
+    local_llm_keep_alive: str = "5m"
+    local_llm_timeout_seconds: float = 120.0
+    local_llm_api_key: str = ""
+    cf_access_client_id: str = ""
+    cf_access_client_secret: str = ""
+    local_llm_fallback_to_gemini: bool = False
 
     @property
     def is_ollama_provider(self) -> bool:
-        """Returns True when the active LLM backend is local/LAN Ollama."""
+        """Returns True when the active LLM backend is local/tunnel Ollama."""
         return (self.llm_provider or "gemini").strip().lower() == "ollama"
 
 
@@ -97,6 +113,12 @@ def load_settings() -> Settings:
     raw_provider = os.getenv("LLM_PROVIDER", "gemini").strip().lower()
     llm_provider = (
         raw_provider if raw_provider in ALLOWED_LLM_PROVIDERS else "gemini"
+    )
+    raw_keep_alive = os.getenv("LOCAL_LLM_KEEP_ALIVE")
+    keep_alive = (
+        raw_keep_alive.strip()
+        if raw_keep_alive is not None and raw_keep_alive.strip() != ""
+        else "5m"
     )
 
     return Settings(
@@ -120,19 +142,23 @@ def load_settings() -> Settings:
         admin_password=admin_pw,
         llm_provider=llm_provider,
         local_llm_base_url=_normalize_local_llm_base_url(
-            os.getenv("LOCAL_LLM_BASE_URL", "http://127.0.0.1:11434")
+            os.getenv("LOCAL_LLM_BASE_URL", "http://localhost:11434")
         ),
         local_llm_model=(
-            os.getenv("LOCAL_LLM_MODEL", "qwen3:8b").strip() or "qwen3:8b"
+            os.getenv("LOCAL_LLM_MODEL", "gemma3:4b").strip() or "gemma3:4b"
         ),
         local_llm_num_ctx=_parse_int_env(
-            "LOCAL_LLM_NUM_CTX", 8192, minimum=2048, maximum=131072
+            "LOCAL_LLM_NUM_CTX", 8192, minimum=1024, maximum=131072
         ),
-        local_llm_keep_alive=(
-            os.getenv("LOCAL_LLM_KEEP_ALIVE", "15m").strip() or "15m"
-        ),
+        local_llm_keep_alive=keep_alive,
         local_llm_timeout_seconds=_parse_float_env(
-            "LOCAL_LLM_TIMEOUT_SECONDS", 180.0, minimum=10.0, maximum=600.0
+            "LOCAL_LLM_TIMEOUT_SECONDS", 120.0, minimum=10.0, maximum=600.0
+        ),
+        local_llm_api_key=os.getenv("LOCAL_LLM_API_KEY", "").strip(),
+        cf_access_client_id=os.getenv("CF_ACCESS_CLIENT_ID", "").strip(),
+        cf_access_client_secret=os.getenv("CF_ACCESS_CLIENT_SECRET", "").strip(),
+        local_llm_fallback_to_gemini=_parse_bool_env(
+            "LOCAL_LLM_FALLBACK_TO_GEMINI", default=False
         ),
     )
 
