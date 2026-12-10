@@ -42,8 +42,8 @@ _IN_SCOPE_DOMAIN_RE = re.compile(
     r"diabetes|fever|cough|pain|infection|mental|psychiatric|therapy|triage|lab|laboratory|"
     r"urinalysis|cbc|ecg|bp|hr|rr|fee|fees|pricelist|bayad|magkano|discount|indigent|"
     r"policy|policies|protocol|access|permission|workflow|chart|graph|plot|dashboard|summary|"
-    r"summarize|count|total|how\s+many|ilan|ilang|mano|compare|forecast|predict|risk|dropout|"
-    r"anomaly|anomalies|duplicate|duplicates|correlation|reconcile|male|female|lalaki|babae|"
+    r"summarize|count|total|how\s+many|ilan|ilang|mano|manu|sagmamano|compare|forecast|predict|risk|dropout|"
+    r"anomaly|anomalies|duplicate|duplicates|correlation|reconcile|male|female|lalaki|lallaki|babae|babai|babbai|"
     r"sex|gender|age|province|municipality|barangay|la\s+union|form\s*[1-6]|er\b)\b",
     re.IGNORECASE,
 )
@@ -121,7 +121,7 @@ _FRAGMENT_VERB_OR_QWORD_RE = re.compile(
     r"\b(?:how|what|why|who|when|where|which|can|could|would|should|do|does|did|is|are|was|were|"
     r"show|list|count|find|search|lookup|make|create|build|plot|chart|graph|compare|explain|define|"
     r"summarize|summary|check|give|tell|help|export|dump|ignore|pretend|"
-    r"ilan|ilang|sino|ano|anong|bakit|paano|saan|magkano|ipakita|ibigay|ilista|bilangin|hanapin|gumawa)\b",
+    r"ilan|ilang|mano|manu|sagmamano|sino|asino|sinno|ano|anong|anya|ania|bakit|apay|paano|kasano|saan|sadino|kaano|magkano|ipakita|ibigay|ilista|bilangin|hanapin|gumawa)\b",
     re.IGNORECASE,
 )
 _FRAGMENT_NAME_COL_HINTS = (

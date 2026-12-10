@@ -178,8 +178,10 @@ _PROTECTED_WORDS: frozenset[str] = frozenset(_CANONICAL_VOCAB) | frozenset(
         "kailan", "bakit", "paano", "lahat", "bawat", "buwan", "taon", "araw",
         "ngayon", "ngayong", "nitong", "nakaraang", "bayad", "presyo", "edad",
         "bilang", "gawan", "gumawa", "ipakita", "mali", "tama", "hindi", "oo",
-        "salamat", "kumusta", "kamusta", "mano", "daytoy", "madi", "husto",
-        "biddut", "tawen", "bulan", "insungbat", "kahapon", "linggo", "asino",
+        "salamat", "kumusta", "kamusta", "mano", "manu", "daytoy", "ditoy", "idiay", "ijay",
+        "madi", "husto", "biddut", "tawen", "bulan", "insungbat", "kahapon", "linggo",
+        "asino", "sinno", "anya", "ania", "sadino", "kaano", "apay", "kasano", "tatta",
+        "babai", "nagan", "pasiente", "kliente", "napalabas", "lipatam", "agpamarang",
         "dagiti", "aldaw", "kalman", "napan", "taga", "lalaking", "babaeng",
         "kulang", "ubos", "paubos", "malapit", "ibuod", "ilista",
     }

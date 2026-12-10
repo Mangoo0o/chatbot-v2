@@ -631,3 +631,215 @@ def verify_ollama_grounded_names(
         unverified_names=tuple(unverified),
         warning_footnote=footnote,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class FeeGroundingResult:
+    """Immutable post-stream verification result for official DOH-TRCLU 2026 Pricelist peso fees."""
+
+    passed: bool
+    mismatched_fees: tuple[str, ...]
+    warning_footnote: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "passed": self.passed,
+            "mismatched_fees": list(self.mismatched_fees),
+        }
+
+
+_PESO_AMOUNT_RE = re.compile(
+    r"(?:₱|php\.?\s*)(\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)",
+    re.IGNORECASE,
+)
+_FEE_DISCOUNT_OR_TOTAL_RE = re.compile(
+    r"\b(?:discount|maifip|indigent|class\s+[a-d]|c[1-3]|75%|50%|25%|total\s+(?:cost|fee|amount|sum)|combined|subtotal)\b",
+    re.IGNORECASE,
+)
+_CLAUSE_SPLIT_RE = re.compile(r"\n+|;\s+|\.\s+(?=[A-Z])|,\s+and\s+|\s+and\s+(?=the\s+[A-Z]|[A-Z])")
+
+# Official 2026 DOH-TRCLU Pricelist specs ordered most-specific first (verified against UPDATED-PRICELIST-2026-2-NEW.pdf)
+_OFFICIAL_2026_FEE_SPECS: tuple[tuple[str, re.Pattern[str], tuple[float, ...], str], ...] = (
+    (
+        "Drug Dependency Examination (DDE) Certificate",
+        re.compile(r"\b(?:drug\s+dependency\s+examination\s*\(dde\)|dde)\s+certificate\b", re.IGNORECASE),
+        (100.0,),
+        "₱100.00",
+    ),
+    (
+        "Certificate of Treatment and Rehabilitation",
+        re.compile(r"\bcertificate\s+of\s+treatment\s+and\s+rehabilitation\b", re.IGNORECASE),
+        (100.0,),
+        "₱100.00",
+    ),
+    (
+        "Medical Certificate",
+        re.compile(r"\bmedical\s+certificate\b", re.IGNORECASE),
+        (100.0,),
+        "₱100.00",
+    ),
+    (
+        "Clinical Abstract",
+        re.compile(r"\bclinical\s+abstract\b", re.IGNORECASE),
+        (200.0,),
+        "₱200.00",
+    ),
+    (
+        "Certified True Copy (CTC)",
+        re.compile(r"\bcertified\s+true\s+copy\b|\bctc\b", re.IGNORECASE),
+        (50.0,),
+        "₱50.00",
+    ),
+    (
+        "Registered Mail Fee",
+        re.compile(r"\bregistered\s+mail\b", re.IGNORECASE),
+        (50.0,),
+        "₱50.00 per document",
+    ),
+    (
+        "Drug Dependency Examination (DDE)",
+        re.compile(r"\bdrug\s+dependency\s+examination\b(?!\s*(?:\(dde\)\s*)?certificate)", re.IGNORECASE),
+        (1000.0,),
+        "₱1,000.00",
+    ),
+    (
+        "Drug-Free Workplace Program",
+        re.compile(r"\bdrug[\s-]+free\s+workplace\b", re.IGNORECASE),
+        (1000.0,),
+        "₱1,000.00",
+    ),
+    (
+        "Drug Test",
+        re.compile(r"\bdrug\s+test\b", re.IGNORECASE),
+        (250.0,),
+        "₱250.00",
+    ),
+    (
+        "Medical Consultation (Generalist)",
+        re.compile(r"\bmedical\s+consultation\s*\(generalist\)", re.IGNORECASE),
+        (650.0, 850.0),
+        "₱650.00 (₱850.00 with transport)",
+    ),
+    (
+        "Medical Consultation (Specialist)",
+        re.compile(r"\bmedical\s+consultation\s*\(specialist\)", re.IGNORECASE),
+        (850.0, 1050.0),
+        "₱850.00 (₱1,050.00 with transport)",
+    ),
+    (
+        "Psychological Counselling (Face-to-Face)",
+        re.compile(r"\bpsychological\s+counsell?ing\s*\(face[\s-]+to[\s-]+face\)", re.IGNORECASE),
+        (1700.0,),
+        "₱1,700.00",
+    ),
+    (
+        "Psychological Counselling (Online)",
+        re.compile(r"\bpsychological\s+counsell?ing\s*\(online(?:\s+service)?\)", re.IGNORECASE),
+        (750.0,),
+        "₱750.00",
+    ),
+    (
+        "Psychological Test",
+        re.compile(r"\bpsychological\s+test\b", re.IGNORECASE),
+        (700.0,),
+        "₱700.00",
+    ),
+    (
+        "Emergency Room",
+        re.compile(r"\bemergency\s+room\b", re.IGNORECASE),
+        (650.0,),
+        "₱650.00",
+    ),
+    (
+        "Ambulance Conduction",
+        re.compile(r"\bambulance\s+conduction\b", re.IGNORECASE),
+        (800.0, 50.0),
+        "₱800.00 (first 15km) + ₱50.00/km",
+    ),
+    (
+        "Admission to Inception Phase Area (IPA)",
+        re.compile(r"\binception\s+phase\s+area\b|\bipa\b", re.IGNORECASE),
+        (1900.0,),
+        "₱1,900.00",
+    ),
+    (
+        "Formal Rehabilitation",
+        re.compile(r"\bformal\s+rehabilitation\b", re.IGNORECASE),
+        (17500.0,),
+        "₱17,500.00/month",
+    ),
+    (
+        "Out-Patient Program (Livelihood)",
+        re.compile(r"\bout[\s-]*patient\s+program\b", re.IGNORECASE),
+        (5460.0,),
+        "₱5,460.00",
+    ),
+    (
+        "Aftercare Program",
+        re.compile(r"\baftercare\s+program\b", re.IGNORECASE),
+        (9750.0,),
+        "₱9,750.00",
+    ),
+    (
+        "Alcohol Brief Intervention Program (ABIP)",
+        re.compile(r"\balcohol\s+brief\s+intervention\b|\babip\b", re.IGNORECASE),
+        (2000.0,),
+        "₱2,000.00",
+    ),
+)
+
+
+def verify_pricelist_fees(answer_text: str) -> FeeGroundingResult:
+    """Checks stated PHP/₱ amounts for official DOH-TRCLU 2026 Pricelist items against the official PDF."""
+    raw = answer_text or ""
+    if not _PESO_AMOUNT_RE.search(raw):
+        return FeeGroundingResult(passed=True, mismatched_fees=(), warning_footnote="")
+
+    mismatches: list[str] = []
+    seen: set[str] = set()
+    for segment in _CLAUSE_SPLIT_RE.split(raw):
+        seg = segment.strip()
+        if not seg or _FEE_DISCOUNT_OR_TOTAL_RE.search(seg):
+            continue
+        amounts: list[float] = []
+        for m in _PESO_AMOUNT_RE.finditer(seg):
+            try:
+                amounts.append(float(m.group(1).replace(",", "")))
+            except ValueError:
+                continue
+        if not amounts:
+            continue
+
+        matched_specs = [
+            spec for spec in _OFFICIAL_2026_FEE_SPECS if spec[1].search(seg)
+        ]
+        # Skip ambiguous multi-service segments (e.g., "IPA is ₱1,900 and Formal Rehab is ₱17,500" if unsplit)
+        if len(matched_specs) != 1:
+            continue
+        label, _pat, allowed, official_disp = matched_specs[0]
+        bad_vals = [
+            val
+            for val in amounts
+            if not any(abs(val - ok_val) <= 0.01 for ok_val in allowed)
+        ]
+        if bad_vals:
+            key = f"{label}:{bad_vals[0]:.2f}"
+            if key not in seen:
+                seen.add(key)
+                mismatches.append(
+                    f"**{label}** (stated ₱{bad_vals[0]:,.2f} — official 2026 PDF fee is **{official_disp}**)"
+                )
+
+    if not mismatches:
+        return FeeGroundingResult(passed=True, mismatched_fees=(), warning_footnote="")
+
+    footnote = (
+        "\n\n> **2026 Pricelist Fee Check:** Please double-check the following fee(s) against "
+        "`UPDATED-PRICELIST-2026-2-NEW.pdf`: " + "; ".join(mismatches[:4]) + "."
+    )
+    return FeeGroundingResult(
+        passed=False,
+        mismatched_fees=tuple(mismatches),
+        warning_footnote=footnote,
+    )
+

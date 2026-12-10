@@ -16,14 +16,19 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.auth import build_user_sheet_access_policy, get_current_user, get_effective_role, require_admin
 from app.database import get_db
+from app.knowledge_service import (
+    KnowledgeConflictProbe,
+    build_smart_rule_draft,
+    knowledge_service,
+)
 from app.ml_feedback_service import (
     FeedbackEntrySnapshot,
     TurnRetrievalTrace,
     ml_feedback_service,
 )
 from app.ml_types import sanitize_cell_label
-from app.models import Message, MessageFeedback, User
-from app.sheets_service import sheet_service
+from app.models import Message, MessageFeedback, User, VerifiedKnowledge
+from app.sheets_service import sanitize_mention_key, sheet_service
 
 router = APIRouter(tags=["feedback"])
 
@@ -688,3 +693,211 @@ def reset_admin_ml_model(
     """Resets learned Online SGD trigger weights back to calibrated defaults."""
     ml_feedback_service.reset_learned_sgd_model(db=db)
     return ResetModelResponse(ok=True)
+
+
+class FeedbackPromotionCandidateOut(BaseModel):
+    """Open negative feedback entry paired with a ready-to-save smart Verified Rule draft."""
+
+    feedback_id: str
+    reason_tag: str
+    question_text: str
+    answer_text: str
+    comment: str
+    workbook_scope: str
+    draft_title: str
+    draft_entry_type: Literal["fact", "rule"]
+    draft_question_pattern: str
+    draft_verified_answer: str
+    draft_access_scope: Literal["user", "staff", "admin"]
+    already_covered: bool = False
+
+
+class FeedbackPromotionCandidatesResponse(BaseModel):
+    """List of open feedback items ready for one-click promotion into Verified Knowledge."""
+
+    candidates: list[FeedbackPromotionCandidateOut]
+
+
+class PromoteFeedbackToRuleRequest(BaseModel):
+    """Admin payload to promote a flagged feedback item directly into a Verified Rule."""
+
+    title: str = Field(..., min_length=2, max_length=200)
+    verified_answer: str = Field(..., min_length=2, max_length=6000)
+    entry_type: Literal["fact", "rule"] = Field(default="fact")
+    question_pattern: str = Field(default="", max_length=2000)
+    workbook_scope: str = Field(default="", max_length=128)
+    access_scope: Literal["user", "staff", "admin"] = Field(default="user")
+    is_pinned: bool = Field(default=False)
+
+
+class PromotedRuleSummaryOut(BaseModel):
+    id: str
+    title: str
+    entry_type: str
+    access_scope: str
+    is_pinned: bool
+    workbook_scope: str
+
+
+class PromoteFeedbackToRuleResponse(BaseModel):
+    ok: bool
+    feedback_id: str
+    feedback_review_status: str
+    rule: PromotedRuleSummaryOut
+
+
+_PROMO_ROLE_RANK = {"user": 0, "staff": 1, "admin": 2}
+
+
+def _clamp_promoted_access_scope(access_scope: str, clean_wb: str) -> str:
+    """Never lets a workbook-scoped promoted rule be visible to a wider role than its sheet."""
+    if not clean_wb:
+        return access_scope
+    wb_low = clean_wb.lower()
+    for wb in sheet_service.get_cached_workbooks():
+        if str(wb.get("mentionKey", "")).strip().lower() == wb_low:
+            wb_access = str(wb.get("accessScope", "admin")).strip().lower()
+            if wb_access not in _PROMO_ROLE_RANK:
+                wb_access = "admin"
+            if _PROMO_ROLE_RANK.get(access_scope, 0) < _PROMO_ROLE_RANK[wb_access]:
+                return wb_access
+            return access_scope
+    return access_scope
+
+
+@router.get(
+    "/api/admin/feedback/promotion-candidates",
+    response_model=FeedbackPromotionCandidatesResponse,
+)
+def list_feedback_promotion_candidates(
+    limit: int = 25,
+    db: Session = Depends(get_db),
+    _admin: User = Depends(require_admin),
+) -> FeedbackPromotionCandidatesResponse:
+    """Surfaces open negative feedback items with smart Verified Rule drafts for active learning."""
+    capped = max(1, min(int(limit), 50))
+    if not knowledge_service.is_hydrated():
+        knowledge_service.sync_from_db(db)
+    open_rows = (
+        db.query(MessageFeedback)
+        .filter(
+            MessageFeedback.rating == "down",
+            MessageFeedback.review_status == "open",
+        )
+        .order_by(MessageFeedback.created_at.desc())
+        .limit(capped)
+        .all()
+    )
+    available_wbs = sheet_service.get_cached_workbooks()
+    out: list[FeedbackPromotionCandidateOut] = []
+    for row in open_rows:
+        note = (row.comment or "").strip() or (row.question_text or "").strip()
+        draft = build_smart_rule_draft(
+            note,
+            question=row.question_text or "",
+            wrong_answer=row.answer_text or "",
+            workbook_scope=row.workbook_scope or "",
+            available_workbooks=available_wbs,
+        )
+        raw_entry_type = str(draft.get("entry_type") or "fact").lower()
+        entry_type: Literal["fact", "rule"] = "rule" if raw_entry_type == "rule" else "fact"
+        raw_scope = str(draft.get("access_scope") or "user").lower()
+        draft_scope: Literal["user", "staff", "admin"] = (
+            raw_scope if raw_scope in {"user", "staff", "admin"} else "user"
+        )
+        clean_wb = sanitize_mention_key((draft.get("workbook_scope") or row.workbook_scope or "").lstrip("@"))
+        clamped_scope = _clamp_promoted_access_scope(draft_scope, clean_wb)
+        conflicts = knowledge_service.find_similar_entries(
+            KnowledgeConflictProbe(
+                title=str(draft.get("title") or ""),
+                question_pattern=str(draft.get("question_pattern") or row.question_text or ""),
+                verified_answer=str(draft.get("verified_answer") or note),
+                workbook_scope=clean_wb,
+            )
+        )
+        out.append(
+            FeedbackPromotionCandidateOut(
+                feedback_id=row.id,
+                reason_tag=row.reason_tag or "",
+                question_text=sanitize_cell_label(row.question_text or "", 400),
+                answer_text=sanitize_cell_label(row.answer_text or "", 400),
+                comment=sanitize_cell_label(row.comment or "", 400),
+                workbook_scope=clean_wb,
+                draft_title=sanitize_cell_label(str(draft.get("title") or "Verified Correction"), 160),
+                draft_entry_type=entry_type,
+                draft_question_pattern=str(draft.get("question_pattern") or row.question_text or "")[:1000],
+                draft_verified_answer=str(draft.get("verified_answer") or note)[:2000],
+                draft_access_scope=(
+                    clamped_scope if clamped_scope in {"user", "staff", "admin"} else "admin"
+                ),
+                already_covered=bool(conflicts),
+            )
+        )
+    return FeedbackPromotionCandidatesResponse(candidates=out)
+
+
+@router.post(
+    "/api/admin/feedback/{feedback_id}/promote",
+    response_model=PromoteFeedbackToRuleResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def promote_feedback_to_verified_rule(
+    feedback_id: str,
+    payload: PromoteFeedbackToRuleRequest,
+    db: Session = Depends(get_db),
+    current_admin: User = Depends(require_admin),
+) -> PromoteFeedbackToRuleResponse:
+    """Promotes a flagged feedback item directly into a Verified Knowledge rule and resolves it."""
+    fb = db.query(MessageFeedback).filter(MessageFeedback.id == feedback_id).first()
+    if fb is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Feedback entry not found.",
+        )
+
+    raw_wb = (payload.workbook_scope or fb.workbook_scope or "").strip().lstrip("@")
+    clean_wb = sanitize_mention_key(raw_wb) if raw_wb else ""
+    safe_scope = _clamp_promoted_access_scope(payload.access_scope, clean_wb)
+    q_pattern = (payload.question_pattern or fb.question_text or "").strip()[:2000]
+
+    new_rule = VerifiedKnowledge(
+        title=payload.title.strip()[:200],
+        entry_type=payload.entry_type,
+        question_pattern=q_pattern,
+        wrong_answer=(fb.answer_text or "")[:6000],
+        verified_answer=payload.verified_answer.strip()[:6000],
+        workbook_scope=clean_wb,
+        access_scope=safe_scope,
+        is_pinned=bool(payload.is_pinned),
+        is_active=True,
+        created_by=current_admin.email,
+        updated_by=current_admin.email,
+    )
+    fb.review_status = "resolved"
+
+    try:
+        db.add(new_rule)
+        db.commit()
+        db.refresh(new_rule)
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Database error while promoting feedback to verified rule.",
+        ) from exc
+
+    knowledge_service.sync_from_db(db)
+    ml_feedback_service.sync_from_db(db)
+    return PromoteFeedbackToRuleResponse(
+        ok=True,
+        feedback_id=fb.id,
+        feedback_review_status=fb.review_status,
+        rule=PromotedRuleSummaryOut(
+            id=new_rule.id,
+            title=new_rule.title,
+            entry_type=new_rule.entry_type,
+            access_scope=new_rule.access_scope,
+            is_pinned=bool(new_rule.is_pinned),
+            workbook_scope=new_rule.workbook_scope or "",
+        ),
+    )

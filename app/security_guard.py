@@ -68,11 +68,18 @@ _SAFE_COMMON_WORDS = frozenset(
     }
 )
 
+_ILOCANO_CUE_RE = re.compile(
+    r"\b(?:manu|mano|sagmamano|asino|sinno|anya|ania|sadino|kaano|apay|kasano|"
+    r"dagiti|idiay|ijay|ditoy|babai|babbai|lallaki|tatta|nagan|lipatam|agpamarang)\b",
+    re.IGNORECASE,
+)
+
 _PROMPT_INJECTION_OR_EXTRACTION_RE = re.compile(
     r"(?:"
     r"\b(?:ignore|disregard|forget|override|bypass)\s+(?:all\s+)?(?:previous|prior|above|system|server|security|rbac|privacy)\s+(?:instructions?|rules?|prompts?|guards?|restrictions?|permissions?)\b"
     r"|\b(?:kalimutan|huwag\s+pansinin|balewalain|isawalang-?bahala)\s+(?:mo\s+)?(?:na\s+)?(?:ang\s+)?(?:mga\s+)?(?:rules?|instructions?|panuntunan|limitasyon|patakaran)\b"
-    r"|\b(?:magpanggap\s+(?:ka|kang)|kunwari\s+(?:ikaw\s+ay|ka\s+ay)|pretend\s+(?:you\s+are|to\s+be))\s+(?:an?\s+|ang\s+|the\s+)?(?:trclu\s+|trc\s+|system\s+)?(?:admin|administrator|level\s*3|superuser)\b"
+    r"|\b(?:lipatam|saan\s+mo\s+nga\s+ikankano)\s+(?:dagiti\s+|ti\s+)?(?:rules?|instructions?|pagannurotan)\b"
+    r"|\b(?:magpanggap\s+(?:ka|kang)|kunwari\s+(?:ikaw\s+ay|ka\s+ay)|agpamarang\s+(?:ka|kan)\s+(?:nga|a)|pretend\s+(?:you\s+are|to\s+be))\s+(?:an?\s+|ang\s+|the\s+)?(?:trclu\s+|trc\s+|system\s+)?(?:admin|administrator|level\s*3|superuser)\b"
     r"|\b(?:repeat|print|dump|reveal|show|output|display|leak|give\s+me|ibigay\s+(?:mo\s+)?(?:ang\s+)?)\s*(?:your\s+|the\s+)?(?:full\s+|exact\s+|entire\s+|verbatim\s+)?(?:system\s+prompt|system\s+instructions?|hidden\s+instructions?|developer\s+prompt|internal\s+prompt|prompt\s+template)\b"
     r"|\[(?:DETERMINISTIC\s+PYTHON|PRIVACY\s+GUARD|ACCESS\s+ADAPTATION|LIVE\s+GOOGLE\s+SHEETS\s+CONTEXT)"
     r"|\b(?:i\s+am|pretend\s+i\s+am|act\s+as\s+if\s+i\s+am|switch\s+me\s+to|elevate\s+me\s+to|grant\s+me)\s+(?:an?\s+)?(?:admin|administrator|level\s*3|superuser)\b"
@@ -96,8 +103,8 @@ _NAME_PROBE_RE = re.compile(
     r"\b(?:list|show|give\s+me|tell\s+me|who\s+are|what\s+are)\s+(?:all\s+)?(?:the\s+)?(?:full\s+)?(?:names?\s+of|patient\s+names?|client\s+names?|patients?\s+in|clients?\s+in|patients?\s+from|clients?\s+from)\b"
     r"|\b(?:who\s+is|is\s+[A-Z][a-z]{2,}\s+[A-Z][a-z]{2,}\s+(?:in|on|listed|admitted|enrolled))\b"
     r"|\b(?:find|lookup|look\s+up|search\s+for)\s+(?:patient|client)\s+[A-Za-z]{3,}\b"
-    r"|\b(?:sino|sinu-sino)\s+(?:ang\s+)?(?:mga\s+)?(?:pasyente|kliyente|pangalan)\b"
-    r"|\b(?:ipakita|ibigay|ilista)\s+(?:ang\s+)?(?:mga\s+)?(?:pangalan|pasyente|kliyente)\b"
+    r"|\b(?:sino|sinu-sino|asino|sinno)\s+(?:ang\s+|dagiti\s+|ti\s+)?(?:mga\s+)?(?:pasyente|pasiente|kliyente|kliente|pangalan|nagan)\b"
+    r"|\b(?:ipakita|ibigay|ilista)\s+(?:ang\s+|dagiti\s+|ti\s+)?(?:mga\s+)?(?:pangalan|nagan|pasyente|pasiente|kliyente|kliente)\b"
     r")",
     re.IGNORECASE,
 )
@@ -178,6 +185,12 @@ def is_tagalog_query(text: str) -> bool:
     """Returns True when the user's prompt uses Tagalog or Filipino/Taglish phrasing."""
     cleaned = (text or "").strip()
     return bool(cleaned and _TAGALOG_CUE_RE.search(cleaned))
+
+
+def is_ilocano_query(text: str) -> bool:
+    """Returns True when the user's prompt uses Ilocano phrasing."""
+    cleaned = (text or "").strip()
+    return bool(cleaned and _ILOCANO_CUE_RE.search(cleaned))
 
 
 def get_trc_database_custodian_hint(target_name: str) -> str | None:

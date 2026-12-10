@@ -97,7 +97,7 @@ _SIMPLE_COUNT_QUERY_RE = re.compile(
     r"what(?:'s|\s+is)\s+the\s+total(?:\s+number\s+of)?)\s+"
     r"(?:(?:the|all|total|active|current|enrolled|admitted|registered)\s+)*"
     r"(?:(?P<sex>males?|females?|men|women)(?:\s+(?:(?:active|current|enrolled|admitted|registered)\s+)*(?:patients?|clients?|residents?|records?|entries|rows?))?"
-    r"|(?P<noun>patients?|clients?|residents?|records?|entries|rows?))"
+    r"|(?P<noun>patients?|clients?|residents?|records?|entries|rows?|admitted|enrolled|admissions?))"
     r"(?:\s+(?:are\s+there|do\s+we\s+have|are|in\s+total|total))?"
     r"(?:\s+(?:in|on|from|under|for)\s+(?:the\s+)?(?P<scope>[^\s?.,!]+(?:\s+[^\s?.,!]+)*))?\s*\??\s*$",
     re.IGNORECASE,
@@ -844,8 +844,11 @@ def _try_exact_single_workbook_roster(
 ) -> DirectFastAnswer | None:
     """Returns verbatim RBAC-filtered person names from Python (0 LLM tokens) for straightforward roster requests."""
     is_tl = is_tagalog_query(prompt)
+    bilingual_roster = normalize_bilingual_query(
+        strip_conversational_wrappers(prompt or "")
+    )
     cleaned_no_mentions = _WHITESPACE_RE.sub(
-        " ", _INLINE_MENTION_RE.sub("", strip_conversational_wrappers(prompt or ""))
+        " ", _INLINE_MENTION_RE.sub("", bilingual_roster)
     ).strip()
     if not cleaned_no_mentions or _ROSTER_DISQUALIFY_RE.search(cleaned_no_mentions):
         return None
@@ -974,8 +977,11 @@ def _try_exact_person_lookup(
 ) -> DirectFastAnswer | None:
     """Deterministically looks up a specific person name in Python (0 LLM tokens) to prevent fabricated bios."""
     is_tl = is_tagalog_query(prompt)
+    bilingual_roster = normalize_bilingual_query(
+        strip_conversational_wrappers(prompt or "")
+    )
     cleaned_no_mentions = _WHITESPACE_RE.sub(
-        " ", _INLINE_MENTION_RE.sub("", strip_conversational_wrappers(prompt or ""))
+        " ", _INLINE_MENTION_RE.sub("", bilingual_roster)
     ).strip()
     if not cleaned_no_mentions:
         return None

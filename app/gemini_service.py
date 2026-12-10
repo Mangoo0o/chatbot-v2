@@ -34,10 +34,12 @@ from app.knowledge_service import knowledge_service
 from app.ml_types import sanitize_cell_label
 from app.numeric_verifier import NumericVerificationResult, verify_numeric_grounding
 from app.ollama_grounding import (
+    FeeGroundingResult,
     NameGroundingResult,
     collect_permitted_sheet_names,
     prepare_ollama_system_instruction,
     verify_ollama_grounded_names,
+    verify_pricelist_fees,
 )
 from app.ollama_provider import (
     OllamaStreamEvent,
@@ -1496,6 +1498,7 @@ def _finalize_sse_done_event(
     tool_calls: int = 0,
     override_followups: Sequence[str] | None = None,
     name_grounding: NameGroundingResult | None = None,
+    fee_grounding: FeeGroundingResult | None = None,
 ) -> str:
     """Runs knowledge/trace/persistence callbacks and builds the terminal SSE done frame."""
     if record_usage and matched_knowledge_ids and resolved.on_knowledge_used is not None:
@@ -1574,6 +1577,13 @@ def _finalize_sse_done_event(
     if name_grounding is not None:
         done_payload["name_grounding"] = name_grounding.to_dict()
         if not name_grounding.passed:
+            grounding_checked = True
+            grounding_passed = False
+            done_payload["grounding_passed"] = False
+
+    if fee_grounding is not None:
+        done_payload["fee_grounding"] = fee_grounding.to_dict()
+        if not fee_grounding.passed:
             grounding_checked = True
             grounding_passed = False
             done_payload["grounding_passed"] = False
@@ -2167,6 +2177,27 @@ def generate_chat_sse_stream(
                     sanitize_cell_label(resolved.conversation_id, 64),
                 )
 
+    fee_grounding_result: FeeGroundingResult | None = None
+    if (
+        use_ollama
+        and used_live_gemini
+        and model_used_holder[0].startswith("ollama/")
+        and full_text.strip()
+        and ("₱" in full_text or "php" in full_text.lower())
+    ):
+        fee_grounding_result = verify_pricelist_fees(full_text)
+        if not fee_grounding_result.passed and fee_grounding_result.warning_footnote:
+            accumulated_text.append(fee_grounding_result.warning_footnote)
+            yield format_sse_event(
+                {"type": "text", "content": fee_grounding_result.warning_footnote}
+            )
+            full_text = "".join(accumulated_text)
+            logger.warning(
+                "Local Ollama 2026 Pricelist fee check flagged %d mismatch(es) in %s",
+                len(fee_grounding_result.mismatched_fees),
+                sanitize_cell_label(resolved.conversation_id, 64),
+            )
+
     extracted_override: list[str] | None = None
     if used_live_gemini and followup_stripper.saw_marker:
         extracted_override = filter_followups_for_answer(
@@ -2189,6 +2220,7 @@ def generate_chat_sse_stream(
         and used_live_gemini
         and not stream_interrupted
         and (name_grounding_result is None or name_grounding_result.passed)
+        and (fee_grounding_result is None or fee_grounding_result.passed)
         and full_text.strip()
     ):
         exact_response_cache.put(
@@ -2218,4 +2250,5 @@ def generate_chat_sse_stream(
         tool_calls=tool_call_counter[0],
         override_followups=extracted_override,
         name_grounding=name_grounding_result,
+        fee_grounding=fee_grounding_result,
     )
