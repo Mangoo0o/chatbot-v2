@@ -239,7 +239,10 @@ _PURE_KNOWLEDGE_INTENT_RE = re.compile(
             "difference between", "official difference", "what is the meaning",
             "meaning of", "what is hamaka", "who created", "who made", "who built",
             "objectives", "rationale", "vision", "mission", "core values", "mandate",
-            "pricelist", "citizen's charter", "citizens charter",
+            "pricelist", "price list", "fee schedule", "schedule of fees",
+            "citizen's charter", "citizens charter",
+            "14 databases", "14 institutional databases", "institutional databases",
+            "patients vs clients", "patients versus clients",
             "request protocol", "who has access", "access permissions",
             "system workflow", "how the databases connect", "how do the databases connect",
             "how the worksheets connect", "how do the worksheets connect",
@@ -272,11 +275,14 @@ _DATA_OPERATION_INTENT_RE = re.compile(
 )
 
 _EXPLICIT_POLICY_IN_SHEET_RE = re.compile(
-    r"\b(?:hamaka|objective|objectives|rationale|pricelist|fee|fees|how\s+much|magkano|bayad|presyo|"
+    r"\b(?:hamaka|objective|objectives|rationale|pricelist|price\s+list|prices?|fee\s+schedule|schedule\s+of\s+fees|"
+    r"fee|fees|how\s+much|magkano|bayad|presyo|"
     r"requirements?|steps|how\s+to\s+(?:apply|avail|admit|request)|certificate|clinical\s+abstract|ctc|ambulance|"
     r"opcr|charter|manual|book\s+ii|kmg|arta|workflow|interconnect(?:ion|ions|ed)?|ccf\s+prefix(?:es)?|"
     r"registry\s+(?:no|number)|primary\s+trd|cabinet\s+locator|(?:opd|acp|res)_rfm|discount\s+tiers?|maifip|"
     r"access\s+permissions?|request\s+protocol|who\s+has\s+access|acronyms?|mandate|vision|mission|"
+    r"14\s+(?:institutional\s+)?databases?|institutional\s+databases?|patients?\s+(?:vs\.?|versus)\s+clients?|"
+    r"used\s+for|dfw|drug[\s-]+free\s+workplace|"
     r"terminolog(?:y|ies)|rara|early\s+release|escape|non[\s-]+compliance|discharged?|occupancy|bed\s+capacity|"
     r"authorized\s+beds?|tranche|capitation|fpe|first\s+patient\s+encounter|follow[\s-]*up|yakap|empanelment|"
     r"enlistment|for\s+enrollment|for\s+transfer|disposition|intra[\s-]+referral|inter[\s-]+referral|"
@@ -2823,15 +2829,19 @@ class SheetService:
         if not cleaned or _INLINE_MENTION_RE.search(cleaned) or cls.is_chart_request(cleaned):
             return False
         is_intake_playbook = detect_situation_playbook(cleaned) == "intake_walkin"
-        return bool(
-            (
-                _PURE_KNOWLEDGE_INTENT_RE.search(cleaned)
-                or detect_process_policy_goal(cleaned)
-                or is_intake_playbook
-            )
-            and not _DATA_OPERATION_INTENT_RE.search(cleaned)
-            and not _COREFERENCE_PRONOUN_RE.search(cleaned)
+        has_pure_kb = bool(
+            _PURE_KNOWLEDGE_INTENT_RE.search(cleaned)
+            or detect_process_policy_goal(cleaned)
+            or is_intake_playbook
         )
+        if not has_pure_kb or _COREFERENCE_PRONOUN_RE.search(cleaned):
+            return False
+        # Allow formatting words like "table" or "list" when asking for a pure manual/pricelist reference
+        # (e.g., "give me the table of the price list") as long as no true sheet-data operation is present.
+        cleaned_no_format_words = re.sub(
+            r"\b(?:table|list|show|give\s+me)\b", " ", cleaned, flags=re.IGNORECASE
+        )
+        return not _DATA_OPERATION_INTENT_RE.search(cleaned_no_format_words)
 
     @classmethod
     def resolve_inherited_workbook_targets(

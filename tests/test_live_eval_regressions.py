@@ -129,3 +129,52 @@ def test_reference_corpus_eo273_year_typo_fixed() -> None:
     # Ensure JSON remains valid
     parsed = json.loads(raw)
     assert isinstance(parsed, list) and len(parsed) > 0
+
+
+def test_price_list_and_14_db_followup_inside_sheet_thread_attach_reference_manuals() -> None:
+    """Asking 'give me the table of the price list' or 'Form 6 - DFW v2 used for' mid-sheet-thread attaches manuals."""
+    svc = SheetService()
+    svc.set_cached_workbooks(
+        [
+            {
+                "id": "wb-pwuds-1",
+                "mentionKey": "PWUDs_Dashboard",
+                "workbookTitle": "PWUDs Dashboard",
+                "tabsSummary": "Raw",
+                "tabNames": ["Raw"],
+                "rowCount": 2,
+                "headers": ["_Tab", "Client Name", "Sex", "Status"],
+                "rows": [
+                    {"_Tab": "Raw", "Client Name": "Alvin Abad", "Sex": "Male", "Status": "Active"},
+                    {"_Tab": "Raw", "Client Name": "Bianca Bautista", "Sex": "Female", "Status": "Active"},
+                ],
+                "accessScope": "admin",
+            }
+        ]
+    )
+    sheet_history = (
+        ("user", "on a table can you provide me the list of active clients in @PWUDs_Dashboard"),
+        ("assistant", "Here are the active clients in PWUDs Dashboard."),
+    )
+
+    # 1. Two-word "price list" + "table" exits sheet carry-over cleanly and attaches the 2026 Pricelist PDF
+    pricelist_prompt = svc.build_system_instruction(
+        role="admin",
+        query="give me the table of the price list",
+        recent_history=sheet_history,
+        prior_workbook_scopes=("pwuds_dashboard",),
+    )
+    assert "UPDATED-PRICELIST-2026-2-NEW.pdf" in pricelist_prompt
+    assert "17,500.00" in pricelist_prompt
+    assert "1,900.00" in pricelist_prompt
+
+    # 2. 14 institutional databases + Form 6 - DFW v2 inside a sheet thread attaches About Daily Census manual
+    dfw_prompt = svc.build_system_instruction(
+        role="admin",
+        query="Which of the 14 institutional databases cover Patients versus Clients, and what is Form 6 - DFW v2 used for?",
+        recent_history=sheet_history,
+        prior_workbook_scopes=("pwuds_dashboard",),
+    )
+    assert "Drug-Free Workplace" in dfw_prompt or "DFW" in dfw_prompt
+    assert "Patients" in dfw_prompt and "Clients" in dfw_prompt
+
