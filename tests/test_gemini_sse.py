@@ -449,22 +449,27 @@ def test_local_fallback_and_repeat_prompt_respect_single_sentence_default() -> N
     assert "**Matching Records:**" not in concise
     assert "\n" not in concise
     assert not concise.endswith("..")
-    assert "9 additional matching record(s)" in concise
+    assert "Ambrocio" not in concise
+    assert "Patient_2" not in concise
+    assert "additional matching record(s)" not in concise
+    assert "RA 10173" in concise
 
     expanded = gemini_service._build_local_sheet_answer(
         prompt="List all patients in Male Dormitory in @Form_4_Residential",
         role="admin",
     )
-    assert "**Matching Records:**" in expanded
-    assert "Ambrocio, Geryme Sr." in expanded
-    assert "Patient_2" in expanded
+    assert "**Matching Records:**" not in expanded
+    assert "Ambrocio, Geryme Sr." not in expanded
+    assert "Patient_2" not in expanded
+    assert "RA 10173" in expanded
 
     expanded_no_match = gemini_service._build_local_sheet_answer(
         prompt="List all patients named NonexistentPerson in @Form_4_Residential",
         role="admin",
     )
-    assert "**Workbook Summary:**" in expanded_no_match
-    assert "No exact row match was found for those terms." in expanded_no_match
+    assert "**Matching Records:**" not in expanded_no_match
+    assert "Ambrocio" not in expanded_no_match
+    assert "RA 10173" in expanded_no_match
 
     chart_ans = gemini_service._build_local_chart_answer(
         workbooks=workbooks,
@@ -489,4 +494,142 @@ def test_local_fallback_and_repeat_prompt_respect_single_sentence_default() -> N
     last_text = contents[-1]["parts"][0]["text"]
     assert "one fresh sentence" in last_text
     assert "bulleted or numbered breakdown" not in last_text
+
+
+def test_offline_and_http_402_fallback_never_leaks_pwuds_row_pii(monkeypatch) -> None:
+    """Regression: HTTP 402 / offline fallback must never dump PWUDs Dashboard Row 1 PII, _Tab, or match counts."""
+    pwuds_workbook = {
+        "mentionKey": "PWUDs_Dashboard",
+        "workbookTitle": "PWUDs Dashboard",
+        "tabsSummary": "(Report) DDE",
+        "tabNames": ["(Report) DDE"],
+        "rowCount": 28,
+        "headers": [
+            "_Tab",
+            "No.",
+            "Registry No.",
+            "Client Casefile No.",
+            "Final Name",
+            "First Name",
+            "Middle Name",
+            "Extension",
+            "SEX",
+        ],
+        "rows": [
+            {
+                "_Tab": "(Report) DDE",
+                "No.": "1",
+                "Registry No.": "2025-001",
+                "Client Casefile No.": "2025-02-001",
+                "Final Name": "Santiago",
+                "First Name": "John Paul",
+                "Middle Name": "Sison",
+                "Extension": "Jr.",
+                "SEX": "Male",
+            },
+            *[
+                {
+                    "_Tab": "(Report) DDE",
+                    "No.": str(i),
+                    "Registry No.": f"2025-{i:03d}",
+                    "Client Casefile No.": f"2025-02-{i:03d}",
+                    "Final Name": f"Surname{i}",
+                    "First Name": f"Given{i}",
+                    "Middle Name": f"Middle{i}",
+                    "Extension": "",
+                    "SEX": "Male" if i % 2 else "Female",
+                }
+                for i in range(2, 29)
+            ],
+        ],
+        "sharedUrl": "https://docs.google.com/spreadsheets/d/1pwudsLeakRegression0001/edit",
+        "spreadsheetId": "1pwudsLeakRegression0001",
+        "connectionState": "Connected",
+        "accessScope": "user",
+        "lastSyncedAt": "08:15",
+    }
+    sheet_service.set_cached_workbooks([pwuds_workbook])
+
+    class PrepayError(Exception):
+        status_code = 402
+
+    class FailingModels:
+        def generate_content_stream(self, **_kwargs: Any):
+            raise PrepayError("prepayment credits depleted")
+
+    class FailingInteractions:
+        def create(self, **_kwargs: Any):
+            raise PrepayError("prepayment credits depleted")
+
+    class FakeClient:
+        def __init__(self, api_key: str) -> None:
+            self.api_key = api_key
+            self.models = FailingModels()
+            self.interactions = FailingInteractions()
+
+    gemini_service._CLIENT_CACHE.clear()
+    monkeypatch.setattr(
+        gemini_service,
+        "settings",
+        replace(settings, llm_provider="gemini", gemini_api_key="test-key-402-leak"),
+    )
+    monkeypatch.setattr(gemini_service.genai, "Client", FakeClient)
+
+    forbidden_fragments = (
+        "Santiago",
+        "John Paul",
+        "Sison",
+        "2025-001",
+        "2025-02-001",
+        "_Tab",
+        "(Row 1)",
+        "Final Name",
+        "First Name",
+        "Middle Name",
+        "Registry No.",
+        "Client Casefile No.",
+        "additional matching record(s)",
+        "Matching Records",
+        "Showing live local sheet search below",
+    )
+
+    for role in ("admin", "user"):
+        for prompt in (
+            "Tell me about DDE workflow",
+            "List all records in @PWUDs_Dashboard",
+            "Who is Santiago in @PWUDs_Dashboard?",
+        ):
+            frames = list(
+                gemini_service.generate_chat_sse_stream(
+                    prompt=prompt,
+                    role=role,
+                    conversation_id=f"conv-leak-{role}",
+                )
+            )
+            parsed = [
+                json.loads(f.removeprefix("data: ").strip())
+                for f in frames
+                if f.startswith("data: ")
+            ]
+            text_output = "".join(
+                e["content"] for e in parsed if e.get("type") == "text"
+            )
+            for fragment in forbidden_fragments:
+                assert fragment not in text_output, (
+                    f"Leaked {fragment!r} for role={role!r}, prompt={prompt!r}: {text_output!r}"
+                )
+            if role == "user":
+                assert "ai.studio/projects" not in text_output
+                assert ".env" not in text_output
+
+    # Direct local chart fallback must also never chart PII/identifier columns
+    small_pwuds = {**pwuds_workbook, "rows": pwuds_workbook["rows"][:6]}
+    chart_ans = gemini_service._build_local_chart_answer(
+        workbooks=[small_pwuds],
+        prompt="Make a chart of Santiago registry records",
+        history_text="",
+    )
+    for pii_val in ("Santiago", "John Paul", "Sison", "2025-001", "2025-02-001"):
+        assert pii_val not in chart_ans
+
 

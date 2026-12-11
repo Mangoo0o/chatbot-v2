@@ -64,6 +64,7 @@ from app.security_guard import (
     detect_prompt_injection_or_extraction,
     detect_restricted_name_probe,
     format_k_safe_count,
+    is_ilocano_query,
     is_small_cell_suppressed,
     is_tagalog_query,
 )
@@ -78,6 +79,7 @@ from app.sheet_analytics import (
     prepare_workbooks,
 )
 from app.sheets_service import UserSheetAccessPolicy, sheet_service
+from app.trc_worksheet_graph import resolve_split_name_columns
 
 logger = logging.getLogger(__name__)
 
@@ -252,6 +254,30 @@ def _extract_visible_text_from_event(
     return None, interaction_id, in_thought_step
 
 
+_SENSITIVE_CHART_COL_RE = re.compile(
+    r"(?:^_|^no\.?$|\b(?:final|first|last|middle|given|full|patient|client|person)?\s*name\b"
+    r"|\b(?:surname|fname|lname|mname|extension|suffix|registry|casefile|case\s*file|ccf|"
+    r"contact|phone|mobile|email|address|birthday|birth\s*date|dob|philhealth|pin|tin|sss|"
+    r"remarks|notes|identifier)\b|\bid\b)",
+    re.IGNORECASE,
+)
+
+
+def _is_sensitive_chart_column(
+    col: str,
+    schema: WorkbookSchema,
+    split_name_cols: set[str],
+) -> bool:
+    """Returns True for internal, name, date, or personal-identifier columns that must never be charted."""
+    if (
+        col in {"_Tab", "_Anon_Person_Id", schema.primary_name}
+        or col in schema.date_cols
+        or col in split_name_cols
+    ):
+        return True
+    return bool(_SENSITIVE_CHART_COL_RE.search(col.strip()))
+
+
 def _build_local_chart_answer(
     workbooks: list[dict[str, Any]],
     prompt: str,
@@ -262,6 +288,7 @@ def _build_local_chart_answer(
     wb_title = sanitize_cell_label(wb.get("workbookTitle", "Workbook"), 64) or "Workbook"
     headers: list[str] = wb.get("headers", [])
     schema = WorkbookSchema.from_headers(headers)
+    split_name_cols = {c for c in (resolve_split_name_columns(headers) or ()) if c}
     rows = [
         r
         for r in wb.get("rows", [])
@@ -297,7 +324,7 @@ def _build_local_chart_answer(
     best_score = -1
 
     for col in headers:
-        if col in {"_Tab", schema.primary_name} or col in schema.date_cols:
+        if _is_sensitive_chart_column(col, schema, split_name_cols):
             continue
         freq: Counter[str] = Counter(
             safe_val
@@ -336,7 +363,7 @@ def _build_local_chart_answer(
             data_points.append({"label": label, "value": count})
     else:
         for col in headers:
-            if col in {"_Tab", schema.primary_name, schema.sex_col} or col in schema.date_cols:
+            if col == schema.sex_col or _is_sensitive_chart_column(col, schema, split_name_cols):
                 continue
             cnt = sum(1 for r in rows if is_non_empty_entry(str(r.get(col, ""))))
             if cnt > 0 and not is_small_cell_suppressed(cnt, enforce_k=enforce_k):
@@ -507,118 +534,28 @@ def _build_local_sheet_answer(
     if sheet_service.is_chart_request(prompt or ""):
         return _build_local_chart_answer(workbooks, prompt or "", history_text)
 
-    effective_query = (
-        " ".join(part for part in (prompt, history_text, assistant_snippet) if part).strip()
-        if is_followup
-        else (prompt or "")
+    # Zero-leakage offline fallback: NEVER dump raw spreadsheet rows, patient/client PII,
+    # registry/casefile IDs, internal _Tab metadata, or record-match counts when live AI is unavailable.
+    agg_scope_note = (
+        " (Aggregate-Only mode)"
+        if any(bool(wb.get("_namesRedacted")) for wb in workbooks)
+        else ""
     )
-    cleaned_query = re.sub(r"@[a-zA-Z0-9_-]+", "", effective_query).strip().lower()
-    stopwords = {
-        "the", "and", "for", "from", "with", "what", "who", "how", "many",
-        "show", "list", "all", "are", "in", "of", "to", "is", "on", "sheet",
-        "tab", "explain", "continue", "more", "about", "please", "give",
-    }
-    terms = [
-        t for t in re.split(r"[^a-z0-9]+", cleaned_query)
-        if len(t) >= 2 and t not in stopwords
-    ]
-
-    summary_lines: list[str] = []
-    matched_entries: list[str] = []
-    total_matches = 0
-
-    for wb in workbooks:
-        wb_title = sanitize_cell_label(wb.get("workbookTitle", "Workbook"), 64) or "Workbook"
-        mention = sanitize_cell_label(wb.get("mentionKey", "Sheet"), 48) or "Sheet"
-        tabs_summary = sanitize_cell_label(wb.get("tabsSummary", "Primary Tab"), 64) or "Primary Tab"
-        headers = wb.get("headers", [])
-        schema = WorkbookSchema.from_headers(headers)
-        raw_rows = wb.get("rows", [])
-        rows = [
-            r
-            for r in raw_rows
-            if not is_summary_total_row(r, schema.headers)
-            and not is_unencoded_template_row(r, schema)
-        ]
-        if wb.get("_namesRedacted"):
-            # Aggregate-Only + k-anonymity (< 5) offline summary (NEVER expose individual raw rows on Other-Info-Only sheets)
-            cnt_label = format_k_safe_count(len(rows), enforce_k=True)
-            summary_lines.append(
-                f"**{wb_title}** (`@{mention}`) — {cnt_label} active row(s), "
-                f"{len(headers)} non-name column(s) (`{tabs_summary}`, Aggregate-Only)"
-            )
-            continue
-        wb_matches = 0
-        for idx, row in enumerate(rows):
-            haystack = " ".join(
-                f"{k} {v}".lower()
-                for k, v in row.items()
-                if str(v).strip() and k != "_Anon_Person_Id"
-            )
-            score = (
-                sum(1 for term in terms if term in haystack)
-                if terms
-                else (1 if idx < 5 else 0)
-            )
-            if score > 0:
-                wb_matches += 1
-                total_matches += 1
-                if len(matched_entries) < 8:
-                    pairs = [
-                        f"**{compact_header_label(k, 28)}**: {safe_v}"
-                        for k, v in row.items()
-                        if k != "_Anon_Person_Id" and (safe_v := sanitize_cell_label(v, 60))
-                    ][:8]
-                    detail_text = " · ".join(pairs) if pairs else "Matched row"
-                    matched_entries.append(
-                        f"**{wb_title}** (Row {idx + 1}): {detail_text}"
-                    )
-        if not terms or wb_matches > 0 or len(workbooks) == 1:
-            summary_lines.append(
-                f"**{wb_title}** (`@{mention}`) — {len(rows)} active row(s), "
-                f"{len(headers)} column(s) (`{tabs_summary}`)"
-            )
-
-    wants_list = sheet_service.wants_expanded_format(prompt or "")
-    response_parts: list[str] = []
-    if matched_entries:
-        if wants_list:
-            response_parts.append("**Matching Records:**")
-            response_parts.extend(f"- {entry}" for entry in matched_entries)
-        else:
-            extra_count = max(total_matches - 1, 0)
-            extra = (
-                f" ({extra_count} additional matching record(s) available if you ask to list them)"
-                if extra_count > 0
-                else ""
-            )
-            sentence = f"{matched_entries[0]}{extra}"
-            if not sentence.endswith((".", "!", "?", "…")):
-                sentence += "."
-            response_parts.append(sentence)
-    elif summary_lines:
-        redacted_note = (
-            " (Note: client/patient names are restricted under your Other Info Only access, "
-            "so individual name lookups cannot be confirmed.)"
-            if any(bool(wb.get("_namesRedacted")) for wb in workbooks)
-            else ""
+    if is_ilocano_query(prompt or ""):
+        return (
+            f"Saan nga available ti live AI ita ken nailemmeng dagiti indibidual a rekord iti offline fallback{agg_scope_note} "
+            "maibatay iti RA 10173; padasem manen inton madamdama wenno agkiddaw ti aggregate chart wenno dashboard."
         )
-        if wants_list:
-            response_parts.append("**Workbook Summary:**")
-            response_parts.extend(f"- {line}" for line in summary_lines[:5])
-            response_parts.append(
-                f"\nNo exact row match was found for those terms.{redacted_note}"
-            )
-        else:
-            joined = "; ".join(summary_lines[:3])
-            response_parts.append(
-                f"No exact row match was found for those terms across {joined}.{redacted_note}"
-            )
-    else:
-        response_parts.append(
-            "No matching records were found in the connected sheets."
+    if is_tagalog_query(prompt or ""):
+        return (
+            f"Pansamantalang hindi available ang live AI at nakatago ang mga indibidwal na rekord sa offline fallback{agg_scope_note} "
+            "ayon sa RA 10173; subukan muli maya-maya o humiling ng aggregate chart o dashboard."
         )
-    return "\n".join(response_parts)
+    return (
+        f"Live AI analysis is temporarily unavailable, and individual spreadsheet records are withheld "
+        f"in offline fallback mode{agg_scope_note} under RA 10173 privacy rules; please retry shortly "
+        "or request an aggregate chart or dashboard."
+    )
 
 
 def _resolve_stream_context(
@@ -1158,15 +1095,19 @@ def _is_transient_overload_error(exc: Exception) -> bool:
     }
 
 
-def _sanitized_api_notice(exc: Exception) -> str:
+def _sanitized_api_notice(exc: Exception, *, role: str = "admin") -> str:
     """Returns a non-sensitive diagnostic notice when Gemini API returns an error."""
+    if (role or "admin").strip().lower() != "admin":
+        return (
+            "> **AI Service Notice:** The live AI service is temporarily unavailable. "
+            "Please try again shortly or contact your system administrator.\n\n"
+        )
     status_code = getattr(exc, "status_code", None) or getattr(exc, "code", None)
     if status_code == 402:
         return (
             "> **Gemini API Notice (HTTP 402):** Your AI Studio project's "
             "prepayment credits are depleted. Top up at https://ai.studio/projects "
-            "or switch to a Free Tier project, then retry. Showing live local sheet "
-            "search below.\n\n"
+            "or switch to a Free Tier project, then retry.\n\n"
         )
     if status_code in (401, 403):
         return (
@@ -1176,16 +1117,16 @@ def _sanitized_api_notice(exc: Exception) -> str:
     if status_code == 429:
         return (
             "> **Gemini API Notice (Quota):** Gemini API rate limit reached. "
-            "Showing live local sheet search below.\n\n"
+            "Please retry shortly.\n\n"
         )
     if _is_transient_overload_error(exc):
         return (
             "> **Gemini API Notice (High Demand):** Gemini servers are currently "
-            "overloaded. Showing live local sheet search below.\n\n"
+            "overloaded. Please retry shortly.\n\n"
         )
     return (
         "> **Gemini API Notice:** Live Gemini request could not complete. "
-        "Showing live local sheet search below.\n\n"
+        "Please retry shortly.\n\n"
     )
 
 
@@ -2083,7 +2024,9 @@ def generate_chat_sse_stream(
 
         if active_exc is not None:
             if not accumulated_text:
-                is_chart = sheet_service.is_chart_request(resolved.prompt)
+                is_chart_or_dash = sheet_service.is_chart_request(
+                    resolved.prompt
+                ) or sheet_service.is_dashboard_request(resolved.prompt)
                 local_ans = _build_local_sheet_answer(
                     prompt=resolved.prompt,
                     role=resolved.role,
@@ -2095,11 +2038,12 @@ def generate_chat_sse_stream(
                 api_notice = (
                     sanitized_ollama_notice(active_exc)
                     if (use_ollama and not fallback_to_gemini_failed)
-                    else _sanitized_api_notice(active_exc)
+                    else _sanitized_api_notice(active_exc, role=resolved.role)
                 )
                 fallback_text = (
                     local_ans
-                    if is_chart and ("```chart" in local_ans or "```dashboard" in local_ans)
+                    if is_chart_or_dash
+                    and ("```chart" in local_ans or "```dashboard" in local_ans)
                     else (api_notice + local_ans)
                 )
                 if firewall is not None:

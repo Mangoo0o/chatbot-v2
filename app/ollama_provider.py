@@ -190,36 +190,32 @@ def sanitized_ollama_notice(exc: Exception) -> str:
         if code in (401, 403):
             return (
                 "> **Local AI Notice (Auth):** Local AI is currently unavailable due to tunnel "
-                "authentication settings. Contact an Admin if this persists. Showing live local "
-                "sheet search below.\n\n"
+                "authentication settings. Contact an Admin if this persists.\n\n"
             )
         if code == 404:
             return (
                 "> **Local AI Notice (Model Unavailable):** The configured local AI model is not "
-                "currently available on the host PC. Showing live local sheet search below.\n\n"
+                "currently available on the host PC.\n\n"
             )
         if code in _TUNNEL_OFFLINE_HTTP_STATUSES:
             return (
                 "> **Local AI is currently offline:** The local AI host PC or tunnel could not be "
-                "reached right now. Showing live local sheet search below.\n\n"
+                "reached right now.\n\n"
             )
         return (
-            "> **Local AI is currently offline:** The local AI service returned an upstream error. "
-            "Showing live local sheet search below.\n\n"
+            "> **Local AI is currently offline:** The local AI service returned an upstream error.\n\n"
         )
     if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
         return (
             "> **Local AI is currently offline:** The local AI host PC appears to be turned off, "
-            "asleep, or unreachable right now. Showing live local sheet search below.\n\n"
+            "asleep, or unreachable right now.\n\n"
         )
     if isinstance(exc, httpx.TimeoutException):
         return (
-            "> **Local AI Notice (Timeout):** The local AI host took too long to respond. "
-            "Showing live local sheet search below.\n\n"
+            "> **Local AI Notice (Timeout):** The local AI host took too long to respond.\n\n"
         )
     return (
-        "> **Local AI is currently offline:** Could not complete the live local AI request. "
-        "Showing live local sheet search below.\n\n"
+        "> **Local AI is currently offline:** Could not complete the live local AI request.\n\n"
     )
 
 

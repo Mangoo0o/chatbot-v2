@@ -495,14 +495,24 @@ def test_end_to_end_signup_approval_permissions_and_revocation(monkeypatch) -> N
         assert approved_user["permitted_other_info_count"] == 1
         ver_after_full = approved_user["permissions_version"]
 
-        # Ana chats with Names=True and sees Dela Cruz
+        # Ana chats with Names=True (via authorized person lookup) and sees Dela Cruz
+        monkeypatch.setattr(
+            gemini_service,
+            "settings",
+            replace(settings, llm_provider="gemini", gemini_api_key="test-perm-key"),
+        )
         chat_full = client.post(
             "/api/chat/stream",
-            json={"thread_id": "thread-perm-2", "message": "Find Dela Cruz in @Form_4_Residential"},
+            json={"thread_id": "thread-perm-2", "message": "Find Juan Dela Cruz in @Form_4_Residential"},
             headers=user_headers,
         )
         assert chat_full.status_code == 200
         assert "Dela Cruz" in chat_full.text
+        monkeypatch.setattr(
+            gemini_service,
+            "settings",
+            replace(settings, gemini_api_key=""),
+        )
 
         # Simulate a stored Gemini interaction ID on thread-perm-2 before revocation
         with TestingSessionLocal() as db:
