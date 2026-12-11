@@ -53,6 +53,13 @@
       table, td, th, code {
         font-variant-numeric: tabular-nums;
       }
+      dialog:modal {
+        overscroll-behavior: contain;
+      }
+      dialog::backdrop {
+        overflow: hidden;
+        overscroll-behavior: contain;
+      }
       .astryx-toggle-button[data-is-pressed="true"],
       .astryx-toggle-button[aria-pressed="true"] {
         background-color: light-dark(rgba(37, 99, 235, 0.12), rgba(76, 141, 246, 0.24)) !important;
