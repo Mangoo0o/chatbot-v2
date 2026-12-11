@@ -8,11 +8,15 @@ import re
 from typing import Any
 
 from app.ml_types import sanitize_cell_label
+from app.person_service_summary import (
+    build_person_service_summary_lines,
+    find_query_matched_people,
+    format_grounded_row_with_services,
+)
 from app.security_guard import MAX_NON_ADMIN_NAMED_RECORDS_PER_TURN
 from app.sheet_analytics import (
     _filter_rows_by_time,
     _normalize_sex,
-    compact_header_label,
     extract_query_time_filter,
     is_non_empty_entry,
     resolve_split_name_columns,
@@ -93,10 +97,15 @@ _QUERY_STOPWORDS = frozenset(
         "sheets", "workbook", "tab", "explain", "summarize", "summary", "analyze",
         "analysis", "profile", "clinical", "status", "details", "record", "records",
         "patient", "patients", "client", "clients", "resident", "residents",
-        "pasyente", "kliyente", "active", "current", "total", "give", "tell",
-        "please", "their", "them", "they", "this", "that", "about", "check",
-        "find", "lookup", "search", "roster", "names", "name", "mga", "ang",
-        "sa", "ng", "na", "po", "ba", "sino", "ano", "anong", "ilista", "ipakita",
+        "pasyente", "kliyente", "active", "current", "total", "give", "given",
+        "tell", "please", "their", "them", "they", "this", "that", "about",
+        "check", "find", "lookup", "search", "roster", "names", "name", "mga",
+        "ang", "sa", "ng", "na", "po", "ba", "sino", "ano", "anong", "ilista",
+        "ipakita", "his", "her", "its", "our", "your", "during", "stay",
+        "staying", "program", "service", "services", "received", "availed",
+        "provided", "rendered", "residential", "history", "report", "table",
+        "entry", "entries", "which", "when", "where", "have", "has", "had",
+        "was", "were", "been", "did", "does", "will", "would", "could", "should",
     }
 )
 
@@ -104,35 +113,48 @@ _NON_PERSON_LEAD_WORDS = frozenset(
     {
         "active", "inactive", "total", "summary", "overview", "breakdown", "status",
         "medical", "detoxification", "residential", "program", "outpatient", "aftercare",
-        "alcohol", "brief", "intervention", "drug", "free", "workplace", "dependency",
-        "examination", "emergency", "room", "clinical", "abstract", "certificate",
-        "psychological", "counselling", "counseling", "consultation", "ambulance",
-        "conduction", "admission", "inception", "phase", "area", "formal", "rehabilitation",
-        "daily", "census", "form", "forms", "sheet", "workbook", "database", "dashboard",
-        "patient", "patients", "client", "clients", "resident", "residents", "male",
-        "female", "unknown", "none", "redacted", "restricted", "suppressed", "note",
-        "warning", "notice", "recommendation", "recommendations", "analysis", "report",
-        "municipal", "municipality", "province", "barangay", "region", "city", "town",
-        "san", "santa", "santo", "la", "union", "ilocos", "pangasinan", "benguet",
-        "bauang", "agoo", "bacnotan", "balaoan", "bangar", "burgos", "caba", "luna",
-        "naguilian", "pugo", "rosario", "santol", "sudipen", "tubao", "aringay",
-        "january", "february", "march", "april", "may", "june", "july", "august",
-        "september", "october", "november", "december", "monday", "tuesday", "wednesday",
-        "thursday", "friday", "saturday", "sunday", "citizen", "charter", "department",
-        "health", "treatment", "center", "hospital", "pharmacy", "laboratory", "navigation",
-        "social", "classification", "indigent", "full", "payee", "discount", "senior",
-        "minor", "adult", "youth", "elderly", "general", "policy", "protocol", "guideline",
-        "guidelines", "process", "owner", "data", "analytics", "knowledge", "management",
-        "group", "caseload", "manager", "managers", "decking", "monitoring", "tool",
-        "services", "service", "programs", "fees", "pricelist", "key", "findings",
-        "highlights", "metrics", "trend", "trends", "forecast", "risk", "high", "low",
-        "moderate", "count", "counts", "percentage", "ratio", "average", "median",
-        "section", "unit", "division", "office", "chief", "director", "trc", "trclu",
-        "doh", "hamaka", "pwud", "pwuds", "opd", "acp", "abip", "dde", "dfw", "ccf",
-        "phu", "kmg", "hims", "maifip", "konsulta", "yakap", "subcart", "pcsu",
-        "first", "second", "third", "fourth", "last", "next", "previous", "current",
-        "no", "yes", "other", "others", "missing", "blank", "empty", "unencoded",
-        "name", "grounding", "local", "verified", "unverified", "matching", "records",
+        "alcohol", "brief", "intervention", "interventions", "drug", "free", "workplace",
+        "dependency", "examination", "emergency", "room", "clinical", "abstract",
+        "certificate", "psychological", "counselling", "counseling", "consultation",
+        "ambulance", "conduction", "admission", "inception", "phase", "area", "formal",
+        "rehabilitation", "daily", "census", "form", "forms", "sheet", "workbook",
+        "database", "dashboard", "patient", "patients", "client", "clients", "resident",
+        "residents", "male", "female", "unknown", "none", "redacted", "restricted",
+        "suppressed", "note", "warning", "notice", "recommendation", "recommendations",
+        "analysis", "report", "municipal", "municipality", "province", "barangay",
+        "region", "city", "town", "san", "santa", "santo", "la", "union", "ilocos",
+        "pangasinan", "benguet", "bauang", "agoo", "bacnotan", "balaoan", "bangar",
+        "burgos", "caba", "luna", "naguilian", "pugo", "rosario", "santol", "sudipen",
+        "tubao", "aringay", "january", "february", "march", "april", "may", "june",
+        "july", "august", "september", "october", "november", "december", "monday",
+        "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "citizen",
+        "charter", "department", "health", "treatment", "center", "hospital", "pharmacy",
+        "laboratory", "navigation", "social", "classification", "indigent", "full",
+        "payee", "discount", "senior", "minor", "adult", "youth", "elderly", "general",
+        "policy", "protocol", "guideline", "guidelines", "process", "owner", "data",
+        "analytics", "knowledge", "management", "group", "caseload", "manager",
+        "managers", "decking", "monitoring", "tool", "services", "service", "programs",
+        "fees", "pricelist", "key", "findings", "highlights", "metrics", "trend",
+        "trends", "forecast", "risk", "high", "low", "moderate", "count", "counts",
+        "percentage", "ratio", "average", "median", "section", "unit", "division",
+        "office", "chief", "director", "trc", "trclu", "doh", "hamaka", "pwud", "pwuds",
+        "opd", "acp", "abip", "dde", "dfw", "ccf", "phu", "kmg", "hims", "maifip",
+        "konsulta", "yakap", "subcart", "pcsu", "first", "second", "third", "fourth",
+        "last", "next", "previous", "current", "no", "yes", "other", "others", "missing",
+        "blank", "empty", "unencoded", "name", "grounding", "local", "verified",
+        "unverified", "matching", "records", "dorm", "dormitory", "stay", "duration",
+        "time", "duty", "shift", "shifts", "date", "admitted", "rendered", "graduation",
+        "expected", "location", "remarks", "isolation", "house", "care", "spiritual",
+        "religious", "sports", "recreation", "educational", "opportunities", "dental",
+        "nursing", "psychiatric", "psychosocial", "vocational", "livelihood", "family",
+        "inpatient", "medication", "medicine", "medicines", "inventory", "stock",
+        "expiry", "batch", "quantity", "days", "months", "years", "age", "sex", "gender",
+        "attendance", "session", "sessions", "activity", "activities", "overall",
+        "subtotal", "weekly", "monthly", "quarterly", "annual", "period", "span",
+        "window", "floor", "wing", "ward", "bed", "beds", "capacity", "occupancy",
+        "rate", "score", "tier", "level", "code", "number", "label", "field", "column",
+        "table", "chart", "graph", "list", "history", "timeline", "schedule", "morning",
+        "evening", "night", "day", "entries", "provided", "given", "received", "availed",
     }
 )
 
@@ -219,8 +241,8 @@ def _filter_rows_for_ollama_grounding(
     rows: list[dict[str, str]],
     schema: Any,
     prompt: str,
-) -> tuple[list[dict[str, str]], str]:
-    """Deterministically filters active rows by time, sex, and query tokens for local LLM grounding."""
+) -> tuple[list[dict[str, str]], str, list[tuple[str, list[dict[str, str]]]]]:
+    """Deterministically filters active rows by time, sex, explicit person match, or query tokens."""
     working = list(rows)
     applied: list[str] = []
 
@@ -240,6 +262,14 @@ def _filter_rows_for_ollama_grounding(
         ]
         applied.append(f"sex={target_sex}")
 
+    # Name-first exact person matching guarantees 100% row recall for a named patient/client
+    matched_people = find_query_matched_people(working, schema, prompt or "")
+    if matched_people:
+        person_rows = [r for _, p_rows in matched_people for r in p_rows]
+        names_preview = ", ".join(nm for nm, _ in matched_people[:3])
+        applied.append(f"person={names_preview}")
+        return person_rows, ", ".join(applied), matched_people
+
     terms = [
         t
         for t in _extract_query_filter_terms(prompt)
@@ -253,7 +283,12 @@ def _filter_rows_for_ollama_grounding(
                 for k, v in row.items()
                 if k != "_Anon_Person_Id" and str(v).strip()
             )
-            hits = sum(1 for t in terms if t in hay)
+            hay_tokens = set(_WORD_ALNUM_RE.findall(hay))
+            hits = sum(
+                1
+                for t in terms
+                if (t in hay_tokens if len(t) < 4 else (t in hay_tokens or t in hay))
+            )
             if hits > 0:
                 scored.append((hits, -idx, row))
         if scored:
@@ -265,29 +300,14 @@ def _filter_rows_for_ollama_grounding(
                 working = filtered
                 applied.append("terms=" + ",".join(terms[:4]))
 
-    return working, (", ".join(applied) if applied else "all active rows")
+    return working, (", ".join(applied) if applied else "all active rows"), []
 
 
 def _format_row_for_ollama(row: dict[str, str], schema: Any, *, names_only: bool) -> str:
-    person_name = schema.extract_person_name(row, max_len=64)
-    if names_only:
-        return f"- {person_name}" if is_non_empty_entry(person_name) else ""
-    parts: list[str] = []
-    if is_non_empty_entry(person_name):
-        parts.append(f"Name={person_name}")
-    split_cols = resolve_split_name_columns(schema.headers)
-    skip_cols = {"_Tab", "_Anon_Person_Id", schema.primary_name} | (
-        {c for c in split_cols if c} if split_cols else set()
+    formatted = format_grounded_row_with_services(
+        row, schema, names_only=names_only, max_val_len=48
     )
-    for col in schema.headers:
-        if col in skip_cols:
-            continue
-        val = sanitize_cell_label(row.get(col, ""), 48)
-        if is_non_empty_entry(val):
-            parts.append(f"{compact_header_label(col, 24)}={val}")
-        if len(parts) >= 6:
-            break
-    return f"- {' | '.join(parts)}" if parts else ""
+    return f"- {formatted}" if formatted else ""
 
 
 def _build_ollama_matching_rows_block(
@@ -298,7 +318,7 @@ def _build_ollama_matching_rows_block(
     access_policy: UserSheetAccessPolicy | None,
     active_workbook_keys: Sequence[str],
 ) -> str:
-    """Builds an RBAC-safe block of exact Python-matched rows so Ollama never guesses missing names."""
+    """Builds an RBAC-safe block of exact Python-matched rows and per-person service summaries for Ollama."""
     pairs = _select_active_workbooks(
         svc,
         role=role,
@@ -324,7 +344,7 @@ def _build_ollama_matching_rows_block(
             continue
         wb_title = sanitize_cell_label(wb.get("workbookTitle", "Workbook"), 60) or "Workbook"
         names_only = bool(wb.get("_namesOnly"))
-        matched_rows, filter_desc = _filter_rows_for_ollama_grounding(
+        matched_rows, filter_desc, matched_people = _filter_rows_for_ollama_grounding(
             prep.active_rows, schema, prompt
         )
         total = len(matched_rows)
@@ -333,6 +353,27 @@ def _build_ollama_matching_rows_block(
                 f"Workbook '{wb_title}' ({filter_desc}): 0 matching rows found — DO NOT invent any names."
             )
             continue
+
+        person_summary_block = ""
+        if matched_people and not names_only:
+            summary_lines: list[str] = []
+            for p_name, p_rows in matched_people:
+                summary_lines.extend(
+                    build_person_service_summary_lines(
+                        p_name,
+                        p_rows,
+                        schema,
+                        all_workbook_rows=prep.active_rows,
+                        wb_title=wb_title,
+                    )
+                )
+            if summary_lines:
+                person_summary_block = (
+                    "Consolidated Service & Record Summary (computed across 100% of matching rows):\n"
+                    + "\n".join(summary_lines)
+                    + "\n"
+                )
+
         shown = matched_rows[:row_cap]
         lines = [
             line
@@ -349,6 +390,7 @@ def _build_ollama_matching_rows_block(
         )
         blocks.append(
             f"Workbook '{wb_title}' ({filter_desc}) — Showing {len(lines)} of {total} exact rows{omit_note}:\n"
+            + person_summary_block
             + "\n".join(lines)
         )
 

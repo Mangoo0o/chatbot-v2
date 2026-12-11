@@ -2257,8 +2257,10 @@ class SheetService:
             for h in headers
             if any(str(r.get(h, "")).strip() != "" for _, r in selected)
         ] or list(headers[:12])
+        all_active_headers_set = set(active_headers)
         col_limit = 8 if multi_compact else 12
-        if len(active_headers) > col_limit:
+        was_pruned = len(active_headers) > col_limit
+        if was_pruned:
             if query:
                 q_terms = SheetService._extract_query_terms(query)
                 core_set: set[str] = {"_Tab", "_Program_Block"}
@@ -2289,7 +2291,32 @@ class SheetService:
             else:
                 active_headers = active_headers[:col_limit]
 
+        append_services_col = False
+        pruned_matrix_cols: tuple[str, ...] = ()
+        pruned_text_cols: tuple[str, ...] = ()
+        if (
+            was_pruned
+            and schema is not None
+            and not wb.get("_namesOnly")
+            and not wb.get("_namesRedacted")
+        ):
+            from app.person_service_summary import (
+                extract_row_services,
+                identify_service_columns,
+            )
+
+            m_cols, t_cols = identify_service_columns(schema)
+            dropped_service_cols = (set(m_cols) & all_active_headers_set) - set(active_headers)
+            if dropped_service_cols:
+                append_services_col = True
+                pruned_matrix_cols = m_cols
+                pruned_text_cols = t_cols
+                if len(active_headers) >= col_limit and len(active_headers) > 1:
+                    active_headers = active_headers[: col_limit - 1]
+
         compact_headers = [compact_header_label(h) for h in active_headers]
+        if append_services_col:
+            compact_headers.append("Services Rendered")
         block: list[str] = [header_line]
         if compact_headers:
             block.append("Columns: " + " | ".join(compact_headers))
@@ -2298,6 +2325,14 @@ class SheetService:
                 sanitize_prompt_label(row.get(h, ""), _MAX_CELL_PREVIEW_CHARS)
                 for h in active_headers
             ]
+            if append_services_col:
+                svcs = extract_row_services(
+                    row,
+                    schema,
+                    matrix_cols=pruned_matrix_cols,
+                    text_cols=pruned_text_cols,
+                )
+                vals.append(", ".join(svcs) if svcs else "None")
             block.append(f"R{row_num}: " + " | ".join(vals))
         return block
 

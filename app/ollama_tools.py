@@ -17,6 +17,10 @@ from app.ml_forecasting import (
     build_time_series_forecast_lines,
 )
 from app.ml_types import sanitize_cell_label
+from app.person_service_summary import (
+    build_structured_service_summary_dict,
+    format_grounded_row_with_services,
+)
 from app.python_query_tool import (
     _resolve_column_name,
     _row_matches_filter,
@@ -30,10 +34,8 @@ from app.sheet_analytics import (
     _get_ml_adapters,
     compact_header_label,
     extract_query_time_filter,
-    is_non_empty_entry,
     match_institutional_database,
     parse_full_date,
-    resolve_split_name_columns,
 )
 from app.sheets_service import SheetService, UserSheetAccessPolicy
 from app.trc_terminologies import (
@@ -206,25 +208,9 @@ def _resolve_permitted_workbook(
 
 
 def _format_compact_tool_row(row: dict[str, str], schema: Any, *, names_only: bool) -> str:
-    person_nm = schema.extract_person_name(row, max_len=64)
-    if names_only:
-        return person_nm if is_non_empty_entry(person_nm) else ""
-    parts: list[str] = []
-    if is_non_empty_entry(person_nm):
-        parts.append(f"Name={person_nm}")
-    split_cols = resolve_split_name_columns(schema.headers)
-    skip_cols = {"_Tab", "_Anon_Person_Id", schema.primary_name} | (
-        {c for c in split_cols if c} if split_cols else set()
+    return format_grounded_row_with_services(
+        row, schema, names_only=names_only, max_val_len=44
     )
-    for col in schema.headers:
-        if col in skip_cols:
-            continue
-        val = sanitize_cell_label(row.get(col, ""), 44)
-        if is_non_empty_entry(val):
-            parts.append(f"{compact_header_label(col, 24)}={val}")
-        if len(parts) >= 6:
-            break
-    return " | ".join(parts)
 
 
 def _exec_query_sheet_analytics(
@@ -283,7 +269,9 @@ def _exec_query_sheet_analytics(
                 rows = [
                     r
                     for r in rows
-                    if _row_matches_filter(r, col_name, val_str, is_sex_col=is_sex)
+                    if _row_matches_filter(
+                        r, col_name, val_str, is_sex_col=is_sex, schema=schema
+                    )
                 ]
         if time_filter.strip():
             tf = extract_query_time_filter(time_filter)
@@ -304,6 +292,16 @@ def _exec_query_sheet_analytics(
     out["matching_rows"] = formatted_rows
     out["matching_rows_shown"] = len(formatted_rows)
     out["matching_rows_total"] = len(rows)
+    if not names_only and rows:
+        svc_summary = build_structured_service_summary_dict(
+            rows, schema, all_workbook_rows=prep.active_rows
+        )
+        if (
+            svc_summary.get("services_received")
+            or svc_summary.get("services_with_zero_entries")
+            or svc_summary.get("text_services_breakdown")
+        ):
+            out["service_summary"] = svc_summary
     if len(rows) > len(formatted_rows):
         out["omitted_rows_note"] = (
             f"{len(rows) - len(formatted_rows)} additional row(s) omitted; NEVER invent names for omitted rows."

@@ -99,8 +99,23 @@ def _resolve_column_name(headers: Sequence[str], requested: str) -> str | None:
     return None
 
 
-def _row_matches_filter(row: dict[str, Any], col: str, expected: str, *, is_sex_col: bool) -> bool:
-    raw_val = str(row.get(col, "") or "").strip()
+def _row_matches_filter(
+    row: dict[str, Any],
+    col: str,
+    expected: str,
+    *,
+    is_sex_col: bool,
+    schema: Any | None = None,
+) -> bool:
+    raw_val = str(row.get(col) or "").strip()
+    if schema is not None:
+        split_cols = resolve_split_name_columns(schema.headers)
+        if split_cols is not None and (
+            col == schema.primary_name or col in split_cols
+        ):
+            combined_name = schema.extract_person_name(row, max_len=120).strip()
+            if combined_name:
+                raw_val = combined_name
     if not raw_val:
         return False
     exp_clean = expected.strip().lower()
@@ -112,6 +127,12 @@ def _row_matches_filter(row: dict[str, Any], col: str, expected: str, *, is_sex_
     val_low = raw_val.lower()
     if val_low == exp_clean or exp_clean in val_low:
         return True
+    # Token-order-insensitive match (e.g., "Lucky Joseph Subala" matches "Subala, Lucky Joseph Hernandez")
+    exp_tokens = [t for t in re.findall(r"[a-zÀ-ÿ0-9]{2,}", exp_clean) if t]
+    if len(exp_tokens) >= 2:
+        val_tokens = set(re.findall(r"[a-zÀ-ÿ0-9]{2,}", val_low))
+        if all(t in val_tokens or (len(t) >= 4 and t in val_low) for t in exp_tokens):
+            return True
     if len(exp_clean) >= 5 and len(val_low) >= 5:
         budget = 1 if len(exp_clean) <= 7 else 2
         if damerau_levenshtein(exp_clean, val_low, max_dist=budget) <= budget:
@@ -283,7 +304,13 @@ def run_filtered_sheet_query(
             if not col_name or not val_str:
                 continue
             is_sex = bool(schema.sex_col and col_name == schema.sex_col)
-            rows = [r for r in rows if _row_matches_filter(r, col_name, val_str, is_sex_col=is_sex)]
+            rows = [
+                r
+                for r in rows
+                if _row_matches_filter(
+                    r, col_name, val_str, is_sex_col=is_sex, schema=schema
+                )
+            ]
             applied_filters[compact_header_label(col_name, 36)] = sanitize_cell_label(val_str, 48)
 
     enforce_k = bool(wb.get("_namesRedacted"))

@@ -4590,6 +4590,33 @@ def _build_single_workbook_dynamic_lines(
             enforce_k=enforce_k,
         )
     )
+    if not enforce_k and not item.workbook.get("_namesOnly") and combined_value_query:
+        from app.person_service_summary import (
+            build_person_service_summary_lines,
+            find_query_matched_people,
+        )
+
+        person_scope_rows = (
+            _filter_rows_by_time(rows, schema.date_cols, query_time_filter)[0]
+            if (query_time_filter.is_active and schema.date_cols)
+            else rows
+        )
+        matched_people = find_query_matched_people(
+            person_scope_rows, schema, combined_value_query, max_people=5
+        )
+        if matched_people:
+            wb_lines.append(
+                "\n  [Matched Person Consolidated Service & Record Summary (100% of matching rows)]:"
+            )
+            for p_name, p_rows in matched_people:
+                wb_lines.extend(
+                    build_person_service_summary_lines(
+                        p_name,
+                        p_rows,
+                        schema,
+                        all_workbook_rows=rows,
+                    )
+                )
     time_filters = _collect_workbook_time_filters(
         rows,
         schema,
