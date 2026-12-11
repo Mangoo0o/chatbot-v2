@@ -8,6 +8,7 @@ import re
 from typing import Any
 
 from app.ml_types import sanitize_cell_label
+from app.spell_normalizer import damerau_levenshtein
 
 _OPCR_PREFIX_RE = re.compile(r"(?:^|\s)\([A-Za-z]\)\s+\S")
 _OPCR_CODE_EXTRACT_RE = re.compile(r"(?:^|\s)(\([A-Za-z]\)\s+\S.*)")
@@ -15,10 +16,14 @@ _OPCR_LETTER_RE = re.compile(r"\(([A-Za-z])\)")
 _TEXT_SERVICE_HEADER_RE = re.compile(
     r"\b(?:service(?:s)?\s+(?:provided|rendered|availed|given|type)|type\s+of\s+service|"
     r"all\s+services\s+availed|intervention(?:s)?|activity|activities|treatment\s+given|"
-    r"procedure(?:s)?|assistance\s+provided)\b",
+    r"procedure(?:s)?|assistance\s+provided|"
+    r"(?:opd|acp|abip|abi|er|pcsu|yakap|social|program|client|patient|medical)[\s/]+(?:[\w/]+\s+)?services?|"
+    r"for\s+consultation(?:/check[\s-]*up)?)\b"
+    r"|^\s*(?:availed\s+)?services?(?:\s+availed)?\s*$",
     re.IGNORECASE,
 )
 _AGE_COL_RE = re.compile(r"\bage\b", re.IGNORECASE)
+_PROGRAM_COL_RE = re.compile(r"\bprogram\b", re.IGNORECASE)
 _PHASE_COL_RE = re.compile(r"\bphase\b", re.IGNORECASE)
 _LOC_COL_RE = re.compile(r"\b(?:location|dormitory|province|municipality|city|address)\b", re.IGNORECASE)
 _REMARKS_COL_RE = re.compile(r"\b(?:remarks?|notes?)\b", re.IGNORECASE)
@@ -30,7 +35,8 @@ _NON_MATRIX_SERVICE_HEADER_RE = re.compile(
     r"contact|phone|mobile|email|birthday|birth\s*date|dob|philhealth|pin|ccf|"
     r"registry|casefile|case\s*file|referred|referral\s+source|court|batch|"
     r"lot|expiry|expiration|stock|balance|qty|quantity|price|cost|amount|fee|"
-    r"discount|classification|income|occupation|civil\s+status|religion|education)\b"
+    r"discount|classification|income|occupation|civil\s+status|religion|education|"
+    r"attended|attendance|nature\s+of\s+entry|client\s+type|if\s+pwud|affiliation|enlistment)\b"
     r"|^no\.?$|^id$",
     re.IGNORECASE,
 )
@@ -43,29 +49,90 @@ _MENTION_STRIP_RE = re.compile(r"@[a-zA-Z0-9_-]+")
 _PERSON_QUERY_STOPWORDS = frozenset(
     {
         "the", "and", "for", "from", "with", "what", "who", "how", "many", "much",
-        "show", "list", "all", "are", "was", "were", "will", "can", "you", "this",
+        "show", "list", "lists", "all", "are", "was", "were", "will", "can", "you", "this",
         "that", "have", "has", "had", "does", "did", "there", "their", "they", "them",
-        "his", "her", "its", "our", "your", "please", "give", "given", "tell", "about",
+        "his", "her", "its", "our", "your", "please", "kindly", "give", "given", "tell", "about",
         "check", "find", "lookup", "look", "search", "during", "stay", "staying",
-        "residential", "program", "meddetox", "detox", "opd", "aftercare", "outpatient",
+        "residential", "program", "programs", "meddetox", "detox", "opd", "aftercare", "outpatient",
         "service", "services", "received", "availed", "provided", "rendered", "record",
         "records", "entry", "entries", "patient", "patients", "client", "clients",
         "resident", "residents", "pasyente", "kliyente", "sheet", "sheets", "workbook",
-        "form", "table", "row", "rows", "data", "status", "details", "summary",
-        "summarize", "report", "history", "profile", "dossier", "active", "current",
-        "total", "count", "male", "female", "sex", "gender", "age", "date", "month",
-        "year", "day", "time", "duty", "shift", "dorm", "duration", "phase", "location",
-        "province", "municipality", "senior", "junior", "ipa",
+        "workbooks", "form", "forms", "table", "tables", "row", "rows", "data", "status", "details",
+        "summary", "summarize", "report", "reports", "history", "profile", "dossier", "active",
+        "inactive", "current", "total", "count", "male", "female", "sex", "gender", "age", "date",
+        "dates", "month", "year", "day", "time", "duty", "shift", "dorm", "duration", "phase",
+        "phases", "location", "province", "municipality", "senior", "junior", "ipa",
         "january", "february", "march", "april", "may", "june", "july", "august",
         "september", "october", "november", "december", "into", "under", "over",
-        "since", "until", "between", "within", "mga", "ang", "sa", "ng", "na", "po",
-        "ba", "kay", "ni", "si", "sino", "ano", "anong", "ilista", "ipakita", "ibigay",
+        "since", "until", "between", "within", "before", "after", "across", "only",
+        "without", "each", "every", "where", "when", "which", "why", "also", "just",
+        "mga", "ang", "sa", "ng", "na", "po", "ba", "kay", "ni", "si", "sino", "ano",
+        "anong", "ilista", "ipakita", "ibigay", "lang", "naman", "yung", "para", "tungkol",
+        "lahat", "ngayon", "kailan", "saan", "paano", "bakit", "ilang", "ilan", "mano",
+        "asino", "anya", "sadino", "kaano", "apay", "kasano", "dagiti", "iti", "salamat",
         "pharmacy", "konsulta", "yakap", "subcart", "pwuds", "dashboard", "monitoring",
         "social", "classification", "decking", "navigation", "dfw", "phu", "ccf",
-        "formatted", "markdown", "provide", "dates", "structured", "concise",
-        "detailed", "breakdown", "columns", "column",
+        "acp", "dde", "abip", "pcsu", "fpe", "maifip", "indigent", "eligible", "eligibility",
+        "formatted", "markdown", "provide", "structured", "concise", "detailed", "breakdown",
+        "columns", "column", "chronological", "order", "source", "sources", "chart", "graph",
+        "plot", "full", "complete", "verified", "actual", "recorded", "logged", "enrolled",
+        "admitted", "discharged", "graduated", "unique", "people", "person", "persons",
+        "someone", "anyone", "everyone", "other", "others", "none", "make", "create",
+        "generate", "export", "print", "display", "write", "include", "including", "based",
+        "last", "next", "here", "thank", "thanks", "type", "types", "class", "tier", "tiers",
+        "drug", "test", "testing", "medical", "mental", "health", "nursing", "dental",
+        "psychological", "spiritual", "sports", "recreation", "educational", "counseling",
+        "counselling", "coaching", "modalities", "individual", "group", "screening",
+        "assessment", "remarks", "notes", "note", "contact", "address", "birthday", "dob",
+        "formal", "rehabilitation", "rehab", "fee", "fees", "price", "pricelist", "cost",
+        "steps", "checklist", "clearance", "requirements", "requirement", "policy", "policies",
+        "guideline", "guidelines", "protocol", "protocols", "long", "more", "less", "most",
+        "least", "rate", "rates", "occupancy", "capacity", "beds", "bed", "stock", "stocks",
+        "medicine", "medicines", "meds", "expiring", "expired", "expiry", "dropout", "risk",
+        "anomaly", "anomalies", "forecast", "trend", "trends", "compare", "comparison",
     }
 )
+
+_EXPLICIT_PERSON_CUE_RE = re.compile(
+    r"\b(?:given\s+to|received\s+by|availed\s+by|rendered\s+to|provided\s+to|"
+    r"services?\s+(?:of|for|given\s+to)|records?\s+(?:of|for)|"
+    r"history\s+(?:of|for)|dossier\s+(?:of|for)?|profile\s+(?:of|for)|"
+    r"status\s+of|find|lookup|look\s+up|search\s+for|"
+    r"(?:patient|client|resident)\s+named|para\s+kay|kay|ni|si)\s+"
+    r"([a-zÀ-ÿ][a-zÀ-ÿ'., -]{2,48})",
+    re.IGNORECASE,
+)
+
+
+def extract_explicit_person_lookup_terms(
+    query: str,
+    headers: Sequence[str] = (),
+    *,
+    workbook_title: str = "",
+    mention_key: str = "",
+) -> tuple[str, ...]:
+    """Extracts target name tokens ONLY when the query explicitly uses person-lookup phrasing."""
+    cleaned = _MENTION_STRIP_RE.sub(" ", query or "")
+    captured_tokens: list[str] = []
+    seen: set[str] = set()
+    for m in _EXPLICIT_PERSON_CUE_RE.finditer(cleaned):
+        span = m.group(1).lower()
+        for tok in _WORD_TOKEN_RE.findall(span):
+            if len(tok) < 4 or tok.isdigit() or tok in _PERSON_QUERY_STOPWORDS:
+                continue
+            if tok not in seen:
+                seen.add(tok)
+                captured_tokens.append(tok)
+    if not captured_tokens:
+        return ()
+    schema_meta_tokens: set[str] = set()
+    for h in headers:
+        schema_meta_tokens.update(_WORD_TOKEN_RE.findall(str(h or "").lower()))
+    if workbook_title:
+        schema_meta_tokens.update(_WORD_TOKEN_RE.findall(workbook_title.lower()))
+    if mention_key:
+        schema_meta_tokens.update(_WORD_TOKEN_RE.findall(mention_key.replace("_", " ").lower()))
+    return tuple(tok for tok in captured_tokens if tok not in schema_meta_tokens)
 
 
 def _is_non_empty(raw: Any) -> bool:
@@ -205,6 +272,10 @@ def _select_compact_meta_columns(
 
     _add_pri(schema.primary_date)
     for col in schema.headers:
+        if _PROGRAM_COL_RE.search(col):
+            _add_pri(col)
+            break
+    for col in schema.headers:
         if _DUTY_COL_RE.search(col):
             _add_pri(col)
             break
@@ -274,7 +345,7 @@ def format_grounded_row_with_services(
         if _is_non_empty(val):
             parts.append(f"{_compact_label(col, 24)}={val}")
             meta_added += 1
-        if meta_added >= 4:
+        if meta_added >= 5:
             break
 
     services = extract_row_services(row, schema, matrix_cols=matrix_cols, text_cols=text_cols)
@@ -331,60 +402,111 @@ def find_query_matched_people(
             display_names[norm] = raw_name
             person_tokens_map[norm] = set(_WORD_TOKEN_RE.findall(raw_name.lower()))
 
-    scored: list[tuple[int, int, str]] = []
-    for norm, p_toks in person_tokens_map.items():
-        if not p_toks:
-            continue
-        exact_hits = 0
-        prefix_hits = 0
-        for qt in query_tokens:
-            if qt in p_toks:
-                exact_hits += 1
-            elif len(qt) >= 4 and any(pt.startswith(qt) for pt in p_toks):
-                prefix_hits += 1
-        total_hits = exact_hits + prefix_hits
-        if total_hits >= 2:
-            scored.append((total_hits, exact_hits, norm))
-        elif exact_hits == 1:
-            # Single-token surname/first-name match allowed only for distinctive >=5-char tokens
-            matched_toks = [qt for qt in query_tokens if qt in p_toks and len(qt) >= 5]
-            if matched_toks:
-                scored.append((1, 1, norm))
+    header_tokens: set[str] = set()
+    for h in schema.headers:
+        header_tokens.update(_WORD_TOKEN_RE.findall(str(h or "").lower()))
 
-    if not scored:
-        return []
-
-    best_total = max(item[0] for item in scored)
-    if best_total >= 2:
-        # Require top-tier multi-token matches (allow missing 1 middle/suffix token if best_total >= 3)
-        min_keep = best_total if best_total == 2 else max(2, best_total - 1)
-        winners = [norm for tot, _ex, norm in sorted(scored, reverse=True) if tot >= min_keep]
-    else:
-        # Single-token match: only treat as explicit person lookup when uniquely selective (<= 3 people)
-        # AND the matched token is not a location/status/categorical value present in non-name columns
-        single_winners = [norm for _tot, _ex, norm in scored]
-        if len(single_winners) > 3:
-            return []
-        matched_single_toks = {
-            qt
-            for norm in single_winners
-            for qt in query_tokens
-            if qt in person_tokens_map[norm] and len(qt) >= 5
-        }
+    def _is_non_name_value_token(tokens_to_check: set[str]) -> bool:
+        if not tokens_to_check:
+            return False
         non_name_cols = [
             c
             for c in schema.headers
             if c not in {"_Tab", "_Anon_Person_Id", schema.primary_name}
             and c not in set(schema.name_cols)
-            and (_LOC_COL_RE.search(c) or _STATUS_COL_RE.search(c) or _PHASE_COL_RE.search(c))
+            and (
+                _LOC_COL_RE.search(c)
+                or _STATUS_COL_RE.search(c)
+                or _PHASE_COL_RE.search(c)
+                or _PROGRAM_COL_RE.search(c)
+                or _TEXT_SERVICE_HEADER_RE.search(c)
+            )
         ]
-        if matched_single_toks and non_name_cols:
-            for row in rows:
-                for col in non_name_cols:
-                    cell_toks = set(_WORD_TOKEN_RE.findall(str(row.get(col) or "").lower()))
-                    if cell_toks & matched_single_toks:
-                        return []
-        winners = single_winners
+        if not non_name_cols:
+            return False
+        for row in rows:
+            for col in non_name_cols:
+                cell_toks = set(_WORD_TOKEN_RE.findall(str(row.get(col) or "").lower()))
+                if cell_toks & tokens_to_check:
+                    return True
+        return False
+
+    multi_scored: list[tuple[int, int, str]] = []
+    single_exact: list[tuple[str, str]] = []
+    single_prefix: list[tuple[str, str]] = []
+    single_fuzzy: list[tuple[str, str]] = []
+
+    for norm, p_toks in person_tokens_map.items():
+        if not p_toks:
+            continue
+        exact_matched = [qt for qt in query_tokens if qt in p_toks]
+        prefix_matched = [
+            qt
+            for qt in query_tokens
+            if qt not in p_toks
+            and len(qt) >= 4
+            and any(
+                pt.startswith(qt) and (len(qt) >= 5 or len(pt) <= 7)
+                for pt in p_toks
+            )
+        ]
+        exact_hits = len(exact_matched)
+        prefix_hits = len(prefix_matched)
+        total_hits = exact_hits + prefix_hits
+        if total_hits >= 2:
+            multi_scored.append((total_hits, exact_hits, norm))
+        elif exact_hits == 1:
+            if len(exact_matched[0]) >= 5:
+                single_exact.append((norm, exact_matched[0]))
+        elif prefix_hits == 1:
+            qt = prefix_matched[0]
+            if qt not in header_tokens:
+                single_prefix.append((norm, qt))
+        else:
+            for qt in query_tokens:
+                if len(qt) < 5 or qt in header_tokens:
+                    continue
+                if any(
+                    len(pt) >= 5
+                    and pt[0] == qt[0]
+                    and damerau_levenshtein(qt, pt, max_dist=1) == 1
+                    for pt in p_toks
+                ):
+                    single_fuzzy.append((norm, qt))
+                    break
+
+    if multi_scored:
+        best_total = max(item[0] for item in multi_scored)
+        # Require top-tier multi-token matches (allow missing 1 middle/suffix token if best_total >= 3)
+        min_keep = best_total if best_total == 2 else max(2, best_total - 1)
+        winners = [norm for tot, _ex, norm in sorted(multi_scored, reverse=True) if tot >= min_keep]
+    elif single_exact:
+        # Single-token exact match: only treat as explicit person lookup when selective (<= 3 people)
+        # AND the matched token is not a location/status/phase/service value in non-name columns
+        if len(single_exact) > 3:
+            return []
+        matched_toks = {qt for _norm, qt in single_exact}
+        if _is_non_name_value_token(matched_toks):
+            return []
+        winners = [norm for norm, _qt in single_exact]
+    elif single_prefix:
+        # Single-token nickname/prefix match (e.g., "papam" -> "Papama"): selective (<= 3 people) and non-value
+        if len(single_prefix) > 3:
+            return []
+        matched_toks = {qt for _norm, qt in single_prefix}
+        if _is_non_name_value_token(matched_toks):
+            return []
+        winners = [norm for norm, _qt in single_prefix]
+    elif single_fuzzy:
+        # Single-token 1-edit typo match (e.g., "papma" -> "Papama"): highly selective (<= 2 people)
+        if len(single_fuzzy) > 2:
+            return []
+        matched_toks = {qt for _norm, qt in single_fuzzy}
+        if _is_non_name_value_token(matched_toks):
+            return []
+        winners = [norm for norm, _qt in single_fuzzy]
+    else:
+        return []
 
     return [(display_names[norm], by_person[norm]) for norm in winners[:max_people]]
 

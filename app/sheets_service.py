@@ -49,6 +49,7 @@ from app.query_router import (
     SheetQueryIntent,
     TRC_SHORT_DOMAIN_CODES,
     WorkbookSearchIndex,
+    _INDEX_STOPWORDS,
     build_workbook_search_index,
     detect_goal_target_databases,
     detect_process_policy_goal,
@@ -2003,9 +2004,20 @@ class SheetService:
         bridged_names: Sequence[str] = (),
         schema: WorkbookSchema | None = None,
         require_match: bool = False,
+        workbook_title: str = "",
+        mention_key: str = "",
     ) -> list[tuple[int, dict[str, str]]]:
         """Ranks permitted rows against the user query, bridging cross-workbook entities with person-diverse selection."""
-        if len(rows) <= max_rows and not require_match:
+        from app.person_service_summary import extract_explicit_person_lookup_terms
+
+        distinctive_terms = extract_explicit_person_lookup_terms(
+            query,
+            headers or (),
+            workbook_title=workbook_title,
+            mention_key=mention_key,
+        )
+        effective_require_match = bool(require_match or (distinctive_terms and not bridged_names))
+        if len(rows) <= max_rows and not effective_require_match:
             return [(idx + 1, row) for idx, row in enumerate(rows)]
 
         active_tf = (
@@ -2016,7 +2028,8 @@ class SheetService:
             eff_schema.date_cols if (active_tf.is_active and eff_schema is not None) else ()
         )
 
-        terms = SheetService._extract_query_terms(query)[:32]
+        raw_terms = SheetService._extract_query_terms(query)[:32]
+        terms = list(distinctive_terms) if (distinctive_terms and not bridged_names) else raw_terms
         if not terms and not bridged_names and not (active_tf.is_active and date_cols):
             return [(idx + 1, row) for idx, row in enumerate(rows[:5])]
 
@@ -2037,13 +2050,17 @@ class SheetService:
             for part in t.split("_")
             if part
         }
-        expanded_concepts = frozenset(
-            t
-            for t in tokenize_with_concepts(cleaned_for_concepts)
-            if not t.startswith("concept:")
-            and "_" not in t
-            and t not in terms
-            and t not in underscore_parts
+        expanded_concepts = (
+            frozenset()
+            if (distinctive_terms and not bridged_names)
+            else frozenset(
+                t
+                for t in tokenize_with_concepts(cleaned_for_concepts)
+                if not t.startswith("concept:")
+                and "_" not in t
+                and t not in terms
+                and t not in underscore_parts
+            )
         )
         term_trigrams = tuple(
             (t, char_trigram_vector(t)) for t in dict.fromkeys(terms) if len(t) >= 4
@@ -2077,7 +2094,9 @@ class SheetService:
                 query_term_trigrams=term_trigrams,
             )
             if date_cols and row_matches_time_filter(row, date_cols, active_tf):
-                score += 3.0
+                # Do not let a date match alone resurrect unrelated rows when a specific entity/person term missed
+                if not (distinctive_terms and not bridged_names and score <= 0.0):
+                    score += 3.0
             matched_person_key = ""
             if bridged_surnames_and_full:
                 row_person = (
@@ -2102,7 +2121,7 @@ class SheetService:
 
         scored.sort(key=lambda item: (-item[0], item[2]))
         if not scored:
-            if require_match:
+            if effective_require_match:
                 return []
             return [(idx + 1, row) for idx, row in enumerate(rows[:5])]
 
@@ -2280,6 +2299,10 @@ class SheetService:
                         core_set.add(schema.sex_col)
                     if schema.stay_col:
                         core_set.add(schema.stay_col)
+                    for h_cand in active_headers:
+                        h_low = h_cand.lower()
+                        if "program" in h_low or "phase" in h_low or "service" in h_low or "consultation" in h_low:
+                            core_set.add(h_cand)
                 matched_cell_cols = frozenset(
                     h
                     for h in active_headers
@@ -2314,7 +2337,7 @@ class SheetService:
             )
 
             m_cols, t_cols = identify_service_columns(schema)
-            dropped_service_cols = (set(m_cols) & all_active_headers_set) - set(active_headers)
+            dropped_service_cols = ((set(m_cols) | set(t_cols)) & all_active_headers_set) - set(active_headers)
             if dropped_service_cols:
                 append_services_col = True
                 pruned_matrix_cols = m_cols
@@ -2353,8 +2376,16 @@ class SheetService:
         time_filter: TimeFilter | None = None,
         intent: SheetQueryIntent | None = None,
         search_indexes: list[WorkbookSearchIndex] | None = None,
+        is_admin: bool = False,
+        zero_match_person_sheets: Sequence[str] = (),
     ) -> tuple[list[str], list[str]]:
         """Splits table rows into tiny static active-only blocks and selective dynamic lookup blocks."""
+        from app.person_service_summary import (
+            extract_explicit_person_lookup_terms,
+            find_query_matched_people,
+            sort_person_rows_chronologically,
+        )
+
         items = (
             prepared if prepared is not None else prepare_workbooks(safe_workbooks)
         )
@@ -2386,43 +2417,86 @@ class SheetService:
         cumulative_static_rows = 0
         cumulative_static_chars = 0
 
-        person_matched_wb_indices: set[int] = set()
-        if len(items) >= 2 and query and (intent is None or intent.wants_raw_rows):
-            from app.person_service_summary import find_query_matched_people
-
+        person_matches_by_wb: dict[int, list[tuple[str, list[dict[str, str]]]]] = {}
+        if query and (intent is None or intent.wants_raw_rows):
             for p_idx, p_item in enumerate(items):
                 if p_item.workbook.get("_namesRedacted"):
                     continue
-                if find_query_matched_people(p_item.active_rows, p_item.schema, query, max_people=5):
-                    person_matched_wb_indices.add(p_idx)
+                mp = find_query_matched_people(
+                    p_item.active_rows, p_item.schema, query, max_people=5
+                )
+                if mp:
+                    person_matches_by_wb[p_idx] = mp
+
+        person_row_cap = 40 if is_admin else MAX_NON_ADMIN_NAMED_RECORDS_PER_TURN
+        active_tf = (
+            time_filter if time_filter is not None else extract_query_time_filter(query)
+        )
+        in_scope_zero_person_sheets: list[str] = []
 
         for idx, item in enumerate(items):
             headers = list(item.schema.headers)
             rows = item.active_rows
+            wb_title = sanitize_prompt_label(item.workbook.get("workbookTitle", "Untitled")) or "Untitled"
+            wb_mention = sanitize_prompt_label(item.workbook.get("mentionKey", "Sheet")) or "Sheet"
+            tabs_summary = sanitize_prompt_label(item.workbook.get("tabsSummary", "Primary Tab")) or "Primary Tab"
             if item.workbook.get("_namesRedacted"):
                 # Aggregate-Only privacy guard: NEVER embed raw individual row slices on Other-Info-Only sheets (prevents k=1 singling-out)
-                title = sanitize_prompt_label(item.workbook.get("workbookTitle", "Untitled")) or "Untitled"
-                mention = sanitize_prompt_label(item.workbook.get("mentionKey", "Sheet")) or "Sheet"
-                tabs_summary = sanitize_prompt_label(item.workbook.get("tabsSummary", "Primary Tab")) or "Primary Tab"
                 dynamic_blocks.append(
-                    f"\n=== Workbook: {title} (@{mention}) | Tabs: {tabs_summary} "
+                    f"\n=== Workbook: {wb_title} (@{wb_mention}) | Tabs: {tabs_summary} "
                     f"| Aggregate-Only Mode (Other Info Only): Individual row tables suppressed for RA 10173 privacy "
                     "— answer strictly from the Python aggregate analytics above ==="
                 )
                 continue
-            if person_matched_wb_indices and idx not in person_matched_wb_indices:
-                title = sanitize_prompt_label(item.workbook.get("workbookTitle", "Untitled")) or "Untitled"
-                mention = sanitize_prompt_label(item.workbook.get("mentionKey", "Sheet")) or "Sheet"
-                tabs_summary = sanitize_prompt_label(item.workbook.get("tabsSummary", "Primary Tab")) or "Primary Tab"
+            if person_matches_by_wb and idx not in person_matches_by_wb:
+                in_scope_zero_person_sheets.append(wb_title)
                 dynamic_blocks.append(
-                    f"\n=== Workbook: {title} (@{mention}) | Tabs: {tabs_summary} "
+                    f"\n=== Workbook: {wb_title} (@{wb_mention}) | Tabs: {tabs_summary} "
                     f"| Total Rows: {len(rows)} | Shown Rows: 0 (no rows matching requested person) ==="
                 )
                 continue
+
+            if idx in person_matches_by_wb:
+                matched_rows = [
+                    r for _p_name, p_rows in person_matches_by_wb[idx] for r in p_rows
+                ]
+                if active_tf.is_active and item.schema.date_cols:
+                    matched_rows = [
+                        r
+                        for r in matched_rows
+                        if row_matches_time_filter(r, item.schema.date_cols, active_tf)
+                    ]
+                ordered_rows = sort_person_rows_chronologically(matched_rows, item.schema)
+                selected = [
+                    (r_i + 1, row)
+                    for r_i, row in enumerate(ordered_rows[:person_row_cap])
+                ]
+                dynamic_blocks.extend(
+                    self._render_workbook_table_block(
+                        item.workbook,
+                        headers,
+                        len(rows),
+                        selected,
+                        single_wb=single_wb,
+                        multi_compact=multi_compact,
+                        query=query,
+                        schema=item.schema,
+                    )
+                )
+                continue
+
+            wb_distinctive_terms = extract_explicit_person_lookup_terms(
+                query,
+                headers,
+                workbook_title=wb_title,
+                mention_key=wb_mention,
+            )
             flag_col = _find_maifip_flag_column(headers) if maifip_filter else None
             can_embed_static = (
                 not multi_compact
                 and not flag_col
+                and not person_matches_by_wb
+                and not (wb_distinctive_terms and (intent is None or intent.wants_raw_rows))
                 and (cumulative_static_rows + len(rows))
                 <= STATIC_FULL_TABLE_MAX_ACTIVE_ROWS
             )
@@ -2445,11 +2519,8 @@ class SheetService:
 
             # Skip raw row dumps on pure aggregate/count/chart queries when Python already computed 100% exact numbers
             if intent is not None and not intent.wants_raw_rows:
-                title = sanitize_prompt_label(item.workbook.get("workbookTitle", "Untitled")) or "Untitled"
-                mention = sanitize_prompt_label(item.workbook.get("mentionKey", "Sheet")) or "Sheet"
-                tabs_summary = sanitize_prompt_label(item.workbook.get("tabsSummary", "Primary Tab")) or "Primary Tab"
                 dynamic_blocks.append(
-                    f"\n=== Workbook: {title} (@{mention}) | Tabs: {tabs_summary} "
+                    f"\n=== Workbook: {wb_title} (@{wb_mention}) | Tabs: {tabs_summary} "
                     f"| Total Rows: {len(rows)} | Shown Rows: 0 (aggregate query — use exact Python analytics above) ==="
                 )
                 continue
@@ -2488,6 +2559,8 @@ class SheetService:
                 search_index=wb_index,
                 bridged_names=effective_bridged_names,
                 schema=item.schema,
+                workbook_title=wb_title,
+                mention_key=wb_mention,
             )
             dynamic_blocks.extend(
                 self._render_workbook_table_block(
@@ -2500,6 +2573,30 @@ class SheetService:
                     query=query,
                     schema=item.schema,
                 )
+            )
+
+        if person_matches_by_wb:
+            matched_names = list(
+                dict.fromkeys(
+                    p_name
+                    for mp_list in person_matches_by_wb.values()
+                    for p_name, _ in mp_list
+                )
+            )
+            all_zero_titles = list(
+                dict.fromkeys([*in_scope_zero_person_sheets, *zero_match_person_sheets])
+            )
+            if all_zero_titles and matched_names:
+                names_lbl = ", ".join(matched_names[:3])
+                dynamic_blocks.append(
+                    f"\n[VERIFIED ZERO-MATCH SHEETS FOR {names_lbl}]: "
+                    f"No matching records exist in: {', '.join(all_zero_titles[:10])}. "
+                    "NEVER borrow, infer, or cite rows, dates, or services from those sheets."
+                )
+            dynamic_blocks.append(
+                "Per-person chronological formatting note: List every verified row above in chronological order "
+                "with Date, Program/Phase (when present), Service, and Source Sheet, explicitly noting when a service "
+                "is logged multiple times on the same date."
             )
 
         if double_filter_lines:
@@ -2857,10 +2954,13 @@ class SheetService:
         search_indexes: list[WorkbookSearchIndex] | None = None,
     ) -> list[dict[str, Any]]:
         """Scopes multiple workbooks to the subset whose row values match query terms (including 2-3 char TRC codes)."""
+        _content_noise = _INDEX_STOPWORDS | frozenset(
+            {"dates", "formatted", "markdown", "provide", "given", "provided", "rendered"}
+        )
         q_terms = [
             t
             for t in cls._extract_query_terms(text)
-            if len(t) >= 4 or t in TRC_SHORT_DOMAIN_CODES
+            if (len(t) >= 4 or t in TRC_SHORT_DOMAIN_CODES) and t not in _content_noise
         ]
         if not q_terms:
             return []
@@ -3099,37 +3199,55 @@ class SheetService:
                     i for i, wb in enumerate(safe_workbooks) if id(wb) in title_ids
                 ]
             else:
-                content_matched = self._match_workbooks_by_content(
-                    query,
-                    safe_workbooks,
-                    search_indexes=search_indexes,
-                )
-                if content_matched:
-                    content_ids = {id(wb) for wb in content_matched}
-                    scoped_indices = [
-                        i
-                        for i, wb in enumerate(safe_workbooks)
-                        if id(wb) in content_ids
-                    ]
+                from app.person_service_summary import find_query_matched_people
+
+                person_matched_indices: list[int] = []
+                for p_i, wb in enumerate(safe_workbooks):
+                    if wb.get("_namesRedacted"):
+                        continue
+                    if prepared_workbooks is not None and p_i < len(prepared_workbooks):
+                        p_rows = prepared_workbooks[p_i].active_rows
+                        p_schema = prepared_workbooks[p_i].schema
+                    else:
+                        p_rows = list(wb.get("rows") or ())
+                        p_schema = WorkbookSchema.from_headers(list(wb.get("headers") or ()))
+                    if find_query_matched_people(p_rows, p_schema, query, max_people=5):
+                        person_matched_indices.append(p_i)
+
+                if 1 <= len(person_matched_indices) < len(safe_workbooks):
+                    scoped_indices = person_matched_indices
                 else:
-                    goal_db_nums = set(detect_goal_target_databases(query))
-                    if goal_db_nums:
-                        goal_indices = [
+                    content_matched = self._match_workbooks_by_content(
+                        query,
+                        safe_workbooks,
+                        search_indexes=search_indexes,
+                    )
+                    if content_matched:
+                        content_ids = {id(wb) for wb in content_matched}
+                        scoped_indices = [
                             i
                             for i, wb in enumerate(safe_workbooks)
-                            if (
-                                spec := match_institutional_database(
-                                    workbook_title=str(wb.get("workbookTitle", "")),
-                                    mention_key=str(wb.get("mentionKey", "")),
-                                    headers=wb.get("headers") or (),
-                                    tab_names=wb.get("tabNames") or (),
-                                )
-                            )
-                            is not None
-                            and spec.db_number in goal_db_nums
+                            if id(wb) in content_ids
                         ]
-                        if 1 <= len(goal_indices) < len(safe_workbooks):
-                            scoped_indices = goal_indices
+                    else:
+                        goal_db_nums = set(detect_goal_target_databases(query))
+                        if goal_db_nums:
+                            goal_indices = [
+                                i
+                                for i, wb in enumerate(safe_workbooks)
+                                if (
+                                    spec := match_institutional_database(
+                                        workbook_title=str(wb.get("workbookTitle", "")),
+                                        mention_key=str(wb.get("mentionKey", "")),
+                                        headers=wb.get("headers") or (),
+                                        tab_names=wb.get("tabNames") or (),
+                                    )
+                                )
+                                is not None
+                                and spec.db_number in goal_db_nums
+                            ]
+                            if 1 <= len(goal_indices) < len(safe_workbooks):
+                                scoped_indices = goal_indices
 
         scoped_workbooks = [safe_workbooks[i] for i in scoped_indices]
         scoped_prepared = (
@@ -3607,6 +3725,20 @@ class SheetService:
         )
         if parsed_slash is not None and parsed_slash.intent_overrides:
             intent = dataclass_replace(intent, **parsed_slash.intent_overrides)
+        is_admin_caller = bool(
+            (access_policy is not None and access_policy.is_admin)
+            or (access_policy is None and role_label == "ADMIN")
+        )
+        scoped_wb_ids = {id(wb) for wb in safe_workbooks}
+        zero_match_person_sheets = (
+            tuple(
+                sanitize_prompt_label(wb.get("workbookTitle", "Workbook"), 56) or "Workbook"
+                for wb in all_safe_workbooks
+                if id(wb) not in scoped_wb_ids and not wb.get("_namesRedacted")
+            )
+            if not requested_targets
+            else ()
+        )
         static_table_lines, dynamic_table_lines = (
             self._partition_workbooks_table_context(
                 safe_workbooks,
@@ -3615,6 +3747,8 @@ class SheetService:
                 time_filter=resolved_time_filter,
                 intent=intent,
                 search_indexes=search_indexes,
+                is_admin=is_admin_caller,
+                zero_match_person_sheets=zero_match_person_sheets,
             )
         )
         lines.extend(

@@ -4519,7 +4519,52 @@ def _build_single_workbook_dynamic_lines(
     )
     wb_lines: list[str] = []
 
-    if chat_mode and intent is not None:
+    matched_people: list[tuple[str, list[dict[str, str]]]] = []
+    if not enforce_k and not item.workbook.get("_namesOnly") and combined_value_query:
+        from app.person_service_summary import (
+            build_person_service_summary_lines,
+            extract_explicit_person_lookup_terms,
+            find_query_matched_people,
+        )
+
+        person_scope_rows = (
+            _filter_rows_by_time(rows, schema.date_cols, query_time_filter)[0]
+            if (query_time_filter.is_active and schema.date_cols)
+            else rows
+        )
+        matched_people = find_query_matched_people(
+            person_scope_rows, schema, combined_value_query, max_people=5
+        )
+        wb_distinctive_terms = extract_explicit_person_lookup_terms(
+            combined_value_query,
+            schema.headers,
+            workbook_title=str(item.workbook.get("workbookTitle", "")),
+            mention_key=str(item.workbook.get("mentionKey", "")),
+        )
+    else:
+        wb_distinctive_terms = ()
+
+    wants_global_ml = bool(
+        intent is not None
+        and (
+            intent.wants_full_summary
+            or intent.wants_chart
+            or intent.wants_forecast
+            or intent.wants_risk
+            or intent.wants_anomalies
+            or intent.wants_correlations
+            or intent.wants_db_specific
+            or intent.wants_sex_crosstab
+            or intent.wants_rankings
+        )
+    )
+    is_focused_person_or_entity_lookup = bool(
+        chat_mode
+        and not wants_global_ml
+        and (matched_people or (wb_distinctive_terms and intent is not None and intent.wants_raw_rows))
+    )
+
+    if chat_mode and intent is not None and not is_focused_person_or_entity_lookup:
         if multi_compact:
             if intent.wants_db_specific or intent.wants_full_summary:
                 wb_lines.extend(
@@ -4570,18 +4615,19 @@ def _build_single_workbook_dynamic_lines(
                 )
             )
 
-    wb_lines.extend(
-        _build_query_value_filter_lines(
-            rows,
-            schema,
-            query=combined_value_query,
-            time_filter=query_time_filter,
-            db_spec=spec,
-            chat_mode=chat_mode,
-            intent=intent,
-            enforce_k=enforce_k,
+    if not matched_people:
+        wb_lines.extend(
+            _build_query_value_filter_lines(
+                rows,
+                schema,
+                query=combined_value_query,
+                time_filter=query_time_filter,
+                db_spec=spec,
+                chat_mode=chat_mode,
+                intent=intent,
+                enforce_k=enforce_k,
+            )
         )
-    )
     wb_lines.extend(
         _build_vague_modifier_default_lines(
             item,
@@ -4590,33 +4636,19 @@ def _build_single_workbook_dynamic_lines(
             enforce_k=enforce_k,
         )
     )
-    if not enforce_k and not item.workbook.get("_namesOnly") and combined_value_query:
-        from app.person_service_summary import (
-            build_person_service_summary_lines,
-            find_query_matched_people,
+    if matched_people:
+        wb_lines.append(
+            "\n  [Matched Person Consolidated Service & Record Summary (100% of matching rows)]:"
         )
-
-        person_scope_rows = (
-            _filter_rows_by_time(rows, schema.date_cols, query_time_filter)[0]
-            if (query_time_filter.is_active and schema.date_cols)
-            else rows
-        )
-        matched_people = find_query_matched_people(
-            person_scope_rows, schema, combined_value_query, max_people=5
-        )
-        if matched_people:
-            wb_lines.append(
-                "\n  [Matched Person Consolidated Service & Record Summary (100% of matching rows)]:"
-            )
-            for p_name, p_rows in matched_people:
-                wb_lines.extend(
-                    build_person_service_summary_lines(
-                        p_name,
-                        p_rows,
-                        schema,
-                        all_workbook_rows=rows,
-                    )
+        for p_name, p_rows in matched_people:
+            wb_lines.extend(
+                build_person_service_summary_lines(
+                    p_name,
+                    p_rows,
+                    schema,
+                    all_workbook_rows=rows,
                 )
+            )
     time_filters = _collect_workbook_time_filters(
         rows,
         schema,

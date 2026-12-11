@@ -10,6 +10,7 @@ from typing import Any
 from app.ml_types import sanitize_cell_label
 from app.person_service_summary import (
     build_person_service_summary_lines,
+    extract_explicit_person_lookup_terms,
     find_query_matched_people,
     format_grounded_row_with_services,
     sort_person_rows_chronologically,
@@ -248,6 +249,8 @@ def _filter_rows_for_ollama_grounding(
     prompt: str,
     *,
     strict_zero_on_miss: bool = False,
+    workbook_title: str = "",
+    mention_key: str = "",
 ) -> tuple[list[dict[str, str]], str, list[tuple[str, list[dict[str, str]]]]]:
     """Deterministically filters active rows by time, sex, explicit person match, or query tokens."""
     working = list(rows)
@@ -287,6 +290,12 @@ def _filter_rows_for_ollama_grounding(
         for t in _extract_query_filter_terms(prompt)
         if t not in {"male", "males", "female", "females", "men", "women", "lalaki", "babae"}
     ]
+    distinctive_value_terms = extract_explicit_person_lookup_terms(
+        prompt or "",
+        schema.headers,
+        workbook_title=workbook_title,
+        mention_key=mention_key,
+    )
     if terms and working:
         scored: list[tuple[int, int, dict[str, str]]] = []
         for idx, row in enumerate(working):
@@ -311,6 +320,10 @@ def _filter_rows_for_ollama_grounding(
             if filtered:
                 working = filtered
                 applied.append("terms=" + ",".join(terms[:4]))
+        elif distinctive_value_terms:
+            # Fail closed: NEVER return unrelated rows when a specific entity/person term matched 0 rows
+            applied.append("terms=" + ",".join(distinctive_value_terms[:4]) + " (0 matches)")
+            return [], ", ".join(applied), []
 
     return working, (", ".join(applied) if applied else "all active rows"), []
 
@@ -376,12 +389,15 @@ def _build_ollama_matching_rows_block(
         if not (schema.primary_name or resolve_split_name_columns(schema.headers) is not None):
             continue
         wb_title = sanitize_cell_label(wb.get("workbookTitle", "Workbook"), 60) or "Workbook"
+        wb_mention = str(wb.get("mentionKey", ""))
         names_only = bool(wb.get("_namesOnly"))
         matched_rows, filter_desc, matched_people = _filter_rows_for_ollama_grounding(
             prep.active_rows,
             schema,
             prompt,
             strict_zero_on_miss=any_person_matched,
+            workbook_title=wb_title,
+            mention_key=wb_mention,
         )
         total = len(matched_rows)
         if total == 0:
@@ -431,10 +447,18 @@ def _build_ollama_matching_rows_block(
         )
 
     if any_person_matched:
+        matched_wb_keys = {
+            str(all_pairs[i][0].get("mentionKey", "")).strip().lower()
+            for i in person_matches_by_wb
+        }
+        all_permitted_wbs, _, _ = svc._get_role_bundle(
+            role=role, access_policy=access_policy
+        )
         zero_titles = [
-            sanitize_cell_label(all_pairs[i][0].get("workbookTitle", "Workbook"), 48)
-            for i in range(len(all_pairs))
-            if i not in person_matches_by_wb and not all_pairs[i][0].get("_namesRedacted")
+            sanitize_cell_label(wb_item.get("workbookTitle", "Workbook"), 48)
+            for wb_item in all_permitted_wbs
+            if not wb_item.get("_namesRedacted")
+            and str(wb_item.get("mentionKey", "")).strip().lower() not in matched_wb_keys
         ]
         if zero_titles:
             blocks.append(
@@ -442,8 +466,8 @@ def _build_ollama_matching_rows_block(
                 + ", ".join(zero_titles[:8])
             )
         blocks.append(
-            "Formatting tip: Include the Sheet/Source (and Time of Duty shift when multiple shifts exist on the same date) "
-            "so multi-shift or cross-sheet dates are clearly distinguished."
+            "Formatting tip: Include the Sheet/Source (and Program/Phase or Time of Duty shift when present) "
+            "so multi-shift or cross-sheet dates are clearly distinguished in chronological order."
         )
 
     if not blocks:

@@ -20,6 +20,7 @@ from app.ml_types import sanitize_cell_label
 from app.person_service_summary import (
     build_structured_service_summary_dict,
     format_grounded_row_with_services,
+    sort_person_rows_chronologically,
 )
 from app.python_query_tool import (
     _resolve_column_name,
@@ -283,9 +284,12 @@ def _exec_query_sheet_analytics(
         or (access_policy is None and (role or "user").strip().lower() == "admin")
     )
     row_cap = _ADMIN_TOOL_ROW_CAP if is_admin else MAX_NON_ADMIN_NAMED_RECORDS_PER_TURN
+    ordered_rows = (
+        sort_person_rows_chronologically(rows, schema) if not names_only else rows
+    )
     formatted_rows = [
         line
-        for r in rows[:row_cap]
+        for r in ordered_rows[:row_cap]
         if (line := _format_compact_tool_row(r, schema, names_only=names_only))
     ]
     out = dict(result)

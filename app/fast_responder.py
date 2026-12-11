@@ -168,7 +168,9 @@ def fingerprint_api_key(api_key: str) -> str:
 
 _CACHE_DIGIT_TOKEN_RE = re.compile(r"\d+")
 _CACHE_ENTITY_LOOKUP_RE = re.compile(
-    r"\b(?:find|lookup|look\s+up|search|status\s+of|record\s+for|records\s+for|dossier|who\s+is|who\s+was)\b",
+    r"\b(?:find|lookup|look\s+up|search|status\s+of|record\s+for|records\s+for|dossier|"
+    r"who\s+is|who\s+was|given\s+to|availed\s+by|received\s+by|rendered\s+to|"
+    r"services?\s+(?:of|for|given\s+to))\b",
     re.IGNORECASE,
 )
 

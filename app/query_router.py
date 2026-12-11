@@ -1105,6 +1105,8 @@ class WorkbookSearchIndex:
                 continue
             if term in self.value_tokens:
                 return True
+            if len(term) >= 5 and any(vt.startswith(term) for vt in self.value_tokens):
+                return True
             if "_" in term:
                 parts = [
                     p for p in term.split("_")
@@ -1130,6 +1132,13 @@ class WorkbookSearchIndex:
             hits = self.token_to_rows.get(term, ())
             for r_idx in hits:
                 scores[r_idx] += 2
+            if not hits and len(term) >= 5 and term not in _INDEX_STOPWORDS:
+                for tok_k, post in self.token_to_rows.items():
+                    if tok_k.startswith(term):
+                        if tok_k in self.truncated_tokens:
+                            return None
+                        for r_idx in post:
+                            scores[r_idx] += 1
             if not hits and "_" in term:
                 for part in term.split("_"):
                     if len(part) >= 3 and part not in _INDEX_STOPWORDS:

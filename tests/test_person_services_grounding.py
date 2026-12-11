@@ -574,3 +574,259 @@ def test_cross_workbook_person_table_never_leaks_unrelated_rows_from_non_matchin
     pos_0502_day = matching.find("Date Rendered=05/02/25 | Time of Duty=7:00 AM")
     assert pos_0501_night != -1 and pos_0502_day != -1
     assert pos_0501_night < pos_0502_day
+
+
+def _build_papama_multi_sheet_fixture() -> list[dict[str, Any]]:
+    """Builds a realistic 5-sheet TRC fixture mirroring Papama Casison Mamalu ('papam') across Social Class & Form 3 only."""
+    wb_yakap = {
+        "id": "wb-yakap",
+        "mentionKey": "Form_2_Yakap",
+        "workbookTitle": "Form 2 - Yakap",
+        "tabsSummary": "Raw Sheet",
+        "tabNames": ["Raw Sheet"],
+        "rowCount": 4,
+        "headers": ["DATE", "NAME", "SEX", "If PWUD (OPD,RES,ACP)", "For Consultation/Check-up", "STATUS"],
+        "rows": [
+            {"DATE": "04/22/2025", "NAME": "Ambrocio, Geryme Muyano Sr.", "SEX": "Male", "If PWUD (OPD,RES,ACP)": "MedDetox", "For Consultation/Check-up": "MedDetox", "STATUS": "MANAGED"},
+            {"DATE": "04/25/2025", "NAME": "Macmac, Cynthia Sharp", "SEX": "Female", "If PWUD (OPD,RES,ACP)": "MedDetox", "For Consultation/Check-up": "MedDetox", "STATUS": "MANAGED"},
+            {"DATE": "04/29/2025", "NAME": "Ambrocio, Geryme Muyano Sr.", "SEX": "Male", "If PWUD (OPD,RES,ACP)": "Res", "For Consultation/Check-up": "Mental Health", "STATUS": "MANAGED"},
+            {"DATE": "02/24/2026", "NAME": "Subala, Lucky Joseph Hernandez", "SEX": "Male", "If PWUD (OPD,RES,ACP)": "Res", "For Consultation/Check-up": "FPE", "STATUS": "MANAGED"},
+        ],
+        "accessScope": "admin",
+        "connectionState": "Connected",
+    }
+    wb_res = {
+        "id": "wb-res",
+        "mentionKey": "Form_4_Residential",
+        "workbookTitle": "Form 4 - Residential",
+        "tabsSummary": "Res",
+        "tabNames": ["Res"],
+        "rowCount": 7,
+        "headers": [
+            "Date Rendered", "Time of Duty", "Name", "SEX",
+            "Services (A) Medical", "(D) Psychological", "(E) Social",
+            "(G) Spiritual and Religious", "(H) Sports and Recreation",
+            "(I) Residential & House Care", "All Services Availed",
+        ],
+        "rows": [
+            {
+                "Date Rendered": f"05/0{d}/25",
+                "Time of Duty": "7:00 AM - 7:00 PM",
+                "Name": "Ambrocio, Geryme Muyano Sr." if d % 2 == 1 else "Macmac, Cynthia Sharp",
+                "SEX": "Male" if d % 2 == 1 else "Female",
+                "Services (A) Medical": "1",
+                "(D) Psychological": "2",
+                "(E) Social": "2",
+                "(G) Spiritual and Religious": "1",
+                "(H) Sports and Recreation": "1",
+                "(I) Residential & House Care": "6",
+                "All Services Availed": "13",
+            }
+            for d in range(1, 8)
+        ],
+        "accessScope": "admin",
+        "connectionState": "Connected",
+    }
+    wb_subcart = {
+        "id": "wb-subcart",
+        "mentionKey": "SubCART_Monitoring_Tool",
+        "workbookTitle": "SubCART Monitoring Tool",
+        "tabsSummary": "CSM",
+        "tabNames": ["CSM"],
+        "rowCount": 2,
+        "headers": ["Date", "Last Name", "First Name", "Service Availed", "SQD0"],
+        "rows": [
+            {"Date": "04/20/2025", "Last Name": "Ambrocio", "First Name": "Geryme", "Service Availed": "Residential", "SQD0": "5"},
+            {"Date": "04/21/2025", "Last Name": "Macmac", "First Name": "Cynthia", "Service Availed": "Residential", "SQD0": "5"},
+        ],
+        "accessScope": "admin",
+        "connectionState": "Connected",
+    }
+    wb_social = {
+        "id": "wb-social",
+        "mentionKey": "Social_Class",
+        "workbookTitle": "Social Class",
+        "tabsSummary": "Raw",
+        "tabNames": ["Raw"],
+        "rowCount": 5,
+        "headers": ["Date", "Last Name", "First Name", "Middle Name", "Sex", "Program", "Service", "Class"],
+        "rows": [
+            {"Date": "03/01/2025", "Last Name": "Mamalu", "First Name": "Papama", "Middle Name": "Casison", "Sex": "Male", "Program": "DDE", "Service": "Drug Dependency Exam", "Class": "Indigent"},
+            {"Date": "03/03/2025", "Last Name": "Mamalu", "First Name": "Papama", "Middle Name": "Casison", "Sex": "Male", "Program": "OPD", "Service": "Outpatient Program", "Class": "Indigent"},
+            {"Date": "03/03/2025", "Last Name": "Mamalu", "First Name": "Papama", "Middle Name": "Casison", "Sex": "Male", "Program": "ACP", "Service": "Aftercare and Reintegration Program", "Class": "Indigent"},
+            {"Date": "04/10/2025", "Last Name": "Ambrocio", "First Name": "Geryme", "Middle Name": "Muyano", "Sex": "Male", "Program": "Res", "Service": "Residential Program", "Class": "C3"},
+            {"Date": "04/12/2025", "Last Name": "Macmac", "First Name": "Cynthia", "Middle Name": "Sharp", "Sex": "Female", "Program": "Res", "Service": "Residential Program", "Class": "C2"},
+        ],
+        "accessScope": "admin",
+        "connectionState": "Connected",
+    }
+    papama_form3_rows = [
+        ("03/03/2025", "OPD", "", "Screening, Assessment & DDE"),
+        ("03/05/2025", "OPD", "", "Structured Outpatient Modalities"),
+        ("03/12/2025", "OPD", "", "Structured Outpatient Modalities"),
+        ("03/19/2025", "OPD", "", "Structured Outpatient Modalities"),
+        ("03/19/2025", "OPD", "", "Drug Test"),
+        ("03/26/2025", "OPD", "", "Structured Outpatient Modalities"),
+        ("04/09/2025", "OPD", "", "Structured Outpatient Modalities"),
+        ("04/16/2025", "OPD", "", "Structured Outpatient Modalities"),
+        ("04/23/2025", "OPD", "", "Structured Outpatient Modalities"),
+        ("04/30/2025", "OPD", "", "Structured Outpatient Modalities"),
+        ("09/14/2025", "ACP", "Phase 1", "Medical & Mental Health"),
+        ("09/18/2025", "ACP", "Phase 1", "Structured ACP Modalities"),
+        ("09/18/2025", "ACP", "Phase 1", "Structured ACP Modalities"),
+        ("09/18/2025", "ACP", "Phase 1", "Individual Coaching"),
+        ("05/14/2026", "ACP", "Phase 2", "Structured ACP Modalities"),
+        ("05/14/2026", "ACP", "Phase 2", "Structured ACP Modalities"),
+    ]
+    wb_form3 = {
+        "id": "wb-form3",
+        "mentionKey": "Form_3_OPD_ACP",
+        "workbookTitle": "Form 3 - OPD/ACP",
+        "tabsSummary": "Form 3",
+        "tabNames": ["Form 3"],
+        "rowCount": len(papama_form3_rows) + 2,
+        "headers": ["DATE RENDERED", "PROGRAM", "NAME", "SEX", "FOR ACP PHASES", "OPD/ACP SERVICES", "Attended"],
+        "rows": [
+            {
+                "DATE RENDERED": dt,
+                "PROGRAM": prog,
+                "NAME": "Mamalu, Papama Casison",
+                "SEX": "Male",
+                "FOR ACP PHASES": phase,
+                "OPD/ACP SERVICES": svc_name,
+                "Attended": "Attended",
+            }
+            for dt, prog, phase, svc_name in papama_form3_rows
+        ]
+        + [
+            {
+                "DATE RENDERED": "06/01/2025",
+                "PROGRAM": "OPD",
+                "NAME": "Unrelated, Client",
+                "SEX": "Female",
+                "FOR ACP PHASES": "",
+                "OPD/ACP SERVICES": "Individual Counseling",
+                "Attended": "Attended",
+            },
+            {
+                "DATE RENDERED": "06/02/2025",
+                "PROGRAM": "ACP",
+                "NAME": "Another, Client",
+                "SEX": "Male",
+                "FOR ACP PHASES": "Phase 1",
+                "OPD/ACP SERVICES": "Group Session",
+                "Attended": "Attended",
+            },
+        ],
+        "accessScope": "admin",
+        "connectionState": "Connected",
+    }
+    return [wb_yakap, wb_res, wb_subcart, wb_social, wb_form3]
+
+
+def test_prefix_nickname_papam_resolves_papama_across_social_class_and_form3_without_leaking_other_clients() -> None:
+    """Querying '/table ... given to papam' must resolve 'Mamalu, Papama Casison' in Social Class & Form 3 with ALL 19 rows and ZERO rows from Form 2/Form 4/SubCART."""
+    svc = SheetService()
+    svc.set_cached_workbooks(_build_papama_multi_sheet_fixture())
+
+    prompt = "/table Provide a list of dates and the services given to papam"
+    res = svc.build_system_instruction_with_metadata(role="admin", query=prompt)
+
+    # Active workbooks must scope strictly to Social Class and Form 3 - OPD/ACP
+    assert set(res.active_workbook_keys) == {"social_class", "form_3_opd_acp"}
+
+    # Gemini prompt must include ALL 3 Social Class rows + ALL 16 Form 3 rows (no 5-row truncation!)
+    assert "Mamalu, Papama Casison" in res.prompt
+    assert "03/01/2025" in res.prompt
+    assert "Drug Dependency Exam" in res.prompt
+    assert "Outpatient Program" in res.prompt
+    assert "Aftercare and Reintegration Program" in res.prompt
+    assert "Screening, Assessment & DDE" in res.prompt
+    assert "04/30/2025" in res.prompt
+    assert "09/14/2025" in res.prompt
+    assert "Individual Coaching" in res.prompt
+    assert "05/14/2026" in res.prompt
+    assert res.prompt.count("05/14/2026") >= 2
+    assert "Structured Outpatient Modalities: 8" in res.prompt
+    assert "Structured ACP Modalities: 4" in res.prompt
+    assert "Attended: Attended" not in res.prompt
+
+    # Must NEVER leak other clients' rows or dates from Form 2 - Yakap, Form 4 - Residential, or Social Class/Form 3 bystanders
+    assert "Ambrocio" not in res.prompt
+    assert "Macmac" not in res.prompt
+    assert "Subala" not in res.prompt
+    assert "Unrelated, Client" not in res.prompt
+    assert "05/01/25" not in res.prompt
+    assert "04/22/2025" not in res.prompt
+    assert "02/24/2026" not in res.prompt
+
+    # Must inform the model that Form 2 - Yakap, Form 4 - Residential, and SubCART have 0 matching rows
+    assert "Form 2 - Yakap" in res.prompt
+    assert "Form 4 - Residential" in res.prompt
+    assert "SubCART Monitoring Tool" in res.prompt
+
+    # Ollama grounding path must ALSO match ALL 19 rows across Social Class & Form 3 and ZERO other clients
+    ollama_sys = prepare_ollama_system_instruction(
+        system_instruction=res.prompt,
+        prompt="Show a formatted markdown table for Provide a list of dates and the services given to papam",
+        role="admin",
+        access_policy=None,
+        active_workbook_keys=res.active_workbook_keys,
+        svc=svc,
+        num_ctx=16384,
+        max_output_tokens=2048,
+        tools_enabled=True,
+    )
+    match_idx = ollama_sys.find("[EXACT PYTHON-VERIFIED MATCHING ROWS FOR LOCAL MODEL]")
+    assert match_idx != -1
+    matching = ollama_sys[match_idx:]
+    assert "Showing 3 of 3" in matching
+    assert "Showing 16 of 16" in matching
+    assert "Drug Dependency Exam" in matching
+    assert "05/14/2026" in matching
+    assert "Program=OPD" in matching or "PROGRAM=OPD" in matching
+    assert "Ambrocio" not in matching
+    assert "Macmac" not in matching
+    assert "05/01/25" not in matching
+    assert "02/24/2026" not in matching
+
+
+def test_unmatched_person_name_fails_closed_with_zero_unrelated_rows_in_gemini_and_ollama() -> None:
+    """Asking for a person who has 0 entries in a sheet (or in ALL sheets) must return 0 rows, never falling back to unrelated clients."""
+    svc = SheetService()
+    svc.set_cached_workbooks(_build_papama_multi_sheet_fixture())
+
+    # Case 1: Person doesn't exist in ANY sheet
+    prompt_missing = "/table Provide a list of dates and the services given to Zylvester"
+    res_missing = svc.build_system_instruction_with_metadata(role="admin", query=prompt_missing)
+    assert "Ambrocio" not in res_missing.prompt
+    assert "Macmac" not in res_missing.prompt
+    assert "Mamalu" not in res_missing.prompt
+    assert "05/01/25" not in res_missing.prompt
+
+    ollama_missing = prepare_ollama_system_instruction(
+        system_instruction=res_missing.prompt,
+        prompt="Show a formatted markdown table for Provide a list of dates and the services given to Zylvester",
+        role="admin",
+        access_policy=None,
+        active_workbook_keys=res_missing.active_workbook_keys,
+        svc=svc,
+        num_ctx=16384,
+        max_output_tokens=2048,
+        tools_enabled=True,
+    )
+    match_idx = ollama_missing.find("[EXACT PYTHON-VERIFIED MATCHING ROWS FOR LOCAL MODEL]")
+    if match_idx != -1:
+        matching = ollama_missing[match_idx:]
+        assert "Ambrocio" not in matching
+        assert "Macmac" not in matching
+        assert "05/01/25" not in matching
+
+    # Case 2: User explicitly @mentions Form_4_Residential where Papama has 0 rows
+    prompt_wrong_sheet = "/table @Form_4_Residential Provide a list of dates and the services given to papam"
+    res_wrong = svc.build_system_instruction_with_metadata(role="admin", query=prompt_wrong_sheet)
+    assert "Ambrocio" not in res_wrong.prompt
+    assert "Macmac" not in res_wrong.prompt
+    assert "05/01/25" not in res_wrong.prompt
+    # Cross-sheet zero-result recovery should point to Form 3 / Social Class!
+    assert "Social_Class" in res_wrong.prompt or "Form_3_OPD_ACP" in res_wrong.prompt
