@@ -1570,7 +1570,9 @@ class SheetService:
         access_policy: UserSheetAccessPolicy | None = None,
     ) -> re.Pattern[str] | None:
         """Builds a cached defense-in-depth regex of all client names from sheets where this user lacks Names access."""
-        if access_policy is None or access_policy.is_admin:
+        if access_policy is None or access_policy.is_admin or access_policy.is_knowledge_only:
+            return None
+        if not any(bool(n) or bool(o) for _sid, n, o in access_policy.grants):
             return None
         self._ensure_cache_fresh()
         fp = access_policy.fingerprint()
@@ -3381,10 +3383,12 @@ class SheetService:
             )
             lines.append(
                 f"ACCOUNT ACCESS STATUS: This user is currently {reason} and has Knowledge-Only access "
-                "(0 Google Sheets permitted). Answer general DOH-TRCLU policies, fees, programs, Citizen's Charter, "
-                "terminologies, and medical questions normally. If asked for live Google Sheet data, census counts, "
-                "charts, dashboards, or patient/client records, politely explain that live Google Sheet access requires "
-                "Admin approval and offer a relevant DOH-TRCLU policy or program topic instead."
+                "(0 Google Sheets permitted). Answer general DOH-TRCLU policies, 2026 pricelist & fees, programs, "
+                "Citizen's Charter, terminologies, and general medical education strictly from the official reference "
+                "documents below. STRICT ANTI-ORACLE & NO-FABRICATION RULE: NEVER look up, confirm, deny, guess, or "
+                "fabricate services, dates, status, or clinical history for ANY named person, and NEVER answer live "
+                "census counts or sheet queries; instead politely explain that live records require Admin approval and "
+                "offer an official DOH-TRCLU policy, fee, or program topic."
             )
         elif access_policy is not None and not access_policy.is_admin and not all_safe_workbooks:
             lines.append(
@@ -3556,23 +3560,39 @@ class SheetService:
                 for wb in safe_workbooks
                 if wb.get("mentionKey") and not wb.get("_namesOnly")
             }
-            pinned_lines, pinned_ids = knowledge_service.build_static_pinned_lines(
-                role=role,
-                active_workbook_keys=active_wb_keys,
+            is_strict_knowledge_only = bool(
+                access_policy is not None and access_policy.is_knowledge_only
             )
+            if is_strict_knowledge_only:
+                pinned_lines, pinned_ids = (), ()
+            else:
+                pinned_lines, pinned_ids = knowledge_service.build_static_pinned_lines(
+                    role=role,
+                    active_workbook_keys=active_wb_keys,
+                )
             is_casual = is_casual_greeting_query(query) and not is_followup
             if is_casual:
                 dynamic_kb_lines, dynamic_ids = (), ()
                 detailed_text, corpus_ids = "", ()
                 fb_lines: tuple[str, ...] = ()
             else:
-                dynamic_kb_lines, dynamic_ids = (
-                    knowledge_service.build_dynamic_knowledge_lines(
+                if is_strict_knowledge_only:
+                    dynamic_kb_lines, dynamic_ids = (), ()
+                    fb_lines = ()
+                else:
+                    dynamic_kb_lines, dynamic_ids = (
+                        knowledge_service.build_dynamic_knowledge_lines(
+                            query=effective_kb_query,
+                            role=role,
+                            active_workbook_keys=active_wb_keys,
+                        )
+                    )
+                    fb_lines = ml_feedback_service.build_dynamic_feedback_learning_lines(
                         query=effective_kb_query,
                         role=role,
                         active_workbook_keys=active_wb_keys,
+                        allow_exemplars=allow_feedback_exemplars,
                     )
-                )
                 detailed_text, corpus_ids = (
                     retrieve_reference_context_with_ids(
                         effective_kb_query,
@@ -3587,12 +3607,6 @@ class SheetService:
                         )
                     )
                     else ("", ())
-                )
-                fb_lines = ml_feedback_service.build_dynamic_feedback_learning_lines(
-                    query=effective_kb_query,
-                    role=role,
-                    active_workbook_keys=active_wb_keys,
-                    allow_exemplars=allow_feedback_exemplars,
                 )
             catalog_line: tuple[str, ...] = ()
             if not is_casual and not unpermitted_targets:

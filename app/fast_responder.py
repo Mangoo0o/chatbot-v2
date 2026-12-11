@@ -30,6 +30,7 @@ from app.security_guard import (
     format_k_safe_count,
     get_trc_database_custodian_hint,
     is_filtered_count_suppressed,
+    is_knowledge_only_blocked_data_query,
     is_small_cell_suppressed,
     is_tagalog_query,
 )
@@ -1775,6 +1776,29 @@ def try_direct_fast_answer(
                 source="access_denied_sheet",
                 security_event=("access_denied_sheet", "warning", ", ".join(denied_targets[:3])),
             )
+        # Strict Knowledge-Only gate (Pending / Guest / 0-Sheet): block ALL individual person & live census queries
+        # deterministically (0 LLM tokens, uniform anti-oracle response — never touches live sheets).
+        if (access_policy.is_knowledge_only or not permitted_wbs) and is_knowledge_only_blocked_data_query(cleaned):
+            ko_followups = (
+                (
+                    "Ipakita ang DOH-TRCLU 2026 official pricelist",
+                    "Ano ang admission requirements para sa Residential Program?",
+                    "Ano ang mga MAIFIP at Social Classification discount tiers?",
+                )
+                if is_tl
+                else (
+                    "Show the DOH-TRCLU 2026 official pricelist",
+                    "What are the admission requirements for the Residential Program?",
+                    "What are the MAIFIP and Social Classification discount tiers?",
+                )
+            )
+            return DirectFastAnswer(
+                text=_build_knowledge_only_notice(access_policy, is_tl=is_tl),
+                source="access_adapted_knowledge_only",
+                security_event=("knowledge_only_data_blocked", "info", "knowledge_only"),
+                suggested_followups=ko_followups,
+                follow_ups=ko_followups,
+            )
         # Helpful Answer + Pivot when an Other-Info-Only user asks to list/check names
         name_pivot = _try_restricted_name_probe_pivot(
             svc=svc,
@@ -1933,28 +1957,29 @@ def try_direct_fast_answer(
             source="greeting_fast_path",
         )
 
-    # 2. Exact Admin-Verified Q&A match (respects RBAC, pinned rules, and excludes Names-Only sheets)
-    safe_wbs_for_vk = (
-        permitted_wbs
-        if permitted_wbs is not None
-        else svc._get_role_bundle(role=role, access_policy=access_policy)[0]
-    )
-    permitted_keys = frozenset(
-        str(wb.get("mentionKey", "")).strip().lower()
-        for wb in safe_wbs_for_vk
-        if wb.get("mentionKey") and not wb.get("_namesOnly")
-    )
-    explicit_keys = frozenset(
-        t.strip().lstrip("@").lower()
-        for t in (*context_tabs, *_INLINE_MENTION_RE.findall(cleaned))
-        if t.strip()
-    )
-    vk_wb_keys = (
-        permitted_keys & explicit_keys if explicit_keys else permitted_keys
-    )
-    vk_hit = _try_exact_verified_knowledge_answer(cleaned, role, vk_wb_keys)
-    if vk_hit is not None:
-        return vk_hit
+    # 2. Exact Admin-Verified Q&A match (respects RBAC, pinned rules, excludes Names-Only sheets and Pending/Guest accounts)
+    if access_policy is None or not access_policy.is_knowledge_only:
+        safe_wbs_for_vk = (
+            permitted_wbs
+            if permitted_wbs is not None
+            else svc._get_role_bundle(role=role, access_policy=access_policy)[0]
+        )
+        permitted_keys = frozenset(
+            str(wb.get("mentionKey", "")).strip().lower()
+            for wb in safe_wbs_for_vk
+            if wb.get("mentionKey") and not wb.get("_namesOnly")
+        )
+        explicit_keys = frozenset(
+            t.strip().lstrip("@").lower()
+            for t in (*context_tabs, *_INLINE_MENTION_RE.findall(cleaned))
+            if t.strip()
+        )
+        vk_wb_keys = (
+            permitted_keys & explicit_keys if explicit_keys else permitted_keys
+        )
+        vk_hit = _try_exact_verified_knowledge_answer(cleaned, role, vk_wb_keys)
+        if vk_hit is not None:
+            return vk_hit
 
     # 3. Unambiguous single-workbook total / male / female count (respects RBAC + Patients vs Clients)
     count_hit = _try_exact_single_workbook_count(

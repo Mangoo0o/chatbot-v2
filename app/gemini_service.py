@@ -1000,6 +1000,7 @@ def _stream_fast_generate_content(
     enable_python_tool = bool(
         has_sheet_ctx
         and needs_custom_tool
+        and not (ctx.access_policy is not None and ctx.access_policy.is_knowledge_only)
         and hasattr(types, "Tool")
         and hasattr(types, "FunctionDeclaration")
     )
@@ -1165,8 +1166,16 @@ def _run_ollama_stream(
         effective_model=settings.local_llm_model,
         effective_thinking=req_thinking or "low",
     )
+    is_ko_policy = bool(
+        resolved.access_policy is not None
+        and (
+            resolved.access_policy.is_knowledge_only
+            or (not resolved.access_policy.is_admin and not resolved.active_workbook_keys)
+        )
+    )
     use_tools = bool(
-        getattr(settings, "local_llm_enable_tools", True)
+        not is_ko_policy
+        and getattr(settings, "local_llm_enable_tools", True)
         and is_model_tool_capable(settings.local_llm_model)
     )
     grounded_instruction = prepare_ollama_system_instruction(

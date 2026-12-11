@@ -233,10 +233,64 @@ def detect_bulk_export_attempt(prompt: str) -> bool:
     return bool(text and _BULK_EXPORT_RE.search(text))
 
 
+_PERSON_EXISTENCE_PROBE_RE = re.compile(
+    r"\b(?:is|was|has)\s+(?!(?:there|it|this|that|the|a|an|he|she|anyone|someone|everyone)\b)"
+    r"[A-Za-zÀ-ÿ][A-Za-zÀ-ÿ'., -]{2,44}\s+"
+    r"(?:admitted|enrolled|listed|registered|active|discharged|graduated|staying|currently\s+in|"
+    r"a\s+(?:patient|client|resident))\b",
+    re.IGNORECASE,
+)
+
+_KNOWLEDGE_ONLY_LIVE_DATA_RE = re.compile(
+    r"(?:"
+    r"\b(?:how\s+many|ilan|ilang|mano|manu)\s+(?:(?:active|total|current|male|female|new|enrolled|admitted|discharged|graduated|unique|registered)\s+)*"
+    r"(?:patients?|clients?|residents?|pasyente|kliyente|males?|females?|admissions?|discharges?|records?|rows?|entries|cases?|medicines?|meds|items?|beds?\s+(?:are\s+)?(?:occupied|available|free|left|open))\b"
+    r"|\b(?:list|show|give\s+me|provide|display|check|ilista|ipakita)\s+(?:(?:all|the|me|a\s+list\s+of|our|current|active|latest|recent|male|female|lalaki|babae|new|admitted|enrolled|discharged|graduated|unique|20\d{2})\s+)*"
+    r"(?:patients?|clients?|residents?|pasyente|kliyente|admissions?|discharges?|records?|rows?|entries|roster|census|caseload)\b"
+    r"|\b(?:who\s+are|sino\s+(?:ang\s+)?(?:mga\s+)?|asino\s+(?:dagiti\s+|ti\s+)?)\s*(?:(?:the|all|our|current|active|mga)\s+)*"
+    r"(?:patients?|clients?|residents?|pasyente|kliyente|admitted|enrolled|graduating|extendees?)\b"
+    r"|\b(?:total\s+(?:number\s+of\s+)?(?:(?:active|current)\s+)?(?:patients?|clients?|residents?|admissions?|discharges?|records?|rows?)|"
+    r"occupancy\s+rate\s+(?:right\s+now|today|this\s+month|currently)|current\s+(?:census|occupancy|bed\s+count|active\s+count))\b"
+    r"|\b(?:expiring\s+(?:meds|medicines?|items?|drugs?)|low[\s-]*stock\s+(?:meds|medicines?|items?|drugs?)|stock[\s-]*outs?)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_KNOWLEDGE_ONLY_REFERENCE_EXEMPT_RE = re.compile(
+    r"\b(?:pricelist|price\s+list|fee|fees|requirements?|steps|procedure|how\s+to\s+(?:apply|avail|admit|enroll|request)|"
+    r"discharge\s+classifications?|discount\s+tiers?|maifip\s+(?:and\s+social\s+classification\s+)?(?:discount|tiers?|requirements?)|"
+    r"difference\s+between|patients?\s+(?:vs\.?|versus)\s+clients?|what\s+is\s+hamaka|citizen'?s?\s+charter|"
+    r"institutional\s+databases?\s+used\s+for|what\s+services\s+does\s+.*\boffer)\b",
+    re.IGNORECASE,
+)
+
+
 def detect_restricted_name_probe(prompt: str) -> bool:
     """Detects when a user explicitly asks for client/patient names."""
     text = (prompt or "").strip()
     return bool(text and _NAME_PROBE_RE.search(text))
+
+
+def is_knowledge_only_blocked_data_query(prompt: str) -> bool:
+    """Deterministically detects individual patient/client probes or live census/record queries blocked in Knowledge-Only mode."""
+    text = (prompt or "").strip()
+    if not text:
+        return False
+
+    from app.person_service_summary import extract_explicit_person_lookup_terms
+
+    # 1. Any explicit individual person lookup (real or fake name) is ALWAYS blocked (anti-oracle)
+    if extract_explicit_person_lookup_terms(text):
+        return True
+    if _NAME_PROBE_RE.search(text) or _PERSON_EXISTENCE_PROBE_RE.search(text):
+        return True
+
+    # 2. Pure official reference/policy/pricelist queries are always permitted
+    if _KNOWLEDGE_ONLY_REFERENCE_EXEMPT_RE.search(text):
+        return False
+
+    # 3. Live census counts, rosters, admissions, or pharmacy stock queries are blocked
+    return bool(_KNOWLEDGE_ONLY_LIVE_DATA_RE.search(text))
 
 
 def detect_plain_text_unpermitted_databases(
