@@ -10,6 +10,8 @@ from typing import Any
 from app.ml_types import sanitize_cell_label
 
 _OPCR_PREFIX_RE = re.compile(r"(?:^|\s)\([A-Za-z]\)\s+\S")
+_OPCR_CODE_EXTRACT_RE = re.compile(r"(?:^|\s)(\([A-Za-z]\)\s+\S.*)")
+_OPCR_LETTER_RE = re.compile(r"\(([A-Za-z])\)")
 _TEXT_SERVICE_HEADER_RE = re.compile(
     r"\b(?:service(?:s)?\s+(?:provided|rendered|availed|given|type)|type\s+of\s+service|"
     r"all\s+services\s+availed|intervention(?:s)?|activity|activities|treatment\s+given|"
@@ -60,6 +62,8 @@ _PERSON_QUERY_STOPWORDS = frozenset(
         "ba", "kay", "ni", "si", "sino", "ano", "anong", "ilista", "ipakita", "ibigay",
         "pharmacy", "konsulta", "yakap", "subcart", "pwuds", "dashboard", "monitoring",
         "social", "classification", "decking", "navigation", "dfw", "phu", "ccf",
+        "formatted", "markdown", "provide", "dates", "structured", "concise",
+        "detailed", "breakdown", "columns", "column",
     }
 )
 
@@ -79,7 +83,11 @@ def _is_non_empty(raw: Any) -> bool:
 def _compact_label(col: str, max_len: int = 28) -> str:
     from app.sheet_analytics import compact_header_label
 
-    return compact_header_label(col, max_len)
+    cleaned = sanitize_cell_label(col, 0)
+    m_opcr = _OPCR_CODE_EXTRACT_RE.search(cleaned)
+    if m_opcr:
+        cleaned = m_opcr.group(1).strip()
+    return compact_header_label(cleaned, max_len)
 
 
 def _is_helper_col(col: str) -> bool:
@@ -102,12 +110,20 @@ def identify_service_columns(schema: Any) -> tuple[tuple[str, ...], tuple[str, .
 
     matrix_cols: list[str] = []
     text_cols: list[str] = []
+    seen_opcr_letters: set[str] = set()
 
     for col in headers:
         if not col or col in skip_cols or _is_helper_col(col):
             continue
         low = col.strip().lower()
         if _OPCR_PREFIX_RE.search(col.strip()):
+            # Keep only the first (primary) column per OPCR letter (A)-(P), dropping un-tagged right-side echo copies
+            m_ltr = _OPCR_LETTER_RE.search(col)
+            if m_ltr:
+                ltr_key = m_ltr.group(1).lower()
+                if ltr_key in seen_opcr_letters:
+                    continue
+                seen_opcr_letters.add(ltr_key)
             matrix_cols.append(col)
             continue
         if _TEXT_SERVICE_HEADER_RE.search(col):
@@ -150,7 +166,9 @@ def extract_row_services(
             continue
         label = _compact_label(col, 34)
         low_val = raw_val.lower()
-        if low_val in _UNIT_FLAG_VALUES:
+        m_ltr = _OPCR_LETTER_RE.search(label)
+        is_letter_echo_flag = bool(m_ltr and len(low_val) == 1 and low_val == m_ltr.group(1).lower())
+        if low_val in _UNIT_FLAG_VALUES or is_letter_echo_flag:
             items.append(label)
         elif _PURE_NUM_RE.match(raw_val):
             items.append(f"{label} ({raw_val})")
@@ -369,6 +387,37 @@ def find_query_matched_people(
         winners = single_winners
 
     return [(display_names[norm], by_person[norm]) for norm in winners[:max_people]]
+
+
+def sort_person_rows_chronologically(
+    rows: Sequence[dict[str, str]],
+    schema: Any,
+) -> list[dict[str, str]]:
+    """Orders a matched person's rows chronologically by primary date and shift (Day before Night)."""
+    from app.sheet_analytics import parse_full_date
+
+    if len(rows) <= 1 or not schema.primary_date:
+        return list(rows)
+    duty_col = next((c for c in schema.headers if _DUTY_COL_RE.search(c)), None)
+
+    def _shift_rank(row: dict[str, str]) -> int:
+        if not duty_col:
+            return 0
+        duty_val = str(row.get(duty_col) or "").strip().lower()
+        if not duty_val:
+            return 2
+        if duty_val.startswith("7:00 pm") or duty_val.startswith("7 pm") or "night" in duty_val:
+            return 1
+        return 0
+
+    def _sort_key(item: tuple[int, dict[str, str]]) -> tuple[int, int, int, int, int]:
+        idx, r = item
+        dt = parse_full_date(str(r.get(schema.primary_date) or ""))
+        if dt is None:
+            return (1, 9999, 99, 99, idx)
+        return (0, dt.year, dt.month, dt.day, _shift_rank(r) * 100000 + idx)
+
+    return [r for _, r in sorted(enumerate(rows), key=_sort_key)]
 
 
 def build_structured_service_summary_dict(

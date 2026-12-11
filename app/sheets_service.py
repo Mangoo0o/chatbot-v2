@@ -1064,6 +1064,9 @@ def _detect_horizontal_table_blocks(
     return blocks if shared_schema else None
 
 
+_OPCR_DISAMBIG_RE = re.compile(r"(?:^|\s)(\([A-Za-z]\)\s+\S.*)")
+
+
 def _disambiguate_headers(raw_headers: list[str]) -> list[str]:
     """Prevents later duplicate helper columns (e.g. Form 4 letter-echo cols) from overwriting primary data cols."""
     seen: dict[str, int] = {}
@@ -1071,8 +1074,10 @@ def _disambiguate_headers(raw_headers: list[str]) -> list[str]:
     for idx, col in enumerate(raw_headers):
         base = col.strip() if col.strip() != "" else f"Column_{idx + 1}"
         norm = base.lower()
-        cnt = seen.get(norm, 0) + 1
-        seen[norm] = cnt
+        m_opcr = _OPCR_DISAMBIG_RE.search(norm)
+        canon_key = m_opcr.group(1).strip() if m_opcr else norm
+        cnt = seen.get(canon_key, 0) + 1
+        seen[canon_key] = cnt
         unique_headers.append(base if cnt == 1 else f"{base} (Helper_{cnt})")
     return unique_headers
 
@@ -1997,9 +2002,10 @@ class SheetService:
         search_index: WorkbookSearchIndex | None = None,
         bridged_names: Sequence[str] = (),
         schema: WorkbookSchema | None = None,
+        require_match: bool = False,
     ) -> list[tuple[int, dict[str, str]]]:
         """Ranks permitted rows against the user query, bridging cross-workbook entities with person-diverse selection."""
-        if len(rows) <= max_rows:
+        if len(rows) <= max_rows and not require_match:
             return [(idx + 1, row) for idx, row in enumerate(rows)]
 
         active_tf = (
@@ -2096,6 +2102,8 @@ class SheetService:
 
         scored.sort(key=lambda item: (-item[0], item[2]))
         if not scored:
+            if require_match:
+                return []
             return [(idx + 1, row) for idx, row in enumerate(rows[:5])]
 
         # When cross-workbook entities matched, guarantee at least 1 row per distinct matched person before repeats
@@ -2378,6 +2386,16 @@ class SheetService:
         cumulative_static_rows = 0
         cumulative_static_chars = 0
 
+        person_matched_wb_indices: set[int] = set()
+        if len(items) >= 2 and query and (intent is None or intent.wants_raw_rows):
+            from app.person_service_summary import find_query_matched_people
+
+            for p_idx, p_item in enumerate(items):
+                if p_item.workbook.get("_namesRedacted"):
+                    continue
+                if find_query_matched_people(p_item.active_rows, p_item.schema, query, max_people=5):
+                    person_matched_wb_indices.add(p_idx)
+
         for idx, item in enumerate(items):
             headers = list(item.schema.headers)
             rows = item.active_rows
@@ -2390,6 +2408,15 @@ class SheetService:
                     f"\n=== Workbook: {title} (@{mention}) | Tabs: {tabs_summary} "
                     f"| Aggregate-Only Mode (Other Info Only): Individual row tables suppressed for RA 10173 privacy "
                     "— answer strictly from the Python aggregate analytics above ==="
+                )
+                continue
+            if person_matched_wb_indices and idx not in person_matched_wb_indices:
+                title = sanitize_prompt_label(item.workbook.get("workbookTitle", "Untitled")) or "Untitled"
+                mention = sanitize_prompt_label(item.workbook.get("mentionKey", "Sheet")) or "Sheet"
+                tabs_summary = sanitize_prompt_label(item.workbook.get("tabsSummary", "Primary Tab")) or "Primary Tab"
+                dynamic_blocks.append(
+                    f"\n=== Workbook: {title} (@{mention}) | Tabs: {tabs_summary} "
+                    f"| Total Rows: {len(rows)} | Shown Rows: 0 (no rows matching requested person) ==="
                 )
                 continue
             flag_col = _find_maifip_flag_column(headers) if maifip_filter else None

@@ -12,6 +12,7 @@ from app.person_service_summary import (
     build_person_service_summary_lines,
     find_query_matched_people,
     format_grounded_row_with_services,
+    sort_person_rows_chronologically,
 )
 from app.security_guard import MAX_NON_ADMIN_NAMED_RECORDS_PER_TURN
 from app.sheet_analytics import (
@@ -106,6 +107,9 @@ _QUERY_STOPWORDS = frozenset(
         "provided", "rendered", "residential", "history", "report", "table",
         "entry", "entries", "which", "when", "where", "have", "has", "had",
         "was", "were", "been", "did", "does", "will", "would", "could", "should",
+        "formatted", "markdown", "provide", "dates", "breakdown", "structured",
+        "concise", "detailed", "columns", "column", "between", "since", "until",
+        "within", "across", "each", "every",
     }
 )
 
@@ -219,6 +223,7 @@ def _select_active_workbooks(
     role: str,
     access_policy: UserSheetAccessPolicy | None,
     active_workbook_keys: Sequence[str],
+    max_workbooks: int = 3,
 ) -> list[tuple[dict[str, Any], Any]]:
     safe_wbs, prepared_wbs, _ = svc._get_role_bundle(
         role=role, access_policy=access_policy
@@ -227,20 +232,22 @@ def _select_active_workbooks(
         return []
     key_set = {k.strip().lower().lstrip("@") for k in active_workbook_keys if k and k.strip()}
     if not key_set:
-        return list(zip(safe_wbs, prepared_wbs))[:3]
+        return list(zip(safe_wbs, prepared_wbs))[:max_workbooks]
     matched = [
         (wb, prep)
         for wb, prep in zip(safe_wbs, prepared_wbs)
         if str(wb.get("mentionKey", "")).strip().lower() in key_set
         or str(wb.get("workbookTitle", "")).strip().lower() in key_set
     ]
-    return matched[:3]
+    return matched[:max_workbooks]
 
 
 def _filter_rows_for_ollama_grounding(
     rows: list[dict[str, str]],
     schema: Any,
     prompt: str,
+    *,
+    strict_zero_on_miss: bool = False,
 ) -> tuple[list[dict[str, str]], str, list[tuple[str, list[dict[str, str]]]]]:
     """Deterministically filters active rows by time, sex, explicit person match, or query tokens."""
     working = list(rows)
@@ -265,10 +272,15 @@ def _filter_rows_for_ollama_grounding(
     # Name-first exact person matching guarantees 100% row recall for a named patient/client
     matched_people = find_query_matched_people(working, schema, prompt or "")
     if matched_people:
-        person_rows = [r for _, p_rows in matched_people for r in p_rows]
+        person_rows = sort_person_rows_chronologically(
+            [r for _, p_rows in matched_people for r in p_rows], schema
+        )
         names_preview = ", ".join(nm for nm, _ in matched_people[:3])
         applied.append(f"person={names_preview}")
         return person_rows, ", ".join(applied), matched_people
+
+    if strict_zero_on_miss:
+        return [], (", ".join(applied) if applied else "person match required"), []
 
     terms = [
         t
@@ -319,14 +331,35 @@ def _build_ollama_matching_rows_block(
     active_workbook_keys: Sequence[str],
 ) -> str:
     """Builds an RBAC-safe block of exact Python-matched rows and per-person service summaries for Ollama."""
-    pairs = _select_active_workbooks(
+    all_pairs = _select_active_workbooks(
         svc,
         role=role,
         access_policy=access_policy,
         active_workbook_keys=active_workbook_keys,
+        max_workbooks=12,
     )
-    if not pairs:
+    if not all_pairs:
         return ""
+
+    # Pre-scan ALL active workbooks for explicit person matches so a named person is found even in sheet #4+,
+    # and non-matching sheets NEVER leak unrelated patients' rows into the person's results.
+    person_matches_by_wb: dict[int, list[tuple[str, list[dict[str, str]]]]] = {}
+    for idx, (wb, prep) in enumerate(all_pairs):
+        if wb.get("_namesRedacted"):
+            continue
+        schema = prep.schema
+        if not (schema.primary_name or resolve_split_name_columns(schema.headers) is not None):
+            continue
+        mp = find_query_matched_people(prep.active_rows, schema, prompt or "")
+        if mp:
+            person_matches_by_wb[idx] = mp
+
+    any_person_matched = bool(person_matches_by_wb)
+    pairs = (
+        [all_pairs[i] for i in sorted(person_matches_by_wb)[:6]]
+        if any_person_matched
+        else all_pairs[:3]
+    )
 
     is_admin = bool(
         (access_policy is not None and access_policy.is_admin)
@@ -345,7 +378,10 @@ def _build_ollama_matching_rows_block(
         wb_title = sanitize_cell_label(wb.get("workbookTitle", "Workbook"), 60) or "Workbook"
         names_only = bool(wb.get("_namesOnly"))
         matched_rows, filter_desc, matched_people = _filter_rows_for_ollama_grounding(
-            prep.active_rows, schema, prompt
+            prep.active_rows,
+            schema,
+            prompt,
+            strict_zero_on_miss=any_person_matched,
         )
         total = len(matched_rows)
         if total == 0:
@@ -392,6 +428,22 @@ def _build_ollama_matching_rows_block(
             f"Workbook '{wb_title}' ({filter_desc}) — Showing {len(lines)} of {total} exact rows{omit_note}:\n"
             + person_summary_block
             + "\n".join(lines)
+        )
+
+    if any_person_matched:
+        zero_titles = [
+            sanitize_cell_label(all_pairs[i][0].get("workbookTitle", "Workbook"), 48)
+            for i in range(len(all_pairs))
+            if i not in person_matches_by_wb and not all_pairs[i][0].get("_namesRedacted")
+        ]
+        if zero_titles:
+            blocks.append(
+                "Other permitted sheet(s) with 0 matching rows for this person (DO NOT borrow other patients' rows from these): "
+                + ", ".join(zero_titles[:8])
+            )
+        blocks.append(
+            "Formatting tip: Include the Sheet/Source (and Time of Duty shift when multiple shifts exist on the same date) "
+            "so multi-shift or cross-sheet dates are clearly distinguished."
         )
 
     if not blocks:

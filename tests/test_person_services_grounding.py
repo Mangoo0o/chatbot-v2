@@ -405,3 +405,172 @@ def test_text_service_column_sheet_and_prefixed_opcr_headers() -> None:
     assert "Drug Testing & Medical Check" in joined
     assert tool_out["service_summary"]["text_services_breakdown"]["Individual Counseling"] == 1
     assert tool_out["service_summary"]["text_services_breakdown"]["Drug Testing & Medical Check"] == 1
+
+
+def test_merged_services_banner_and_letter_echo_column_deduplicated_cleanly() -> None:
+    """Strips 'Services ' merged banner before (A) Medical and ignores right-side '(A) Medical' letter-echo ('A')."""
+    from app.person_service_summary import (
+        build_structured_service_summary_dict,
+        format_grounded_row_with_services,
+    )
+    from app.sheet_analytics import WorkbookSchema
+    from app.sheets_service import _disambiguate_headers
+
+    # 1. Header disambiguation must tag right-side '(A) Medical' as Helper_2 even when primary is 'Services (A) Medical'
+    disambig = _disambiguate_headers(
+        ["Date Rendered", "Services (A) Medical", "(D) Psychological", "(A) Medical", "(D) Psychological"]
+    )
+    assert "(Helper_2)" in disambig[3]
+    assert "(Helper_2)" in disambig[4]
+
+    # 2. Even on already-cached workbooks without (Helper_2), formatter & summary must NOT emit 'Services (A) Medical' or '(A) Medical: A'
+    headers = [
+        "Date Rendered",
+        "Time of Duty",
+        "Name",
+        "Services (A) Medical",
+        "(D) Psychological",
+        "(I) Residential & House Care",
+        "(A) Medical",  # un-tagged right-side formula echo col containing "A"
+    ]
+    row = {
+        "Date Rendered": "05/01/25",
+        "Time of Duty": "7:00 AM - 7:00 PM",
+        "Name": "Papam, Juan",
+        "Services (A) Medical": "1",
+        "(D) Psychological": "2",
+        "(I) Residential & House Care": "6",
+        "(A) Medical": "A",
+    }
+    schema = WorkbookSchema.from_headers(headers)
+    formatted = format_grounded_row_with_services(row, schema, names_only=False)
+    assert "(A) Medical" in formatted
+    assert "Services (A) Medical" not in formatted
+    assert "(A) Medical: A" not in formatted
+    assert "(D) Psychological (2)" in formatted
+    assert "(I) Residential & House Care (6)" in formatted
+
+    summary = build_structured_service_summary_dict([row], schema)
+    assert summary["services_received"].get("(A) Medical") == 1
+    assert "Services (A) Medical" not in summary["services_received"]
+    assert summary["total_service_entries"] == 3
+
+
+def test_cross_workbook_person_table_never_leaks_unrelated_rows_from_non_matching_sheets() -> None:
+    """/table query for a named person across 4+ sheets must include all matching sheets and ZERO unrelated rows from non-matching sheets."""
+    svc = SheetService()
+    wb1 = {
+        "id": "wb-er",
+        "mentionKey": "Form_1_ER",
+        "workbookTitle": "Form 1 - ER",
+        "tabsSummary": "ER",
+        "tabNames": ["ER"],
+        "rowCount": 2,
+        "headers": ["Date Rendered", "Name", "Service Provided"],
+        "rows": [
+            {"Date Rendered": "04/22/2025", "Name": "Papam, Juan", "Service Provided": "MedDetox"},
+            {"Date Rendered": "04/25/2025", "Name": "Unrelated, Maria", "Service Provided": "MedDetox"},
+        ],
+        "accessScope": "admin",
+        "connectionState": "Connected",
+    }
+    wb2 = {
+        "id": "wb-res",
+        "mentionKey": "Form_4_Residential",
+        "workbookTitle": "Form 4 - Residential",
+        "tabsSummary": "Res",
+        "tabNames": ["Res"],
+        "rowCount": 4,
+        "headers": [
+            "Date Rendered",
+            "Time of Duty",
+            "Name",
+            "Services (A) Medical",
+            "(D) Psychological",
+            "(A) Medical",
+        ],
+        "rows": [
+            # Intentionally grouped by Day shift then Night shift (unsorted by date)
+            {"Date Rendered": "05/01/25", "Time of Duty": "7:00 AM - 7:00 PM", "Name": "Papam, Juan", "Services (A) Medical": "1", "(D) Psychological": "2", "(A) Medical": "A"},
+            {"Date Rendered": "05/02/25", "Time of Duty": "7:00 AM - 7:00 PM", "Name": "Papam, Juan", "Services (A) Medical": "1", "(D) Psychological": "2", "(A) Medical": "A"},
+            {"Date Rendered": "05/01/25", "Time of Duty": "7:00 PM - 7:00 AM", "Name": "Papam, Juan", "Services (A) Medical": "1", "(D) Psychological": "", "(A) Medical": "A"},
+            {"Date Rendered": "05/02/25", "Time of Duty": "7:00 PM - 7:00 AM", "Name": "Papam, Juan", "Services (A) Medical": "1", "(D) Psychological": "", "(A) Medical": "A"},
+        ],
+        "accessScope": "admin",
+        "connectionState": "Connected",
+    }
+    wb3 = {
+        "id": "wb-konsulta",
+        "mentionKey": "Form_2_KONSULTA",
+        "workbookTitle": "Form 2 - KONSULTA",
+        "tabsSummary": "KONSULTA",
+        "tabNames": ["KONSULTA"],
+        "rowCount": 12,
+        "headers": ["Date Rendered", "Name", "Service Provided"],
+        "rows": [
+            {
+                "Date Rendered": f"02/{24 + (i % 4):02d}/2026",
+                "Name": f"OtherClient{i}, Sample",
+                "Service Provided": "FPE",
+            }
+            for i in range(12)
+        ],
+        "accessScope": "admin",
+        "connectionState": "Connected",
+    }
+    wb4 = {
+        "id": "wb-opd",
+        "mentionKey": "Form_3_OPD",
+        "workbookTitle": "Form 3 - OPD/AP",
+        "tabsSummary": "OPD",
+        "tabNames": ["OPD"],
+        "rowCount": 2,
+        "headers": ["Date Rendered", "Name", "Service Provided"],
+        "rows": [
+            {"Date Rendered": "06/01/2025", "Name": "Papam, Juan", "Service Provided": "Individual Counseling"},
+            {"Date Rendered": "06/02/2025", "Name": "Another, Person", "Service Provided": "Group Therapy"},
+        ],
+        "accessScope": "admin",
+        "connectionState": "Connected",
+    }
+    svc.set_cached_workbooks([wb1, wb2, wb3, wb4])
+
+    prompt = "/table Provide a list of dates and the services given to papam"
+    res = svc.build_system_instruction_with_metadata(role="admin", query=prompt)
+    ollama_sys = prepare_ollama_system_instruction(
+        system_instruction=res.prompt,
+        prompt="Show a formatted markdown table for Provide a list of dates and the services given to papam",
+        role="admin",
+        access_policy=None,
+        active_workbook_keys=res.active_workbook_keys,
+        svc=svc,
+        num_ctx=16384,
+        max_output_tokens=2048,
+        tools_enabled=True,
+    )
+
+    match_idx = ollama_sys.find("[EXACT PYTHON-VERIFIED MATCHING ROWS FOR LOCAL MODEL]")
+    assert match_idx != -1
+    matching = ollama_sys[match_idx:]
+
+    # Must find Papam across WB1, WB2, AND WB4 (4th workbook!)
+    assert "04/22/2025" in matching
+    assert "MedDetox" in matching
+    assert "05/01/25" in matching
+    assert "06/01/2025" in matching
+    assert "Individual Counseling" in matching
+
+    # Must NEVER leak OtherClient / FPE from WB3 where Papam does NOT exist!
+    assert "OtherClient0" not in matching
+    assert "02/24/2026" not in matching
+    assert "OtherClient0" not in res.prompt
+
+    # Must clean merged banner and drop letter-echo ': A'
+    assert "Services (A) Medical" not in matching
+    assert "(A) Medical: A" not in matching
+
+    # Form 4 rows should be ordered chronologically (05/01/25 Day + Night before 05/02/25)
+    pos_0501_night = matching.find("Date Rendered=05/01/25 | Time of Duty=7:00 PM")
+    pos_0502_day = matching.find("Date Rendered=05/02/25 | Time of Duty=7:00 AM")
+    assert pos_0501_night != -1 and pos_0502_day != -1
+    assert pos_0501_night < pos_0502_day
